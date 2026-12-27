@@ -52,6 +52,14 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Install SDL build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libpulse-dev \
+            libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
+            libxfixes-dev libxss-dev libxkbcommon-dev
       - name: Configure SDL build
         run: cmake --preset linux-release -DBFE_WITH_SDL=ON
       - name: Build SDL-enabled library and unit tests
@@ -69,8 +77,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Configure
-        run: cmake --preset windows-msvc
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $version = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion
+          if (-not $version) { throw "No Visual Studio C++ build tools found" }
+          if ($version -like "18.*") {
+            $generator = "Visual Studio 18 2026"
+          } else {
+            $generator = "Visual Studio 17 2022"
+          }
+          cmake -S . -B build/windows-msvc -G $generator -A x64
       - name: Build engine and staged runtime image
-        run: cmake --build --preset windows-msvc --config Release --parallel 4
+        run: cmake --build build/windows-msvc --config Release --parallel 4
       - name: Run Windows direct tests
         run: ctest --test-dir build/windows-msvc -C Release --output-on-failure -R "AnimaTests|ProjectManifestTest|VesselTest"
