@@ -1,0 +1,317 @@
+; Headless tests for the reusable options menu (settings, apply, navigation,
+; controls capture and rendering with headless platform fakes).
+
+(load-file "beal/core.beal")
+(load-file "beal/prelude.beal")
+(load-file "examples/lib/input.beal")
+(load-file "examples/lib/input-actions.beal")
+(load-file "examples/config/keybindings.beal")
+(require "examples/lib/options-menu.beal")
+
+(define opt-test (entity-create "options-test-state"))
+(define (opt-pad pad) (nth pad (entity-get opt-test "pads")))
+(define (opt-has? value items) (if (member value items) #t #f))
+(define (opt-num-list n value)
+  (if (<= n 0) nil (cons value (opt-num-list (- n 1) value))))
+
+(define (opt-reset!)
+  (entity-set opt-test "mode" "windowed")
+  (entity-set opt-test "width" 1280)
+  (entity-set opt-test "height" 720)
+  (entity-set opt-test "vsync" #f)
+  (entity-set opt-test "centered" 0)
+  (entity-set opt-test "master" 0.8)
+  (entity-set opt-test "music" 0.8)
+  (entity-set opt-test "sfx" 1.0)
+  (entity-set opt-test "draws" 0)
+  (entity-set opt-test "mouse-x" 640)
+  (entity-set opt-test "mouse-y" 360)
+  (entity-set opt-test "mouse-held" nil)
+  (entity-set opt-test "mouse-pressed" nil)
+  (entity-set opt-test "keys-held" nil)
+  (entity-set opt-test "keys-pressed" nil)
+  (entity-set opt-test "keys-released" nil)
+  (dotimes (i 4)
+    (let ((pad (opt-pad i)))
+      (entity-set pad "connected" #f)
+      (entity-set pad "held" nil)
+      (entity-set pad "pressed" nil)
+      (entity-set pad "axes" (opt-num-list 6 0))
+      (entity-set pad "prev-axes" (opt-num-list 6 0)))))
+
+(define-persistent opt-test-init
+  (begin
+    (entity-set opt-test "pads"
+      (list (entity-create "opt-pad0") (entity-create "opt-pad1")
+            (entity-create "opt-pad2") (entity-create "opt-pad3")))
+    (opt-reset!)
+    #t))
+
+(define (opt-clear-frame!)
+  (entity-set opt-test "keys-pressed" nil)
+  (entity-set opt-test "keys-released" nil)
+  (entity-set opt-test "keys-held" nil)
+  (entity-set opt-test "mouse-pressed" nil)
+  (entity-set opt-test "mouse-held" nil)
+  (dotimes (i 4)
+    (entity-set (opt-pad i) "pressed" nil)
+    (entity-set (opt-pad i) "released" nil)
+    (entity-set (opt-pad i) "held" nil)))
+
+(define (opt-frame-key! key)
+  (entity-set opt-test "keys-pressed" (list key))
+  (entity-set opt-test "keys-held" (list key))
+  (let ((menu (entity-get opt-test "menu")))
+    (options-menu-update menu))
+  (opt-clear-frame!))
+
+(define (opt-frame-mouse! x y clicked)
+  (entity-set opt-test "mouse-x" x)
+  (entity-set opt-test "mouse-y" y)
+  (if clicked
+      (entity-set opt-test "mouse-pressed" (list MOUSE-LEFT))
+      (entity-set opt-test "mouse-pressed" nil))
+  (options-menu-update (entity-get opt-test "menu"))
+  (opt-clear-frame!))
+
+; Fake input bindings.
+(define (key-held? key) (opt-has? key (entity-get opt-test "keys-held")))
+(define (key-pressed? key) (if (equal? key KEY-ESCAPE)
+                               (opt-has? key (entity-get opt-test "keys-pressed"))
+                               (opt-has? key (entity-get opt-test "keys-pressed"))))
+(define (key-released? key) (opt-has? key (entity-get opt-test "keys-released")))
+(define (mouse-button-held? button)
+  (opt-has? button (entity-get opt-test "mouse-held")))
+(define (mouse-button-pressed? button)
+  (opt-has? button (entity-get opt-test "mouse-pressed")))
+(define (mouse-button-released? button) #f)
+(define (renderer-mouse-pos)
+  (list (entity-get opt-test "mouse-x") (entity-get opt-test "mouse-y")))
+(define (gamepad-connected? pad)
+  (and (>= pad 0) (< pad 4) (entity-get (opt-pad pad) "connected")))
+(define (gamepad-button-held? pad button)
+  (and (gamepad-connected? pad)
+       (opt-has? button (entity-get (opt-pad pad) "held"))))
+(define (gamepad-button-pressed? pad button)
+  (and (gamepad-connected? pad)
+       (opt-has? button (entity-get (opt-pad pad) "pressed"))))
+(define (gamepad-button-released? pad button)
+  (and (gamepad-connected? pad)
+       (opt-has? button (entity-get (opt-pad pad) "released"))))
+(define (gamepad-axis pad axis)
+  (if (gamepad-connected? pad) (nth axis (entity-get (opt-pad pad) "axes")) 0))
+(define (gamepad-axis-pressed? pad axis direction threshold) #f)
+(define (gamepad-axis-released? pad axis direction threshold) #f)
+
+; Fake renderer/text/audio bindings.
+(define (renderer-size) (list 1280 720))
+(define (renderer-display-usable-rect) (list 0 0 1920 1080))
+(define (renderer-set-window-mode mode)
+  (entity-set opt-test "mode" mode)
+  #t)
+(define (renderer-set-size w h)
+  (entity-set opt-test "width" w)
+  (entity-set opt-test "height" h)
+  #t)
+(define (renderer-center-window)
+  (entity-set opt-test "centered" (+ 1 (entity-get opt-test "centered")))
+  #t)
+(define (renderer-set-vsync enabled)
+  (entity-set opt-test "vsync" enabled)
+  #t)
+(define (renderer-draw-rect x y w h r g b a filled)
+  (entity-set opt-test "draws" (+ 1 (entity-get opt-test "draws")))
+  #t)
+(define (renderer-draw-text text x y r g b a scale)
+  (entity-set opt-test "draws" (+ 1 (entity-get opt-test "draws")))
+  #t)
+(define (measure-text text scale)
+  (list (* 8 scale (string-char-length text)) (* 16 scale)))
+(define (sound-set-master-volume volume)
+  (entity-set opt-test "master" volume)
+  #t)
+(define (sound-set-channel-volume channel volume)
+  (if (equal? channel "music")
+      (entity-set opt-test "music" volume)
+      (entity-set opt-test "sfx" volume))
+  #t)
+
+(define (update dt)
+  (opt-reset!)
+  (engine-bindings-reset)
+  (entity-set opt-test "bindings-path" "/tmp/bfe-options-bindings-test.beal")
+  (entity-set opt-test "settings-path" "/tmp/bfe-options-settings-test.beal")
+  (if (file-exists? (entity-get opt-test "settings-path"))
+      (file-delete (entity-get opt-test "settings-path")) nil)
+  (if (file-exists? (entity-get opt-test "bindings-path"))
+      (file-delete (entity-get opt-test "bindings-path")) nil)
+
+  ; --- settings model / persistence ---
+  (assert-equal (length (options-default-settings)) 7)
+  (assert-equal (options-setting-get (options-default-settings) "master-volume") 0.8)
+  (let* ((defaults (options-default-settings))
+         (changed (options-setting-set defaults "video-width" 1600)))
+    (assert-equal (options-setting-get changed "video-width") 1600)
+    (assert-equal (options-setting-get defaults "video-width") 1280))
+  (let ((partial (options-normalize (list (list "video-width" 1600)
+                                          (list "vsync" #f)))))
+    (assert-equal (options-setting-get partial "video-width") 1600)
+    (assert-equal (options-setting-get partial "video-height") 720)
+    (assert-equal (options-setting-get partial "vsync") #f)
+    (assert-equal (options-valid-setting-value? "video-mode" "bogus") #f)
+    (assert-equal (options-normalize (list (list "video-mode" "bogus"))) nil))
+
+  (let* ((path (entity-get opt-test "settings-path"))
+         (custom (options-setting-set
+                   (options-setting-set (options-default-settings)
+                     "video-mode" "borderless")
+                   "master-volume" 0.5)))
+    (assert-equal (options-save custom path) #t)
+    (let ((loaded (options-load path)))
+      (assert (not (null? loaded)))
+      (assert-equal (options-setting-get loaded "video-mode") "borderless")
+      (assert-equal (options-setting-get loaded "master-volume") 0.5))
+    (assert-equal (file-write path "(\"bad-version\" nil)") #t)
+    (assert-equal (options-load path) nil)
+    (file-delete path))
+
+  ; --- apply hooks ---
+  (let ((settings (options-setting-set
+                    (options-setting-set
+                      (options-setting-set (options-default-settings)
+                        "video-mode" "borderless")
+                      "video-width" 1600)
+                    "video-height" 900)))
+    (options-apply-video settings)
+    (assert-equal (entity-get opt-test "mode") "borderless")
+    (assert-equal (entity-get opt-test "width") 1600)
+    (assert-equal (entity-get opt-test "height") 900)
+    (assert-equal (entity-get opt-test "centered") 1))
+  (let ((fullscreen (options-setting-set
+                      (options-setting-set (options-default-settings)
+                        "video-mode" "fullscreen")
+                      "video-width" 1920)))
+    (options-apply-video fullscreen)
+    (assert-equal (entity-get opt-test "mode") "fullscreen")
+    (assert-equal (entity-get opt-test "width") 1600))
+  (options-apply-audio (options-setting-set
+                         (options-default-settings) "music-volume" 0.35))
+  (assert-equal (entity-get opt-test "master") 0.8)
+  (assert-equal (entity-get opt-test "music") 0.35)
+  (assert-equal (entity-get opt-test "sfx") 1.0)
+
+  ; --- menu navigation: video ---
+  (let ((menu (options-menu-create
+                (entity-get opt-test "settings-path")
+                (entity-get opt-test "bindings-path"))))
+    (entity-set opt-test "menu" menu)
+    (options-menu-open menu)
+    (assert-equal (options-menu-open? menu) #t)
+    (opt-clear-frame!)
+
+    ; Right on row 0 cycles windowed -> fullscreen and applies it.
+    (opt-frame-key! KEY-RIGHT)
+    (assert-equal (options-setting-get (options-menu-settings menu) "video-mode")
+                  "fullscreen")
+    (assert-equal (entity-get opt-test "mode") "fullscreen")
+    ; Left cycles back to windowed so the saved window size applies again.
+    (opt-frame-key! KEY-LEFT)
+    (assert-equal (entity-get opt-test "mode") "windowed")
+
+    ; Down to resolution, Right cycles 1280x720 -> next fitting size.
+    (opt-frame-key! KEY-DOWN)
+    (opt-frame-key! KEY-RIGHT)
+    (assert-equal (entity-get opt-test "width") 1366)
+    (assert-equal (entity-get opt-test "height") 768)
+
+    ; Down to VSync, Right toggles default On -> Off.
+    (opt-frame-key! KEY-DOWN)
+    (opt-frame-key! KEY-RIGHT)
+    (assert-equal (options-setting-get (options-menu-settings menu) "vsync") #f)
+
+    ; E switches to the Audio tab.
+    (opt-frame-key! KEY-E)
+    (assert-equal (entity-get menu "page") 1)
+    ; Master Left: 0.8 -> 0.75.
+    (opt-frame-key! KEY-LEFT)
+    (assert (< (abs (- (entity-get opt-test "master") 0.75)) 0.001))
+    ; Down to Music, Right: 0.8 -> 0.85.
+    (opt-frame-key! KEY-DOWN)
+    (opt-frame-key! KEY-RIGHT)
+    (assert (< (abs (- (entity-get opt-test "music") 0.85)) 0.001))
+    ; Mouse click near the left side of SFX slider sets ~0.
+    (let ((track (options-slider-track-rect
+                   (nth 0 (options-panel-rect))
+                   (nth 1 (options-panel-rect)) 2)))
+      (opt-frame-mouse! (+ (nth 0 track) 5) (+ (nth 1 track) 4) #t)
+      (assert (< (entity-get opt-test "sfx") 0.1)))
+
+    ; E switches to Controls tab.
+    (opt-frame-key! KEY-E)
+    (assert-equal (entity-get menu "page") 2)
+    (assert-equal (length (options-controls-actions)) 14)
+
+    ; Render all three pages with the headless fakes (must not error).
+    (entity-set opt-test "draws" 0)
+    (options-menu-render menu)
+    (assert (> (entity-get opt-test "draws") 0))
+    (entity-set menu "page" 0)
+    (options-menu-render menu)
+    (entity-set menu "page" 1)
+    (options-menu-render menu)
+    (entity-set menu "page" 2)
+
+    ; Capture a keyboard binding for command-menu: Enter, then Y.
+    (opt-frame-key! KEY-ENTER)
+    (assert-equal (entity-get menu "capturing") #t)
+    (opt-frame-key! KEY-Y)
+    (assert-equal (entity-get menu "capturing") #f)
+    (assert-equal (engine-keybinding-find "command-menu" engine-keybindings) KEY-Y)
+    (assert (file-exists? (entity-get opt-test "bindings-path")))
+
+    ; Delete clears the selected binding (command-menu now has gamepad only).
+    (opt-frame-key! KEY-DELETE)
+    (assert-equal (length (engine-action-bindings "command-menu")) 1)
+
+    ; Capture conflict with another action leaves bindings unchanged.
+    (opt-frame-key! KEY-ENTER)
+    (assert-equal (entity-get menu "capturing") #t)
+    (opt-frame-key! KEY-E)
+    (assert-equal (entity-get menu "capturing") #f)
+    (assert (not (equal? (options-menu-status menu) "")))
+    (assert-equal (length (engine-action-bindings "command-menu")) 1)
+
+    ; Move to the "new binding" slot and add a mouse binding.
+    (opt-frame-key! KEY-RIGHT)
+    (opt-frame-key! KEY-ENTER)
+    (opt-frame-mouse! 100 100 #t)
+    (assert-equal (entity-get menu "capturing") #f)
+    (assert-equal (length (engine-action-bindings "command-menu")) 2)
+
+    ; R resets bindings to defaults.
+    (opt-frame-key! KEY-R)
+    (assert-equal (engine-keybinding-find "command-menu" engine-keybindings) KEY-F1)
+    (assert-equal (length (engine-action-bindings "command-menu")) 2)
+
+    ; Mouse click on the Audio tab changes page.
+    (entity-set menu "page" 0)
+    (let ((tab (options-tab-rect
+                 (nth 0 (options-panel-rect))
+                 (nth 1 (options-panel-rect)) 1)))
+      (opt-frame-mouse! (+ (nth 0 tab) 10) (+ (nth 1 tab) 10) #t)
+      (assert-equal (entity-get menu "page") 1))
+
+    ; Escape closes.
+    (opt-frame-key! KEY-ESCAPE)
+    (assert-equal (options-menu-open? menu) #f)
+    (assert-equal (options-menu-update menu) #f))
+
+  (if (file-exists? "/tmp/bfe-options-settings-test.beal")
+      (file-delete "/tmp/bfe-options-settings-test.beal") nil)
+  (if (file-exists? "/tmp/bfe-options-bindings-test.beal")
+      (file-delete "/tmp/bfe-options-bindings-test.beal") nil)
+  (engine-bindings-reset)
+
+  (print "Options menu tests passed"))
+
+(define (render) nil)

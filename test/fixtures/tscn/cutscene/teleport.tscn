@@ -1,0 +1,45 @@
+[gd_scene format=3]
+
+[ext_resource type="PackedScene" path="res://stages/actors/actor_example.tscn" id="1"]
+
+[sub_resource type="Animation" id="ResetAnim"]
+length = 0.001
+
+[sub_resource type="Animation" id="JumpA"]
+resource_name = "jump_a"
+length = 1.0
+tracks/0/type = "value"
+tracks/0/path = NodePath("ActorExample:position")
+tracks/0/keys = {
+"times": PackedFloat32Array(0, 1),
+"transitions": PackedFloat32Array(1, 1),
+"update": 0,
+"values": [Vector3(0, 0, 0), Vector3(0, 0, 0)]
+}
+
+[sub_resource type="Animation" id="JumpB"]
+resource_name = "jump_b"
+length = 1.0
+tracks/0/type = "value"
+tracks/0/path = NodePath("ActorExample:position")
+tracks/0/keys = {
+"times": PackedFloat32Array(0, 1),
+"transitions": PackedFloat32Array(1, 1),
+"update": 0,
+"values": [Vector3(5, 0, 0), Vector3(5, 0, 0)]
+}
+
+[sub_resource type="AnimationLibrary" id="Library"]
+_data = {
+&"RESET": SubResource("ResetAnim"),
+&"jump_a": SubResource("JumpA"),
+&"jump_b": SubResource("JumpB")
+}
+
+[node name="Root" type="Node3D"]
+
+[node name="CameraAnimation" type="AnimationPlayer" parent="."]
+libraries/ = SubResource("Library")
+
+[node name="ActorExample" parent="." instance=ExtResource("1")]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0)

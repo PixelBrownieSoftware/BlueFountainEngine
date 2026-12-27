@@ -1,0 +1,9 @@
+[gd_scene format=3 uid="uid://bfepolygon"]
+
+[ext_resource type="Material" path="res://sprites/textures/train_brick.tres" id="1_brk"]
+
+[node name="Bridge" type="CSGPolygon3D"]
+transform = Transform3D(-4.37114e-08, 0, -1, 0, 1, 0, 1, 0, -4.37114e-08, 15.1221, 0.48538, -14.4836)
+polygon = PackedVector2Array(-48, 0, -48, 8.155, 105, 8.163, 105, -0.665, 19.985, -2.18, 19.985, 5.322, 8.10258, 5.32203, 8.103, -0.665)
+depth = 5.35
+material = ExtResource("1_brk")

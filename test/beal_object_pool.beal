@@ -1,0 +1,288 @@
+; Headless tests for the reusable BEAL object pool library.
+; Run via test/test_headless.sh or:
+;   ./build/game --headless --ticks 1 test/beal_object_pool.beal
+
+(load-file "beal/core.beal")
+(load-file "beal/prelude.beal")
+(load-file "examples/lib/object-pool.beal")
+
+(define pool-test-state (entity-create "pool-test-state"))
+(entity-set pool-test-state "resets" 0)
+(entity-set pool-test-state "releases" 0)
+
+(define (pool-test-reset item)
+  (entity-set item "x" 0)
+  (entity-set item "reset-tag" #t)
+  (entity-set pool-test-state "resets"
+    (+ 1 (entity-get pool-test-state "resets"))))
+
+(define (pool-test-release item)
+  (entity-set pool-test-state "releases"
+    (+ 1 (entity-get pool-test-state "releases"))))
+
+(define (update dt)
+  ; --- reject policy, preallocation, reuse, hooks, duplicate release ---
+  (let ((pool (pool-create "reject-test" 2 "reject" 0
+                           pool-test-reset pool-test-release)))
+    (assert-equal (pool-name pool) "reject-test")
+    (assert-equal (pool-policy pool) "reject")
+    (assert-equal (pool-capacity pool) 2)
+    (assert-equal (pool-active-count pool) 0)
+    (assert-equal (pool-free-count pool) 2)
+    (assert-equal (pool-peak pool) 0)
+
+    (let ((a (pool-acquire pool)))
+      (assert (not (null? a)))
+      (assert-equal (pool-item-index a) 0)
+      (assert-equal (pool-item-generation a) 1)
+      (assert-equal (pool-item-active? a) #t)
+      (assert-equal (entity-get a "x") 0)
+      (assert-equal (entity-get a "reset-tag") #t)
+      (assert-equal (entity-get pool-test-state "resets") 1)
+      (entity-set a "x" 99)
+      (let ((b (pool-acquire pool)))
+        (assert-equal (pool-item-index b) 1)
+        (assert-equal (pool-item-generation b) 1)
+        (assert-equal (pool-active-count pool) 2)
+        (assert-equal (pool-free-count pool) 0)
+        (assert-equal (pool-peak pool) 2)
+        (assert (null? (pool-acquire pool)))
+        (assert-equal (pool-rejected-count pool) 1)
+        (assert-equal (pool-overflow-count pool) 1)
+
+        ; Wrong-pool release is rejected and counted.
+        (let ((other (pool-create "other" 1 "reject")))
+          (let ((other-item (pool-acquire other)))
+            (assert-equal (pool-release pool other-item) #f)
+            (assert-equal (pool-invalid-release-count pool) 1)
+            (assert-equal (pool-release other other-item) #t)))
+
+        ; Release and reuse: reset hook runs again, generation advances.
+        (assert-equal (pool-release pool a) #t)
+        (assert-equal (entity-get pool-test-state "releases") 1)
+        (assert-equal (pool-active-count pool) 1)
+        (assert-equal (pool-free-count pool) 1)
+        (assert-equal (pool-item-active? a) #f)
+
+        ; Duplicate release does not push the item twice.
+        (assert-equal (pool-release pool a) #f)
+        (assert-equal (pool-double-release-count pool) 1)
+        (assert-equal (pool-active-count pool) 1)
+        (assert-equal (pool-free-count pool) 1)
+
+        (let ((a2 (pool-acquire pool)))
+          (assert-equal (pool-item-index a2) 0)
+          (assert-equal (pool-item-generation a2) 2)
+          (assert-equal (entity-get a2 "x") 0)
+          (assert-equal (entity-get pool-test-state "resets") 3)
+          (assert-equal (pool-active-count pool) 2)
+          (assert-equal (pool-peak pool) 2)
+          ; Still only two items: a duplicate release would have hidden a
+          ; free-list entry, but capacity remains 2 and rejection still holds.
+          (assert (null? (pool-acquire pool)))
+          (assert-equal (pool-release pool a2) #t)
+          (assert-equal (pool-release pool b) #t))))
+
+    (assert-equal (pool-active-count pool) 0)
+    (assert-equal (pool-free-count pool) 2)
+    (assert-equal (pool-peak pool) 2)
+    (assert-equal (length (pool-items pool)) 2))
+
+  ; --- grow policy and max-capacity ---
+  (let ((pool (pool-create "grow-test" 1 "grow" 0)))
+    (assert-equal (pool-grown-count pool) 0)
+    (let ((i0 (pool-acquire pool))
+          (i1 (pool-acquire pool))
+          (i2 (pool-acquire pool)))
+      (assert-equal (pool-item-index i0) 0)
+      (assert-equal (list (pool-item-index i1) (pool-item-index i2))
+                    (list 1 2))
+      (assert-equal (pool-capacity pool) 3)
+      (assert-equal (pool-grown-count pool) 2)
+      (assert-equal (pool-overflow-count pool) 2)
+      (assert-equal (pool-active-count pool) 3)
+      (assert-equal (pool-peak pool) 3)
+      (assert-equal (pool-release pool i1) #t)
+      (let ((reused (pool-acquire pool)))
+        (assert-equal (pool-item-index reused) 1)
+        (assert-equal (pool-item-generation reused) 2)
+        (assert-equal (pool-capacity pool) 3))
+      (assert-equal (pool-release pool i0) #t)
+      (assert-equal (pool-release pool i2) #t)
+      (assert-equal (pool-active-count pool) 1)
+      (assert-equal (pool-clear pool) 1)
+      (assert-equal (pool-active-count pool) 0)))
+
+  (let ((pool (pool-create "limited" 1 "grow" 2)))
+    (assert (not (null? (pool-acquire pool))))
+    (assert (not (null? (pool-acquire pool))))
+    (assert-equal (pool-capacity pool) 2)
+    (assert-equal (pool-grown-count pool) 1)
+    (assert (null? (pool-acquire pool)))
+    (assert-equal (pool-rejected-count pool) 1)
+    (assert-equal (pool-overflow-count pool) 2)
+    (pool-clear pool)
+    (assert-equal (pool-free-count pool) 2))
+
+  ; --- zero-capacity pools ---
+  (let ((reject (pool-create "zero-reject" 0 "reject")))
+    (assert (null? (pool-acquire reject)))
+    (assert-equal (pool-rejected-count reject) 1)
+    (assert-equal (pool-capacity reject) 0))
+  (let ((grow (pool-create "zero-grow" 0 "grow")))
+    (let ((item (pool-acquire grow)))
+      (assert-equal (pool-item-index item) 0)
+      (assert-equal (pool-capacity grow) 1)
+      (assert-equal (pool-grown-count grow) 1)
+      (assert-equal (pool-release grow item) #t)))
+
+  ; --- clear, iteration and release hook ---
+  (let ((state (entity-create "pool-clear-state")))
+    (entity-set state "released" 0)
+    (entity-set state "seen" 0)
+    (let ((pool (pool-create "clear-test" 2 "reject" 0 nil
+                             (lambda (item)
+                               (entity-set state "released"
+                                 (+ 1 (entity-get state "released")))))))
+      (let ((a (pool-acquire pool))
+            (b (pool-acquire pool)))
+        (entity-set a "value" 10)
+        (entity-set b "value" 20)
+        (assert-equal (length (pool-items pool)) 2)
+        (assert-equal (length (pool-active-items pool)) 2)
+        (assert-equal (pool-each pool
+                        (lambda (item)
+                          (entity-set state "seen"
+                            (+ (entity-get state "seen")
+                               (entity-get item "value"))))) 2)
+        (assert-equal (entity-get state "seen") 30)
+
+        (assert-equal (pool-clear pool) 2)
+        (assert-equal (entity-get state "released") 2)
+        (assert-equal (pool-active-count pool) 0)
+        (assert-equal (pool-free-count pool) 2)
+        (assert-equal (pool-peak pool) 2)
+        (assert-equal (length (pool-active-items pool)) 0)
+        (assert-equal (pool-each pool (lambda (item) #t)) 0)
+        (assert-equal (pool-item-active? a) #f)
+        (assert-equal (pool-item-active? b) #f)
+
+        ; Clearing again releases nothing and must not duplicate free entries.
+        (assert-equal (pool-clear pool) 0)
+        (assert-equal (entity-get state "released") 2)
+        (let ((c (pool-acquire pool))
+              (d (pool-acquire pool)))
+          (assert-equal (list (pool-item-index c) (pool-item-index d)) (list 0 1))
+          (assert (null? (pool-acquire pool)))
+          (assert-equal (pool-item-generation c) 2)
+          (assert-equal (pool-release pool c) #t)
+          (assert-equal (pool-release pool d) #t)))))
+
+  ; --- generation handles reject stale releases ---
+  (let ((pool (pool-create "handle-test" 1 "reject")))
+    (let ((h1 (pool-acquire-handle pool)))
+      (assert (not (null? h1)))
+      (assert-equal (pool-handle-valid? pool h1) #t)
+      (assert-equal (pool-handle-generation h1) 1)
+      (assert-equal (pool-release-handle pool h1) #t)
+      (assert-equal (pool-handle-valid? pool h1) #f)
+      (assert-equal (pool-release-handle pool h1) #f)
+
+      (let ((h2 (pool-acquire-handle pool)))
+        (assert-equal (pool-handle-generation h2) 2)
+        ; Old handle must not release the new lease.
+        (assert-equal (pool-release-handle pool h1) #f)
+        (assert-equal (pool-stale-release-count pool) 1)
+        (assert-equal (pool-active-count pool) 1)
+        (assert-equal (pool-release-handle pool h2) #t)
+        (assert-equal (pool-active-count pool) 0))))
+
+  ; --- setters and stats view ---
+  (let ((pool (pool-create "setter-test" 1)))
+    (entity-set pool-test-state "resets" 0)
+    (assert-equal (pool-set-reset! pool pool-test-reset) #t)
+    (assert-equal (pool-set-release! pool pool-test-release) #t)
+    (let ((item (pool-acquire pool)))
+      (assert-equal (entity-get pool-test-state "resets") 1)
+      (assert-equal (pool-release pool item) #t))
+    (let ((stats (pool-stats pool)))
+      (assert-equal (length stats) 13)
+      (assert-equal (nth 1 (assoc "name" stats)) "setter-test")
+      (assert-equal (nth 1 (assoc "capacity" stats)) 1)
+      (assert-equal (nth 1 (assoc "active" stats)) 0)
+      (assert-equal (nth 1 (assoc "free" stats)) 1)))
+
+  ; --- active-list iteration + releasing current item inside pool-each ---
+  (let ((pool (pool-create "iter-release" 4 "reject")))
+    (pool-acquire pool)
+    (pool-acquire pool)
+    (pool-acquire pool)
+    (pool-acquire pool)
+    (let ((count (pool-each pool (lambda (item) (pool-release pool item)))))
+      (assert-equal count 4)
+      (assert-equal (pool-active-count pool) 0)
+      (assert-equal (pool-free-count pool) 4)
+      (assert-equal (pool-peak pool) 4)
+      (assert-equal (pool-each pool (lambda (item) #t)) 0))
+    (pool-acquire pool)
+    (assert-equal (pool-active-count pool) 1))
+
+  ; --- sparse pool iteration uses active list, not full capacity scan ---
+  (let ((pool (pool-create "sparse" 4096 "reject")))
+    (pool-acquire pool)
+    (pool-acquire pool)
+    (pool-acquire pool)
+    (assert-equal (length (pool-active-items pool)) 3)
+    (let ((seen 0))
+      (assert-equal (pool-each pool
+                      (lambda (item)
+                        (set! seen (+ seen 1)))) 3)
+      (assert-equal seen 3)))
+
+  ; --- batch growth past the tiny-pool range, bounded by max-capacity ---
+  (let ((pool (pool-create "batch-grow" 16 "grow" 40)))
+    (let ((acquire-n
+            (lambda (n)
+              (letrec
+                ((loop (lambda (left)
+                         (if (<= left 0) #t
+                             (begin
+                               (assert (not (null? (pool-acquire pool))))
+                               (loop (- left 1)))))))
+                (loop n)))))
+      (acquire-n 16)
+      (assert-equal (pool-capacity pool) 16)
+      (assert-equal (pool-grown-count pool) 0)
+      (assert-equal (pool-free-count pool) 0)
+      (assert (not (null? (pool-acquire pool))))
+      (assert-equal (pool-capacity pool) 32)
+      (assert-equal (pool-grown-count pool) 16)
+      (assert-equal (pool-active-count pool) 17)
+      (assert-equal (pool-free-count pool) 15)
+      (acquire-n 15)
+      (assert (not (null? (pool-acquire pool))))
+      (assert-equal (pool-capacity pool) 40)
+      (assert-equal (pool-grown-count pool) 24)
+      (assert-equal (pool-active-count pool) 33)
+      (acquire-n 7)
+      (assert-equal (pool-active-count pool) 40)
+      (assert (null? (pool-acquire pool)))
+      (assert-equal (pool-rejected-count pool) 1)
+      (assert-equal (pool-overflow-count pool) 3)
+      (assert-equal (pool-clear pool) 40)
+      (assert-equal (pool-active-count pool) 0)
+      (assert-equal (pool-free-count pool) 40)))
+
+  ; --- validation errors ---
+  (guard (lambda (result) (assert-equal (nth 0 result) #f))
+    (pool-create "bad-capacity" -1))
+  (guard (lambda (result) (assert-equal (nth 0 result) #f))
+    (pool-create "bad-policy" 2 "wrap"))
+  (guard (lambda (result) (assert-equal (nth 0 result) #f))
+    (pool-create "bad-limit" 3 "grow" 2))
+  (guard (lambda (result) (assert-equal (nth 0 result) #f))
+    (pool-create "bad-hook" 1 "grow" 0 42))
+
+  (print "Object pool tests passed"))
+
+(define (render) nil)

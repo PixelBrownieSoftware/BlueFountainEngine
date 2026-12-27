@@ -1,0 +1,38 @@
+; BlueFountainEngine default real-time example.
+; update(dt) runs continuously at the fixed simulation rate (60 Hz by default);
+; render runs every frame. No opt-in tick rate is required.
+
+(load-file "examples/lib/text-ui.beal")
+
+(define dot (entity-create "realtime-demo"))
+(entity-set dot "x" 80)
+(entity-set dot "direction" 1)
+(entity-set dot "ticks" 0)
+
+(define (update dt)
+  (let ((speed 240)
+        (right-limit 1232))
+    (let ((next (+ (entity-get dot "x")
+                   (* (entity-get dot "direction") (* speed dt)))))
+      (if (> next right-limit)
+          (begin
+            (entity-set dot "x" right-limit)
+            (entity-set dot "direction" -1))
+          (if (< next 24)
+              (begin
+                (entity-set dot "x" 24)
+                (entity-set dot "direction" 1))
+              (entity-set dot "x" next)))))
+  (entity-set dot "ticks" (+ (entity-get dot "ticks") 1)))
+
+(define (render)
+  (ui-draw-label 32 32 "BlueFountainEngine — real-time loop" 900 34 "left" 1 #f)
+  (ui-draw-label 32 80
+    (string-append "update(dt) @ fixed 60 Hz; simulation time: "
+                   (write-to-string (simulation-time-us)) " us")
+    1100 24 "left" 1 #f)
+  (ui-draw-label 32 120
+    (string-append "updates: " (write-to-string (entity-get dot "ticks"))
+                   "   dt uses seconds; render runs every frame")
+    1100 24 "left" 1 #f)
+  (renderer-draw-rect (entity-get dot "x") 220 32 32 60 190 255 255 1))

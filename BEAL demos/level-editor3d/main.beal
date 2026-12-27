@@ -1,0 +1,2412 @@
+; BlueFountainEngine — Hammer-style 3D level editor written in BEAL.
+;
+; Layout mimics Valve Hammer Editor: menu bar + toolbar, left tool strip,
+; four viewports (top/front/side orthographic + 3D camera), right side
+; "New Objects" palette and "Object Properties" panels, bottom status bar.
+; Everything (state, editing, UI, picking, save/load) is BEAL; the host only
+; supplies the renderer3d viewport/quads and the renderer3d draw bindings.
+;
+; Controls:
+;   Right mouse drag: orbit 3D camera     Left click: use active tool
+;   Mouse wheel: zoom (3D / ortho view)    Middle/right drag in ortho: pan view
+;   1 Select   2 Block   3 Building   4 Spawn   5 Erase
+;   Right panel: click primitives/buildings in "New Objects"
+;   Arrows: nudge selected  Q/E: rotate  Z/X: raise/lower
+;   9/0: building floors + / -   Delete: remove selected
+;   WASD: pan camera target  R/F: target up/down  Home: reset camera
+;   S: save   L: load   O: open map file browser   G: toggle grid snap
+;   U: toggle unlit/lit shading
+;   Toolbar / View menu: toggle Top/Front/Side/3D viewport visibility, Show All
+;   F1: global command overlay
+;
+; Edits BEAL demos/levels/demo3d.beal ("bfe-level3d-v1") and can also open converted
+; bfe-tscn-v1 scene files: select/move/rotate their nodes and S writes the
+; updated node transforms back into the scene .beal file.
+
+(load-file "beal/core.beal")
+(load-file "beal/prelude.beal")
+(load-file "examples/lib/input.beal")
+(load-file "beal/runtime/ui.beal")
+(load-file "examples/lib/text-ui.beal")
+(load-file "examples/lib/editable-field.beal")
+(load-file "examples/lib/math3d.beal")
+(load-file "examples/lib/camera3d.beal")
+(load-file "examples/lib/buildings3d.beal")
+(load-file "examples/lib/level3d-file.beal")
+(load-file "examples/lib/tscn.beal")
+(load-file "examples/lib/tscn-viewer.beal")
+
+; ------------------------------- layout ------------------------------------
+
+(define E3-TEXT-SCALE 0.72)
+(define E3-MENU-ROW-H 30)
+(define E3-ROW-H 22)
+(define E3-W 1280)
+(define E3-H 720)
+(define E3-MENU-H 30)
+(define E3-TOOLBAR-H 46)
+(define E3-TOP-H (+ E3-MENU-H E3-TOOLBAR-H))
+(define E3-LEFT-W 56)
+(define E3-RIGHT-W 320)
+(define E3-STATUS-H 28)
+(define E3-BOTTOM (- E3-H E3-STATUS-H))
+(define E3-VIEW-X E3-LEFT-W)
+(define E3-VIEW-Y E3-TOP-H)
+(define E3-VIEW-W (- E3-W E3-LEFT-W E3-RIGHT-W))
+(define E3-VIEW-H (- E3-BOTTOM E3-VIEW-Y))
+(define E3-VW (/ E3-VIEW-W 2))
+(define E3-VH (/ E3-VIEW-H 2))
+(define E3-TOP-VIEW   (list "top"   E3-VIEW-X                E3-VIEW-Y       E3-VW E3-VH))
+(define E3-FRONT-VIEW (list "front" (+ E3-VIEW-X E3-VW)      E3-VIEW-Y       E3-VW E3-VH))
+(define E3-SIDE-VIEW  (list "side"  E3-VIEW-X                (+ E3-VIEW-Y E3-VH) E3-VW E3-VH))
+(define E3-3D-VIEW    (list "3d"    (+ E3-VIEW-X E3-VW)      (+ E3-VIEW-Y E3-VH) E3-VW E3-VH))
+(define E3-RIGHT-X (+ E3-LEFT-W E3-VIEW-W))
+(define E3-PALETTE-Y E3-TOP-H)
+(define E3-PALETTE-H 388)
+(define E3-PROPS-Y (+ E3-PALETTE-Y E3-PALETTE-H))
+(define E3-PROPS-H (- E3-BOTTOM E3-PROPS-Y))
+
+; The editor stretches to fill the host window. Layout is recomputed from
+; renderer-size on every frame/input, with a safe headless fallback.
+(define (e3-window-size)
+  (let ((probe (try-eval '(renderer-size))))
+    (if (and (nth 0 probe)
+             (pair? (nth 1 probe))
+             (number? (car (nth 1 probe)))
+             (pair? (cdr (nth 1 probe)))
+             (number? (car (cdr (nth 1 probe)))))
+        (let ((size (nth 1 probe)))
+          (list (max 960 (floor (car size)))
+                (max 700 (floor (car (cdr size))))))
+        (list 1280 720))))
+
+(define (e3-view-rects visible x y w h)
+  (let ((count (length visible)))
+    (cond
+      ((= count 1)
+       (list (list (nth 0 visible) x y w h)))
+      ((= count 2)
+       (let ((half (/ w 2)))
+         (list (list (nth 0 visible) x y half h)
+               (list (nth 1 visible) (+ x half) y (- w half) h))))
+      ((= count 3)
+       (let ((col (/ w 2))
+             (row (/ h 2)))
+         (list (list (nth 0 visible) x y col row)
+               (list (nth 1 visible) x (+ y row) col (- h row))
+               (list (nth 2 visible) (+ x col) y (- w col) h))))
+      (else
+       (let ((half-w (/ w 2))
+             (half-h (/ h 2)))
+         (list (list (nth 0 visible) x y half-w half-h)
+               (list (nth 1 visible) (+ x half-w) y (- w half-w) half-h)
+               (list (nth 2 visible) x (+ y half-h) half-w (- h half-h))
+               (list (nth 3 visible) (+ x half-w) (+ y half-h)
+                     (- w half-w) (- h half-h))))))))
+
+(define (e3-find-view-rect rects kind x y)
+  (if (null? rects)
+      (list kind x y 0 0)
+      (if (equal? (nth 0 (car rects)) kind)
+          (car rects)
+          (e3-find-view-rect (cdr rects) kind x y))))
+
+(define (e3-layout!)
+  (let* ((size (e3-window-size))
+         (w (car size))
+         (h (car (cdr size)))
+         (menu-h 30)
+         (toolbar-h 46)
+         (top-h (+ menu-h toolbar-h))
+         (left-w 56)
+         (right-w (max 320 (min 400 (floor (* w 0.24)))))
+         (status-h 28)
+         (bottom (- h status-h))
+         (view-x left-w)
+         (view-y top-h)
+         (view-w (max 320 (- w left-w right-w)))
+         (view-h (max 240 (- bottom top-h)))
+         (visible (filter (lambda (kind) (e3-view-visible? kind))
+                          (list "top" "front" "side" "3d")))
+         (rects (e3-view-rects visible view-x view-y view-w view-h))
+         (right-x (+ left-w view-w))
+         (palette-y top-h)
+         (palette-h 388)
+         (props-y (+ palette-y palette-h))
+         (props-h (- bottom props-y)))
+    (set! E3-W w)
+    (set! E3-H h)
+    (set! E3-MENU-H menu-h)
+    (set! E3-TOOLBAR-H toolbar-h)
+    (set! E3-TOP-H top-h)
+    (set! E3-LEFT-W left-w)
+    (set! E3-RIGHT-W right-w)
+    (set! E3-STATUS-H status-h)
+    (set! E3-BOTTOM bottom)
+    (set! E3-VIEW-X view-x)
+    (set! E3-VIEW-Y view-y)
+    (set! E3-VIEW-W view-w)
+    (set! E3-VIEW-H view-h)
+    (set! E3-VW (/ view-w 2))
+    (set! E3-VH (/ view-h 2))
+    (set! E3-RIGHT-X right-x)
+    (set! E3-PALETTE-Y palette-y)
+    (set! E3-PALETTE-H palette-h)
+    (set! E3-PROPS-Y props-y)
+    (set! E3-PROPS-H props-h)
+    (set! E3-TOP-VIEW (e3-find-view-rect rects "top" view-x view-y))
+    (set! E3-FRONT-VIEW (e3-find-view-rect rects "front" view-x view-y))
+    (set! E3-SIDE-VIEW (e3-find-view-rect rects "side" view-x view-y))
+    (set! E3-3D-VIEW (e3-find-view-rect rects "3d" view-x view-y))
+    #t))
+
+(define E3-DEFAULT-PATH "BEAL demos/levels/demo3d.beal")
+(define E3-FOV 55)
+
+; Manifest projects can provide their own map and building models. A project
+; map at project-file "levels/demo3d.beal" wins; projects may also call
+; (e3-open-path (project-file "levels/<map>.beal")) from their entry file.
+(define (e3-default-map-path)
+  (if (project-id)
+      (let ((local (project-file "levels/demo3d.beal")))
+        (if (file-exists? local) local E3-DEFAULT-PATH))
+      E3-DEFAULT-PATH))
+
+(define (e3-configure-project-assets)
+  (if (project-id)
+      (let ((dir (project-file "assets/models/buildings")))
+        (if (file-directory? dir)
+            (building3d-set-asset-dir dir)
+            #t))
+      #t))
+
+; --------------------------- palette / toolbar data -------------------------
+
+(define e3-tools
+  (list (list "select" "Sel")
+        (list "block" "Blk")
+        (list "building" "Bld")
+        (list "spawn" "Spa")
+        (list "erase" "Del")))
+
+(define e3-palette
+  (append
+    (list
+      (list "Block 8 x 8 x 8"      "block" (list 8 8 8)   nil 0)
+      (list "Block 4 x 4 x 4"      "block" (list 4 4 4)   nil 0)
+      (list "Platform 16 x 1 x 16" "block" (list 16 1 16) nil 0)
+      (list "Wall 16 x 8 x 1"      "block" (list 16 8 1)  nil 0))
+    (map (lambda (name)
+           (list (string-append "Building  " name) "building" nil name
+                 (building3d-preset-default-floors name)))
+         (building3d-preset-names))))
+
+(define (e3-menu-items)
+  (list (list "file" "File" 10 54)
+        (list "edit" "Edit" 70 54)
+        (list "view" "View" 130 58)
+        (list "tools" "Tools" 194 64)
+        (list "object" "Object" 264 76)
+        (list "map" "Map" 346 60)
+        (list "compile" "Compile" 412 84)
+        (list "help" "Help" 502 60)))
+
+(define (e3-toolbar-items)
+  (list (list "new" "New" 8 58)
+        (list "open" "Open" 74 66)
+        (list "save" "Save" 148 66)
+        (list "grid" "Grid" 222 104)
+        (list "snap" "Snap" 334 104)
+        (list "cam-reset" "Reset Cam" 446 116)
+        (list "unlit" "Unlit" 570 104)
+        (list "view-top" "Top" 680 44)
+        (list "view-front" "Front" 728 52)
+        (list "view-side" "Side" 784 46)
+        (list "view-3d" "3D" 834 40)
+        (list "view-all" "All" 878 56)))
+
+(define (e3-palette-row-y index)
+  (if (< index 4)
+      (+ E3-PALETTE-Y 62 (* index E3-ROW-H))
+      (+ E3-PALETTE-Y 184 (* (- index 4) E3-ROW-H))))
+
+; -------------------------------- state ------------------------------------
+
+(define-persistent e3-state (entity-create "level-editor3d-state"))
+
+(define-persistent e3-init
+  (begin
+    (e3-configure-project-assets)
+    (let* ((default-path (e3-default-map-path))
+           (loaded (level3d-read-safe default-path)))
+      (entity-set e3-state "level" (if loaded loaded (level3d-default)))
+      (entity-set e3-state "path" default-path))
+    (entity-set e3-state "tool" "select")
+    (entity-set e3-state "block-size" (list 8 8 8))
+    (entity-set e3-state "building-preset" "south-shop")
+    (entity-set e3-state "building-floors" 3)
+    (entity-set e3-state "selected" nil)
+    (entity-set e3-state "grid" 4)
+    (entity-set e3-state "snap" #t)
+    (entity-set e3-state "unlit" #t)
+    (entity-set e3-state "show-top" #t)
+    (entity-set e3-state "show-front" #t)
+    (entity-set e3-state "show-side" #t)
+    (entity-set e3-state "show-3d" #t)
+    (entity-set e3-state "camera" (camera3d-create 0.75 0.36 42 0 5 0))
+    (entity-set e3-state "view-top" (list 0 0 5))
+    (entity-set e3-state "view-front" (list 0 8 5))
+    (entity-set e3-state "view-side" (list 0 8 5))
+    (entity-set e3-state "drag" nil)
+    (entity-set e3-state "menu-open" nil)
+    (entity-set e3-state "browser-open" #f)
+    (entity-set e3-state "browser-path" "")
+    (entity-set e3-state "browser-rows" nil)
+    (entity-set e3-state "browser-selected" 0)
+    (entity-set e3-state "browser-field" nil)
+    (entity-set e3-state "browser-message" "")
+    (entity-set e3-state "scene-mode" #f)
+    (entity-set e3-state "scene-data" nil)
+    (entity-set e3-state "scene-paths" nil)
+    (entity-set e3-state "scene-bindings" nil)
+    (entity-set e3-state "scene-deleted" nil)
+    (entity-set e3-state "scene-project-loaded" nil)
+    (entity-set e3-state "scene-project-root" nil)
+    (entity-set e3-state "status" "Ready - Hammer-style BE3D editor")
+    #t))
+
+; ----------------------------- state helpers -------------------------------
+
+(define (e3-level) (entity-get e3-state "level"))
+(define (e3-camera) (entity-get e3-state "camera"))
+(define (e3-tool) (entity-get e3-state "tool"))
+(define (e3-selected) (entity-get e3-state "selected"))
+(define (e3-grid) (entity-get e3-state "grid"))
+(define (e3-snap) (entity-get e3-state "snap"))
+
+(define (e3-status text) (entity-set e3-state "status" text))
+
+(define (e3-unlit?)
+  (not (equal? (entity-get e3-state "unlit") #f)))
+
+(define (e3-toggle-unlit)
+  (entity-set e3-state "unlit" (not (e3-unlit?)))
+  (e3-status (string-append "Shading: " (if (e3-unlit?) "UNLIT" "LIT"))))
+
+(define (e3-view-visible? kind)
+  (not (equal? (entity-get e3-state (string-append "show-" kind)) #f)))
+
+(define (e3-view-count)
+  (length (filter e3-view-visible? (list "top" "front" "side" "3d"))))
+
+(define (e3-view-kind-label kind)
+  (cond ((equal? kind "top") "Top")
+        ((equal? kind "front") "Front")
+        ((equal? kind "side") "Side")
+        (else "3D")))
+
+(define (e3-toggle-view kind)
+  (let ((field (string-append "show-" kind)))
+    (if (e3-view-visible? kind)
+        (if (<= (e3-view-count) 1)
+            (begin
+              (e3-status "At least one viewport must stay visible")
+              #f)
+            (begin
+              (entity-set e3-state field #f)
+              (e3-layout!)
+              (e3-status (string-append (e3-view-kind-label kind)
+                                        " viewport hidden"))
+              #t))
+        (begin
+          (entity-set e3-state field #t)
+          (e3-layout!)
+          (e3-status (string-append (e3-view-kind-label kind)
+                                    " viewport shown"))
+          #t))))
+
+(define (e3-all-views-visible?)
+  (and (e3-view-visible? "top") (e3-view-visible? "front")
+       (e3-view-visible? "side") (e3-view-visible? "3d")))
+
+(define (e3-show-all-views)
+  (entity-set e3-state "show-top" #t)
+  (entity-set e3-state "show-front" #t)
+  (entity-set e3-state "show-side" #t)
+  (entity-set e3-state "show-3d" #t)
+  (e3-layout!)
+  (e3-status "All viewports shown"))
+
+(e3-layout!)
+
+(define (e3-set-level level)
+  (entity-set e3-state "level" level)
+  (entity-set e3-state "selected" nil))
+
+(define (e3-set-objects objs)
+  (let ((level (e3-level)))
+    (entity-set e3-state "level"
+      (list "bfe-level3d-v1" (level3d-name level) (level3d-spawn level) objs)))
+  (if (e3-scene-mode?) (e3-scene-sync-live) nil))
+
+(define (e3-set-spawn-xyz x y z)
+  (let ((level (e3-level)))
+    (entity-set e3-state "level"
+      (list "bfe-level3d-v1" (level3d-name level) (list x y z)
+            (level3d-objects level)))))
+
+(define (e3-list-replace items index value)
+  (if (= index 0)
+      (cons value (cdr items))
+      (cons (car items) (e3-list-replace (cdr items) (- index 1) value))))
+
+(define (e3-list-remove items index)
+  (if (= index 0)
+      (cdr items)
+      (cons (car items) (e3-list-remove (cdr items) (- index 1)))))
+
+(define (e3-selected-object)
+  (let ((index (e3-selected)))
+    (if index (nth index (level3d-objects (e3-level))) nil)))
+
+(define (e3-replace-selected obj)
+  (let ((index (e3-selected)))
+    (if index
+        (e3-set-objects (e3-list-replace (level3d-objects (e3-level)) index obj))
+        nil)))
+
+(define (e3-add-object obj)
+  (let ((objs (level3d-objects (e3-level))))
+    (e3-set-objects (append objs (list obj)))
+    (entity-set e3-state "selected" (length objs))
+    obj))
+
+(define (e3-delete-index index)
+  (if (e3-scene-mode?)
+      (e3-scene-delete-index index)
+      (let ((selected (e3-selected)))
+        (e3-set-objects (e3-list-remove (level3d-objects (e3-level)) index))
+        (if selected
+            (if (= selected index)
+                (entity-set e3-state "selected" nil)
+                (if (> selected index)
+                    (entity-set e3-state "selected" (- selected 1))
+                    nil))))))
+
+(define (e3-remove-selected)
+  (let ((index (e3-selected)))
+    (if index
+        (begin (e3-delete-index index) (e3-status "Object deleted"))
+        (e3-status "Nothing selected"))))
+
+(define (e3-snap-value value)
+  (if (e3-snap)
+      (let ((g (e3-grid)))
+        (* g (floor (+ (/ value g) 0.5))))
+      value))
+
+(define (e3-cycle-grid)
+  (let ((grid (e3-grid)))
+    (entity-set e3-state "grid"
+      (cond ((= grid 1) 2) ((= grid 2) 4) ((= grid 4) 8)
+            ((= grid 8) 16) (else 1)))
+    (e3-status (string-append "Grid spacing: " (write-to-string (e3-grid))))))
+
+(define (e3-toggle-snap)
+  (entity-set e3-state "snap" (not (e3-snap)))
+  (e3-status (string-append "Snap to grid: " (if (e3-snap) "ON" "OFF"))))
+
+(define (e3-reset-camera)
+  (let ((cam (e3-camera)))
+    (entity-set cam "yaw" 0.75)
+    (entity-set cam "pitch" 0.36)
+    (entity-set cam "distance" 42)
+    (entity-set cam "tx" 0)
+    (entity-set cam "ty" 5)
+    (entity-set cam "tz" 0))
+  (entity-set e3-state "view-top" (list 0 0 5))
+  (entity-set e3-state "view-front" (list 0 8 5))
+  (entity-set e3-state "view-side" (list 0 8 5))
+  (e3-status "Camera reset"))
+
+(define (e3-save)
+  (if (e3-scene-mode?)
+      (e3-save-scene)
+      (let ((path (entity-get e3-state "path")))
+        (if (level3d-write path (e3-level))
+            (e3-status (string-append "Saved " path))
+            (e3-status "Save failed")))))
+
+(define (e3-open-path path)
+  (let ((loaded (level3d-read-safe path)))
+    (if loaded
+        (begin
+          (entity-set e3-state "scene-mode" #f)
+          (entity-set e3-state "scene-data" nil)
+          (entity-set e3-state "scene-paths" nil)
+          (entity-set e3-state "scene-bindings" nil)
+          (entity-set e3-state "scene-deleted" nil)
+          (entity-set e3-state "path" path)
+          (e3-set-level loaded)
+          (e3-status (string-append "Loaded " path))
+          #t)
+        (let ((scene (tscn-read-safe path)))
+          (if scene
+              (e3-open-scene path scene)
+              (begin
+                (e3-status (string-append "Load failed / invalid map or scene: " path))
+                #f))))))
+
+(define (e3-load)
+  (e3-open-path (entity-get e3-state "path")))
+
+(define (e3-new-map)
+  (entity-set e3-state "scene-mode" #f)
+  (entity-set e3-state "scene-data" nil)
+  (entity-set e3-state "scene-paths" nil)
+  (entity-set e3-state "scene-bindings" nil)
+  (entity-set e3-state "scene-deleted" nil)
+  (e3-set-level (level3d-default))
+  (e3-status "New map created"))
+
+; ------------------------ converted TSCN scene editing ----------------------
+; The map editor can also open bfe-tscn-v1 converted location scenes. Each
+; visible node backed by a viewer item (CSGBox3D/CSGSphere3D/CSGPolygon3D or
+; an instance) becomes an editable proxy block in the Hammer views; the 3D
+; view draws the real converted scene through tscn-viewer. Saving writes
+; translation/yaw edits back into the node transforms of the scene .beal file.
+
+(define (e3-scene-mode?)
+  (equal? (entity-get e3-state "scene-mode") #t))
+
+(define (e3-scene-visibility data node path)
+  (if (or (tscn-viewer-contains? path "SubViewportContainer")
+          (tscn-viewer-contains? path "Preserved"))
+      #f nil))
+
+(define (e3-path-absolute? path)
+  (and (string? path) (> (string-byte-length path) 0)
+       (or (= (string-byte-code path 0) 47) (= (string-byte-code path 0) 92))))
+
+(define (e3-scene-project-root path)
+  (let* ((dir (e3-path-dirname path))
+         (p1 (e3-path-parent dir))
+         (p2 (e3-path-parent p1)))
+    (cond
+      ((file-exists? (e3-path-join p1 "manifest.beal")) p1)
+      ((file-exists? (e3-path-join p2 "manifest.beal")) p2)
+      (else p1))))
+
+(define (e3-load-scene-project-for path)
+  (let* ((root (e3-scene-project-root path))
+         (previous (entity-get e3-state "scene-project-root")))
+    (if (or (not (equal? previous root))
+            (not (entity-get e3-state "scene-project-loaded")))
+        (begin
+          (entity-set e3-state "scene-project-root" root)
+          (entity-set tscn-viewer-state "scene-project-root" root)
+          (entity-set tscn-viewer-handler "scene-project-root" root)
+          (let ((objects (e3-path-join root "project_objects.beal"))
+                (config (e3-path-join root "scene_editor.beal")))
+            (if (file-exists? objects) (load-file objects) #t)
+            (if (file-exists? config) (load-file config) #t))
+          (entity-set e3-state "scene-project-loaded" #t))
+        #t)))
+
+(define (e3-assoc-set fields key value)
+  (cond
+    ((null? fields) (list (list key value)))
+    ((equal? (car (car fields)) key)
+     (cons (list key value) (cdr fields)))
+    (else
+      (cons (car fields) (e3-assoc-set (cdr fields) key value)))))
+
+(define (e3-mat3-det a)
+  (+ (* (nth 0 a) (- (* (nth 4 a) (nth 8 a)) (* (nth 5 a) (nth 7 a))))
+     (* (nth 1 a) (- (* (nth 5 a) (nth 6 a)) (* (nth 3 a) (nth 8 a))))
+     (* (nth 2 a) (- (* (nth 3 a) (nth 7 a)) (* (nth 4 a) (nth 6 a))))))
+
+(define (e3-mat3-mul a b)
+  (list
+    (+ (* (nth 0 a) (nth 0 b)) (* (nth 1 a) (nth 3 b)) (* (nth 2 a) (nth 6 b)))
+    (+ (* (nth 0 a) (nth 1 b)) (* (nth 1 a) (nth 4 b)) (* (nth 2 a) (nth 7 b)))
+    (+ (* (nth 0 a) (nth 2 b)) (* (nth 1 a) (nth 5 b)) (* (nth 2 a) (nth 8 b)))
+    (+ (* (nth 3 a) (nth 0 b)) (* (nth 4 a) (nth 3 b)) (* (nth 5 a) (nth 6 b)))
+    (+ (* (nth 3 a) (nth 1 b)) (* (nth 4 a) (nth 4 b)) (* (nth 5 a) (nth 7 b)))
+    (+ (* (nth 3 a) (nth 2 b)) (* (nth 4 a) (nth 5 b)) (* (nth 5 a) (nth 8 b)))
+    (+ (* (nth 6 a) (nth 0 b)) (* (nth 7 a) (nth 3 b)) (* (nth 8 a) (nth 6 b)))
+    (+ (* (nth 6 a) (nth 1 b)) (* (nth 7 a) (nth 4 b)) (* (nth 8 a) (nth 7 b)))
+    (+ (* (nth 6 a) (nth 2 b)) (* (nth 7 a) (nth 5 b)) (* (nth 8 a) (nth 8 b)))))
+
+(define (e3-mat3-mul-vec a v)
+  (list
+    (+ (* (nth 0 a) (nth 0 v)) (* (nth 1 a) (nth 1 v)) (* (nth 2 a) (nth 2 v)))
+    (+ (* (nth 3 a) (nth 0 v)) (* (nth 4 a) (nth 1 v)) (* (nth 5 a) (nth 2 v)))
+    (+ (* (nth 6 a) (nth 0 v)) (* (nth 7 a) (nth 1 v)) (* (nth 8 a) (nth 2 v)))))
+
+(define (e3-mat3-inv m)
+  (let ((det (e3-mat3-det m)))
+    (let ((det (if (= det 0) 1 det)))
+      (list
+        (/ (- (* (nth 4 m) (nth 8 m)) (* (nth 5 m) (nth 7 m))) det)
+        (/ (- (* (nth 2 m) (nth 7 m)) (* (nth 1 m) (nth 8 m))) det)
+        (/ (- (* (nth 1 m) (nth 5 m)) (* (nth 2 m) (nth 4 m))) det)
+        (/ (- (* (nth 5 m) (nth 6 m)) (* (nth 3 m) (nth 8 m))) det)
+        (/ (- (* (nth 0 m) (nth 8 m)) (* (nth 2 m) (nth 6 m))) det)
+        (/ (- (* (nth 2 m) (nth 3 m)) (* (nth 0 m) (nth 5 m))) det)
+        (/ (- (* (nth 3 m) (nth 7 m)) (* (nth 4 m) (nth 6 m))) det)
+        (/ (- (* (nth 1 m) (nth 6 m)) (* (nth 0 m) (nth 7 m))) det)
+        (/ (- (* (nth 0 m) (nth 4 m)) (* (nth 1 m) (nth 3 m))) det)))))
+
+(define (e3-tf-linear t)
+  (list (nth 0 t) (nth 1 t) (nth 2 t)
+        (nth 3 t) (nth 4 t) (nth 5 t)
+        (nth 6 t) (nth 7 t) (nth 8 t)))
+
+(define (e3-tf-trans t) (list (nth 9 t) (nth 10 t) (nth 11 t)))
+
+(define (e3-tf-compose linear trans)
+  (append linear (list (nth 0 trans) (nth 1 trans) (nth 2 trans))))
+
+(define (e3-tf-inv t)
+  (let* ((lin (e3-tf-linear t))
+         (inv (e3-mat3-inv lin))
+         (tr (e3-tf-trans t))
+         (it (e3-mat3-mul-vec inv tr)))
+    (e3-tf-compose inv (list (- 0 (nth 0 it)) (- 0 (nth 1 it)) (- 0 (nth 2 it))))))
+
+(define (e3-tf-mul a b)
+  (let* ((la (e3-tf-linear a))
+         (lb (e3-tf-linear b))
+         (ta (e3-tf-trans a))
+         (tb (e3-tf-trans b))
+         (rot (e3-mat3-mul-vec la tb))
+         (lin (e3-mat3-mul la lb)))
+    (e3-tf-compose lin
+      (list (+ (nth 0 ta) (nth 0 rot))
+            (+ (nth 1 ta) (nth 1 rot))
+            (+ (nth 2 ta) (nth 2 rot))))))
+
+(define (e3-yaw-linear deg)
+  (let ((r (* deg (/ 3.141592653589793 180))))
+    (let ((c (cos r)) (s (sin r)))
+      (list c 0 s 0 1 0 (- 0 s) 0 c))))
+
+(define (e3-tf-rotate-world-yaw t deg)
+  (let* ((lin (e3-tf-linear t))
+         (tr (e3-tf-trans t))
+         (newlin (e3-mat3-mul (e3-yaw-linear deg) lin)))
+    (e3-tf-compose newlin tr)))
+
+(define (e3-tf-translate t delta)
+  (let ((tr (e3-tf-trans t)))
+    (e3-tf-compose (e3-tf-linear t)
+      (list (+ (nth 0 tr) (nth 0 delta))
+            (+ (nth 1 tr) (nth 1 delta))
+            (+ (nth 2 tr) (nth 2 delta))))))
+
+(define (e3-tscn-set-transform node tf)
+  (let* ((props (tscn-node-properties node))
+         (value (append (list "transform3d") tf)))
+    (e3-assoc-set node "properties" (e3-assoc-set props "transform" value))))
+
+(define (e3-scene-index-nodes nodes)
+  (let ((by-path (entity-create "e3-scene-by-path")))
+    (tscn-viewer-index-nodes nodes by-path)
+    by-path))
+
+(define (e3-scene-parent-transform node by-path world)
+  (let ((parent (tscn-node-parent node)))
+    (if (and (string? parent) (> (string-byte-length parent) 0))
+        (let ((pnode (entity-get by-path parent)))
+          (if pnode
+              (tscn-viewer-node-transform pnode by-path world)
+              tscn-viewer-identity))
+        tscn-viewer-identity)))
+
+(define (e3-scene-item-block item world)
+  (let* ((ext (tscn-viewer-item-extent item))
+         (x0 (nth 0 ext)) (y0 (nth 1 ext)) (z0 (nth 2 ext))
+         (x1 (nth 3 ext)) (y1 (nth 4 ext)) (z1 (nth 5 ext))
+         (sx (max 0.05 (- x1 x0)))
+         (sy (max 0.05 (- y1 y0)))
+         (sz (max 0.05 (- z1 z0)))
+         (cx (/ (+ x0 x1) 2))
+         (cy (/ (+ y0 y1) 2))
+         (cz (/ (+ z0 z1) 2)))
+    (list "block" cx cy cz sx sy sz (tscn-viewer-yaw world))))
+
+(define (e3-scene-collect nodes scene by-path world vis-cache objs paths binds)
+  (if (null? nodes)
+      (list (reverse objs) (reverse paths) (reverse binds))
+      (let* ((node (car nodes))
+             (path (tscn-viewer-node-path node))
+             (visible (tscn-viewer-node-visible? scene node by-path vis-cache))
+             (item (if visible (tscn-viewer-node-item scene node by-path world) nil))
+             (k (if item (nth 0 item) ""))
+             (skip (or (not item)
+                       (and (equal? k "instance")
+                            (let ((ipath (nth 5 item)))
+                              (or (tscn-viewer-skip-instance? ipath node)
+                                  (tscn-viewer-actor-instance? ipath node)))))))
+        (if skip
+            (e3-scene-collect (cdr nodes) scene by-path world vis-cache objs paths binds)
+            (let* ((wtf (tscn-viewer-node-transform node by-path world))
+                   (blk (e3-scene-item-block item wtf))
+                   (center (list (nth 1 blk) (nth 2 blk) (nth 3 blk)))
+                   (yaw (nth 7 blk))
+                   (binding (list path wtf center yaw)))
+              (e3-scene-collect (cdr nodes) scene by-path world vis-cache
+                (cons blk objs) (cons path paths) (cons binding binds)))))))
+
+(define (e3-scene-frame-camera)
+  (let* ((home (entity-get tscn-viewer-state "home-camera"))
+         (bounds (entity-get tscn-viewer-state "bounds"))
+         (cam (e3-camera)))
+    (if (and (pair? home) (pair? bounds))
+        (let* ((yaw (nth 0 home))
+               (pitch (nth 1 home))
+               (dist (clamp (nth 2 home) 20 5000))
+               (minx (nth 0 bounds)) (miny (nth 1 bounds)) (minz (nth 2 bounds))
+               (maxx (nth 3 bounds)) (maxy (nth 4 bounds)) (maxz (nth 5 bounds))
+               (cx (/ (+ minx maxx) 2))
+               (cy (/ (+ miny maxy) 2))
+               (cz (/ (+ minz maxz) 2))
+               (spanx (max 1 (- maxx minx)))
+               (spany (max 1 (- maxy miny)))
+               (spanz (max 1 (- maxz minz)))
+               (vw (max 64 E3-VW))
+               (vh (max 64 E3-VH))
+               (fit (lambda (a b)
+                      (clamp (min (/ (* vw 0.88) a)
+                                  (/ (* vh 0.88) b))
+                             0.05 40)))
+               (scale-top (fit spanx spanz))
+               (scale-front (fit spanx spany))
+               (scale-side (fit spanz spany)))
+          (entity-set cam "yaw" yaw)
+          (entity-set cam "pitch" pitch)
+          (entity-set cam "distance" dist)
+          (entity-set cam "tx" cx)
+          (entity-set cam "ty" cy)
+          (entity-set cam "tz" cz)
+          (entity-set e3-state "view-top" (list cx cz scale-top))
+          (entity-set e3-state "view-front" (list cx cy scale-front))
+          (entity-set e3-state "view-side" (list cz cy scale-side)))
+        (if (pair? home)
+            (let* ((yaw (nth 0 home))
+                   (pitch (nth 1 home))
+                   (dist (clamp (nth 2 home) 20 5000))
+                   (tx (nth 3 home)) (ty (nth 4 home)) (tz (nth 5 home)))
+              (entity-set cam "yaw" yaw)
+              (entity-set cam "pitch" pitch)
+              (entity-set cam "distance" dist)
+              (entity-set cam "tx" tx)
+              (entity-set cam "ty" ty)
+              (entity-set cam "tz" tz)
+              (entity-set e3-state "view-top" (list tx tz 5))
+              (entity-set e3-state "view-front" (list tx ty 5))
+              (entity-set e3-state "view-side" (list tz ty 5)))
+            (e3-reset-camera)))))
+
+(define (e3-open-scene path scene)
+  (e3-load-scene-project-for path)
+  ; Edit authored node transforms, not project runtime overrides.
+  (tscn-viewer-set-transform-resolver nil)
+  (tscn-viewer-set-backdrop-drawer nil)
+  (tscn-viewer-set-visibility-filter e3-scene-visibility)
+  (let ((opened (tscn-viewer-open path "Scene editor")))
+    (if (not opened)
+        (begin
+          (e3-status (string-append "Could not load scene: " path))
+          #f)
+        (let* ((nodes (tscn-nodes scene))
+               (by-path (e3-scene-index-nodes nodes))
+               (world (entity-create "e3-scene-world"))
+               (vis-cache (entity-create "e3-scene-visible"))
+               (collected (e3-scene-collect nodes scene by-path world vis-cache nil nil nil))
+               (objs (nth 0 collected))
+               (paths (nth 1 collected))
+               (binds (nth 2 collected))
+               (title (tscn-source scene)))
+          (entity-set e3-state "path" path)
+          (entity-set e3-state "scene-mode" #t)
+          (entity-set e3-state "scene-data" scene)
+          (entity-set e3-state "scene-paths" paths)
+          (entity-set e3-state "scene-bindings" binds)
+          (entity-set e3-state "scene-deleted" nil)
+          (entity-set e3-state "level" (list "bfe-level3d-v1" title (list 0 0 0) objs))
+          (entity-set e3-state "selected" nil)
+          (e3-scene-frame-camera)
+          (e3-status (string-append "Editing scene: " path))
+          #t))))
+
+(define (e3-scene-find-update updates path)
+  (cond
+    ((null? updates) nil)
+    ((equal? (nth 0 (car updates)) path) (car updates))
+    (else (e3-scene-find-update (cdr updates) path))))
+
+(define (e3-scene-apply-updates nodes updates by-path world)
+  (if (null? nodes)
+      nil
+      (let* ((node (car nodes))
+             (path (tscn-viewer-node-path node))
+             (upd (e3-scene-find-update updates path)))
+        (cons (if upd (e3-tscn-set-transform node (nth 1 upd)) node)
+              (e3-scene-apply-updates (cdr nodes) updates by-path world)))))
+
+(define (e3-scene-path-under? path prefix)
+  (let ((plen (string-byte-length prefix))
+        (nlen (string-byte-length path)))
+    (or (equal? path prefix)
+        (and (> nlen plen)
+             (equal? (string-byte-take path plen) prefix)
+             (= (string-byte-code path plen) 47)))))
+
+(define (e3-scene-path-deleted? path deleted)
+  (if (null? deleted)
+      #f
+      (if (e3-scene-path-under? path (car deleted))
+          #t
+          (e3-scene-path-deleted? path (cdr deleted)))))
+
+(define (e3-scene-filter-nodes nodes deleted)
+  (if (null? nodes)
+      nil
+      (let ((node (car nodes)))
+        (if (e3-scene-path-deleted? (tscn-viewer-node-path node) deleted)
+            (e3-scene-filter-nodes (cdr nodes) deleted)
+            (cons node (e3-scene-filter-nodes (cdr nodes) deleted))))))
+
+(define (e3-scene-build-updates objects bindings)
+  (if (null? objects)
+      nil
+      (let* ((obj (car objects))
+             (bind (car bindings))
+             (path (nth 0 bind))
+             (old-world (nth 1 bind))
+             (old-center (nth 2 bind))
+             (old-yaw (nth 3 bind))
+             (new-center (list (nth 1 obj) (nth 2 obj) (nth 3 obj)))
+             (new-yaw (nth 7 obj))
+             (delta (list (- (nth 0 new-center) (nth 0 old-center))
+                          (- (nth 1 new-center) (nth 1 old-center))
+                          (- (nth 2 new-center) (nth 2 old-center))))
+             (dyaw (- new-yaw old-yaw))
+             (world (e3-tf-translate (e3-tf-rotate-world-yaw old-world dyaw) delta)))
+        (cons (list path world new-center new-yaw)
+              (e3-scene-build-updates (cdr objects) (cdr bindings))))))
+
+(define (e3-scene-local-updates updates scene)
+  (let* ((nodes (tscn-nodes scene))
+         (by-path (e3-scene-index-nodes nodes))
+         (world (entity-create "e3-scene-world")))
+    (letrec
+      ((walk
+         (lambda (rest acc)
+           (if (null? rest)
+               (reverse acc)
+               (let* ((upd (car rest))
+                      (path (nth 0 upd))
+                      (node (entity-get by-path path))
+                      (parent-tf (if node
+                                     (e3-scene-parent-transform node by-path world)
+                                     tscn-viewer-identity))
+                      (local (e3-tf-mul (e3-tf-inv parent-tf) (nth 1 upd))))
+                 (walk (cdr rest) (cons (list path local) acc)))))))
+      (walk updates nil))))
+
+(define (e3-scene-updated)
+  (let* ((scene (entity-get e3-state "scene-data"))
+         (objects (level3d-objects (e3-level)))
+         (bindings (entity-get e3-state "scene-bindings"))
+         (deleted (or (entity-get e3-state "scene-deleted") nil))
+         (updates (e3-scene-build-updates objects bindings))
+         (local-updates (e3-scene-local-updates updates scene))
+         (nodes (e3-scene-filter-nodes (tscn-nodes scene) deleted))
+         (scene1 (cons (car scene) (e3-assoc-set (cdr scene) "nodes"
+                          (e3-scene-apply-updates
+                            nodes local-updates
+                            (e3-scene-index-nodes nodes)
+                            (entity-create "e3-scene-world"))))))
+    (list scene1 updates)))
+
+; Keep the 3D scene viewer in sync with in-memory scene edits.
+(define (e3-scene-sync-live)
+  (if (not (e3-scene-mode?))
+      nil
+      (let* ((result (e3-scene-updated))
+             (scene1 (nth 0 result))
+             (updates (nth 1 result))
+             (path (entity-get e3-state "path")))
+        (entity-set e3-state "scene-data" scene1)
+        (entity-set e3-state "scene-bindings"
+          (map (lambda (b) (list (nth 0 b) (nth 1 b) (nth 2 b) (nth 3 b)))
+               updates))
+        (entity-set e3-state "scene-deleted" nil)
+        (tscn-viewer-replace scene1 path (tscn-source scene1))
+        #t)))
+
+(define (e3-save-scene)
+  (let* ((path (entity-get e3-state "path"))
+         (result (e3-scene-updated))
+         (scene1 (nth 0 result))
+         (updates (nth 1 result)))
+    (if (tscn-write path scene1)
+        (begin
+          (entity-set e3-state "scene-data" scene1)
+          (entity-set e3-state "scene-bindings"
+            (map (lambda (b) (list (nth 0 b) (nth 1 b) (nth 2 b) (nth 3 b))) updates))
+          (entity-set e3-state "scene-deleted" nil)
+          (e3-status (string-append "Saved scene " path))
+          #t)
+        (begin
+          (e3-status (string-append "Scene save failed: " path))
+          #f))))
+
+(define (e3-scene-delete-index index)
+  (let* ((paths (entity-get e3-state "scene-paths"))
+         (path (if (and (>= index 0) (< index (length paths))) (nth index paths) nil)))
+    (if (not path)
+        nil
+        (begin
+          (entity-set e3-state "scene-deleted"
+            (cons path (or (entity-get e3-state "scene-deleted") nil)))
+          (let* ((objs (level3d-objects (e3-level)))
+                 (binds (entity-get e3-state "scene-bindings")))
+            (letrec
+              ((filter-objs
+                 (lambda (os ps bs acc-o acc-p acc-b)
+                   (if (null? os)
+                       (begin
+                         (entity-set e3-state "level"
+                           (list "bfe-level3d-v1" (level3d-name (e3-level))
+                                 (level3d-spawn (e3-level)) (reverse acc-o)))
+                         (entity-set e3-state "scene-paths" (reverse acc-p))
+                         (entity-set e3-state "scene-bindings" (reverse acc-b))
+                         (entity-set e3-state "selected" nil))
+                       (let ((pp (car ps)))
+                         (if (e3-scene-path-under? pp path)
+                             (filter-objs (cdr os) (cdr ps) (cdr bs) acc-o acc-p acc-b)
+                             (filter-objs (cdr os) (cdr ps) (cdr bs)
+                               (cons (car os) acc-o) (cons pp acc-p) (cons (car bs) acc-b))))))))
+              (filter-objs objs paths binds nil nil nil)))
+          (e3-scene-sync-live)
+          (e3-status (string-append "Scene node removed: " path))
+          #t))))
+
+; ------------------------- map file browser --------------------------------
+
+(define e3-browser-page-size 12)
+
+(define (e3-string-less? a b)
+  (e3-string-less-loop a b 0 (string-byte-length a) (string-byte-length b)))
+
+(define (e3-string-less-loop a b index na nb)
+  (cond
+    ((and (>= index na) (>= index nb)) #f)
+    ((>= index na) #t)
+    ((>= index nb) #f)
+    (else
+      (let ((ca (string-byte-code a index))
+            (cb (string-byte-code b index)))
+        (if (= ca cb)
+            (e3-string-less-loop a b (+ index 1) na nb)
+            (< ca cb))))))
+
+(define (e3-insert-string value items)
+  (cond
+    ((null? items) (list value))
+    ((e3-string-less? value (car items)) (cons value items))
+    (else (cons (car items) (e3-insert-string value (cdr items))))))
+
+(define (e3-sort-strings-loop items acc)
+  (if (null? items)
+      acc
+      (e3-sort-strings-loop (cdr items)
+        (e3-insert-string (car items) acc))))
+
+(define (e3-sort-strings items)
+  (e3-sort-strings-loop items nil))
+
+(define (e3-starts-with? text prefix)
+  (let ((n (string-byte-length text))
+        (m (string-byte-length prefix)))
+    (and (>= n m) (equal? (string-byte-take text m) prefix))))
+
+(define (e3-ends-with? text suffix)
+  (let ((n (string-byte-length text))
+        (m (string-byte-length suffix)))
+    (and (>= n m) (equal? (string-byte-drop text (- n m)) suffix))))
+
+(define (e3-hidden-name? name)
+  (and (> (string-byte-length name) 0)
+       (= (string-byte-code name 0) 46)))
+
+(define (e3-trim-left text)
+  (if (= (string-byte-length text) 0)
+      text
+      (let ((code (string-byte-code text 0)))
+        (if (or (= code 32) (= code 9) (= code 10) (= code 13))
+            (e3-trim-left (string-byte-drop text 1))
+            text))))
+
+(define (e3-trim-right-loop text index)
+  (if (<= index 0)
+      ""
+      (let ((code (string-byte-code text (- index 1))))
+        (if (or (= code 32) (= code 9) (= code 10) (= code 13))
+            (e3-trim-right-loop text (- index 1))
+            (e3-trim-left (string-byte-take text index))))))
+
+(define (e3-trim text)
+  (e3-trim-right-loop text (string-byte-length text)))
+
+(define (e3-env-home)
+  (let ((home (getenv "HOME")))
+    (if (and (string? home) (> (string-byte-length home) 0))
+        home
+        (let ((profile (getenv "USERPROFILE")))
+          (if (and (string? profile) (> (string-byte-length profile) 0))
+              profile
+              nil)))))
+
+(define (e3-expand-home path)
+  (if (and (> (string-byte-length path) 0)
+           (= (string-byte-code path 0) 126))
+      (let ((home (e3-env-home)))
+        (if (and (string? home)
+                 (or (= (string-byte-length path) 1)
+                     (= (string-byte-code path 1) 47)
+                     (= (string-byte-code path 1) 92)))
+            (if (= (string-byte-length path) 1)
+                home
+                (string-append home (string-byte-drop path 1)))
+            path))
+      path))
+
+(define (e3-trim-trailing-separators path)
+  (if (<= (string-byte-length path) 1)
+      path
+      (let ((last (string-byte-code path (- (string-byte-length path) 1))))
+        (if (or (= last 47) (= last 92))
+            (let ((parent (string-byte-take path (- (string-byte-length path) 1))))
+              (if (and (= (string-byte-length parent) 2)
+                       (= (string-byte-code parent 1) 58))
+                  path
+                  (e3-trim-trailing-separators parent)))
+            path))))
+
+(define (e3-normalize-path path)
+  (if (not (string? path))
+      ""
+      (e3-trim-trailing-separators
+        (e3-expand-home (e3-trim path)))))
+
+(define (e3-last-separator-index text index)
+  (if (< index 0)
+      nil
+      (let ((code (string-byte-code text index)))
+        (if (or (= code 47) (= code 92))
+            index
+            (e3-last-separator-index text (- index 1))))))
+
+(define (e3-path-parent path)
+  (let ((trimmed (e3-normalize-path path)))
+    (let ((length (string-byte-length trimmed)))
+      (cond
+        ((= length 0) ".")
+        ((or (<= length 1)
+             (and (= length 3)
+                  (= (string-byte-code trimmed 1) 58)
+                  (or (= (string-byte-code trimmed 2) 47)
+                      (= (string-byte-code trimmed 2) 92))))
+         trimmed)
+        (else
+          (let ((index (e3-last-separator-index trimmed (- length 1))))
+            (cond
+              ((null? index) ".")
+              ((= index 0) (string-byte-take trimmed 1))
+              (else
+                (let ((parent (string-byte-take trimmed index)))
+                  (if (and (= (string-byte-length parent) 2)
+                           (= (string-byte-code parent 1) 58))
+                      (string-append parent "/")
+                      parent))))))))))
+
+(define (e3-path-dirname path)
+  (let ((trimmed (e3-normalize-path path)))
+    (if (= (string-byte-length trimmed) 0)
+        "."
+        (let ((index (e3-last-separator-index trimmed (- (string-byte-length trimmed) 1))))
+          (cond
+            ((null? index) ".")
+            ((= index 0) (string-byte-take trimmed 1))
+            (else (string-byte-take trimmed index)))))))
+
+(define (e3-path-join root name)
+  (if (= (string-byte-length root) 0)
+      name
+      (let ((last (string-byte-code root (- (string-byte-length root) 1))))
+        (if (or (= last 47) (= last 92))
+            (string-append root name)
+            (string-append root "/" name)))))
+
+(define (e3-browser-open?) (entity-get e3-state "browser-open"))
+(define (e3-browser-path) (entity-get e3-state "browser-path"))
+(define (e3-browser-rows) (entity-get e3-state "browser-rows"))
+(define (e3-browser-row-count) (length (e3-browser-rows)))
+(define (e3-browser-selected) (entity-get e3-state "browser-selected"))
+(define (e3-browser-field) (entity-get e3-state "browser-field"))
+
+(define (e3-browser-set-message text)
+  (entity-set e3-state "browser-message" text))
+
+(define (e3-browser-text-mode flag)
+  (try-eval (list 'input-text-mode flag))
+  flag)
+
+(define (e3-browser-list-rows path)
+  (let ((names (dir-list path)))
+    (if (not (pair? names))
+        (list (list ".." "parent"))
+        (let* ((visible (filter (lambda (name) (not (e3-hidden-name? name))) names))
+               (dirs (e3-sort-strings
+                       (filter (lambda (name)
+                                 (file-directory? (e3-path-join path name)))
+                               visible)))
+               (files (e3-sort-strings
+                        (filter (lambda (name)
+                                  (and (e3-ends-with? name ".beal")
+                                       (not (file-directory?
+                                              (e3-path-join path name)))))
+                                visible))))
+          (append
+            (list (list ".." "parent"))
+            (map (lambda (name) (list name "dir")) dirs)
+            (map (lambda (name) (list name "file")) files))))))
+
+(define (e3-browser-refresh path)
+  (let ((normalized (e3-normalize-path path)))
+    (if (not (file-directory? normalized))
+        (begin
+          (e3-browser-set-message
+            (string-append "Folder does not exist: " normalized))
+          #f)
+        (begin
+          (entity-set e3-state "browser-path" normalized)
+          (entity-set e3-state "browser-rows"
+            (e3-browser-list-rows normalized))
+          (entity-set e3-state "browser-selected" 0)
+          (let ((field (e3-browser-field)))
+            (if field (edit-set-text field normalized)))
+          (e3-browser-set-message
+            "Choose a .beal map/scene file or folder, or type a path")
+          #t))))
+
+(define (e3-browser-close)
+  (entity-set e3-state "browser-open" #f)
+  (entity-set e3-state "browser-rows" nil)
+  (entity-set e3-state "browser-field" nil)
+  (e3-browser-set-message "")
+  (e3-browser-text-mode #f)
+  (e3-status "Map open cancelled")
+  #t)
+
+(define (e3-browser-open)
+  (let* ((current (entity-get e3-state "path"))
+         (normalized (if (string? current) (e3-normalize-path current) ""))
+         (dir (if (> (string-byte-length normalized) 0)
+                  (e3-path-dirname normalized)
+                  "."))
+         (start (if (file-directory? dir) dir ".")))
+    (entity-set e3-state "menu-open" nil)
+    (entity-set e3-state "browser-open" #t)
+    (e3-browser-text-mode #t)
+    (entity-set e3-state "browser-field"
+      (edit-field start 1024 (lambda (text) #t)))
+    (e3-browser-refresh start)
+    #t))
+
+(define (e3-browser-select index)
+  (let ((count (length (e3-browser-rows))))
+    (if (<= count 0)
+        0
+        (let ((selected (ui-clamp index 0 (- count 1))))
+          (entity-set e3-state "browser-selected" selected)
+          selected))))
+
+(define (e3-browser-move direction)
+  (e3-browser-select
+    (ui-menu-move (e3-browser-selected)
+                  (length (e3-browser-rows))
+                  (if (< direction 0) "up" "down"))))
+
+(define (e3-browser-page-start)
+  (- (e3-browser-selected)
+     (mod (e3-browser-selected) e3-browser-page-size)))
+
+(define (e3-browser-row-index-loop rows name kind index)
+  (cond
+    ((null? rows) nil)
+    ((and (equal? (nth 0 (car rows)) name)
+          (or (not (string? kind)) (equal? (nth 1 (car rows)) kind)))
+     index)
+    (else
+      (e3-browser-row-index-loop (cdr rows) name kind (+ index 1)))))
+
+(define (e3-browser-find-row name kind)
+  (e3-browser-row-index-loop (e3-browser-rows) name kind 0))
+
+(define (e3-browser-open-map path)
+  (let ((normalized (e3-normalize-path path)))
+    (if (e3-open-path normalized)
+        (begin
+          (entity-set e3-state "browser-open" #f)
+          (entity-set e3-state "browser-rows" nil)
+          (entity-set e3-state "browser-field" nil)
+          (e3-browser-set-message "")
+          (e3-browser-text-mode #f)
+          #t)
+        (begin
+          (e3-browser-set-message
+            (string-append "Not a valid bfe-level3d-v1 map or bfe-tscn-v1 scene: " normalized))
+          #f))))
+
+(define (e3-browser-activate-row index)
+  (let ((rows (e3-browser-rows)))
+    (if (or (null? rows) (< index 0) (>= index (length rows)))
+        #f
+        (let* ((row (nth index rows))
+               (name (nth 0 row))
+               (kind (nth 1 row))
+               (base (e3-browser-path)))
+          (cond
+            ((equal? kind "parent")
+             (e3-browser-refresh (e3-path-parent base)))
+            ((equal? kind "dir")
+             (e3-browser-refresh (e3-path-join base name)))
+            ((equal? kind "file")
+             (e3-browser-open-map (e3-path-join base name)))
+            (else #f))))))
+
+(define (e3-browser-submit)
+  (let* ((field (e3-browser-field))
+         (text (if field
+                   (e3-normalize-path (edit-text field))
+                   ""))
+         (current (e3-browser-path))
+         (selected (e3-browser-selected)))
+    (cond
+      ((= (string-byte-length text) 0)
+       (e3-browser-set-message "Enter a folder or map path")
+       #f)
+      ((and (equal? text current) (> selected 0))
+       (e3-browser-activate-row selected))
+      ((file-directory? text)
+       (e3-browser-refresh text))
+      ((file-exists? text)
+       (e3-browser-open-map text))
+      (else
+        (e3-browser-set-message (string-append "Path not found: " text))
+        #f))))
+
+(define (e3-browser-key key)
+  (cond
+    ((= key KEY-ESCAPE) (e3-browser-close) #t)
+    ((= key KEY-UP) (begin (e3-browser-move -1) #t))
+    ((= key KEY-DOWN) (begin (e3-browser-move 1) #t))
+    ((= key KEY-ENTER) (e3-browser-submit) #t)
+    (else
+      (let ((field (e3-browser-field)))
+        (if field (edit-handle-key field key) #t)))))
+
+(define (e3-browser-panel)
+  (let* ((w (min 820 E3-W))
+         (h (min 560 E3-H)))
+    (list (max 0 (floor (/ (- E3-W w) 2)))
+          (max 0 (floor (/ (- E3-H h) 2)))
+          w h)))
+
+(define (e3-browser-button-rect index x y w h)
+  (cond
+    ((= index 0) (list (+ x (- w 310)) (+ y (- h 48)) 160 32))
+    ((= index 1) (list (+ x (- w 410)) (+ y (- h 48)) 90 32))
+    (else (list (+ x (- w 134)) (+ y (- h 48)) 110 32))))
+
+(define (e3-browser-hit-row mx my x y w)
+  (if (or (< mx (+ x 24)) (>= mx (+ x (- w 24)))
+          (< my (+ y 136)) (>= my (+ y 472)))
+      nil
+      (let ((row (floor (/ (- my (+ y 136)) 28))))
+        (let ((index (+ (e3-browser-page-start) row)))
+          (if (and (>= row 0) (< row e3-browser-page-size)
+                   (< index (length (e3-browser-rows))))
+              index
+              nil)))))
+
+(define (e3-browser-click mx my)
+  (let* ((panel (e3-browser-panel))
+         (x (nth 0 panel)) (y (nth 1 panel))
+         (w (nth 2 panel)) (h (nth 3 panel)))
+    (if (not (ui-hit? x y w h mx my))
+        #f
+        (let ((row (e3-browser-hit-row mx my x y w)))
+          (if (not (null? row))
+              (begin
+                (e3-browser-select row)
+                (e3-browser-activate-row row))
+              (if (ui-hit? (+ x 24) (+ y 82) (- w 48) 34 mx my)
+                  (let ((field (e3-browser-field)))
+                    (if field
+                        (let ((offset (edit-hit-offset field (+ x 24) (- w 48) 0.72 mx)))
+                          (edit-select field offset offset)
+                          #t)
+                        #f))
+              (let ((open-rect (e3-browser-button-rect 0 x y w h))
+                    (home-rect (e3-browser-button-rect 1 x y w h))
+                    (cancel-rect (e3-browser-button-rect 2 x y w h)))
+                (cond
+                  ((ui-hit? (nth 0 open-rect) (nth 1 open-rect)
+                            (nth 2 open-rect) (nth 3 open-rect) mx my)
+                   (e3-browser-submit))
+                  ((ui-hit? (nth 0 home-rect) (nth 1 home-rect)
+                            (nth 2 home-rect) (nth 3 home-rect) mx my)
+                   (let ((home (e3-env-home)))
+                     (if home (e3-browser-refresh home) #f)))
+                  ((ui-hit? (nth 0 cancel-rect) (nth 1 cancel-rect)
+                            (nth 2 cancel-rect) (nth 3 cancel-rect) mx my)
+                   (e3-browser-close))
+                  (else #f)))))))))
+
+(define (e3-browser-row-label row)
+  (let ((name (nth 0 row))
+        (kind (nth 1 row)))
+    (cond
+      ((equal? kind "parent") "..  (parent folder)")
+      ((equal? kind "dir") (string-append "> " name "/"))
+      (else (string-append "  " name)))))
+
+(define (e3-browser-draw-row row index selected x y)
+  (let* ((row-y (+ y 136 (* (- index (e3-browser-page-start)) 28)))
+         (is-selected (= index selected)))
+    (if is-selected
+        (e3-fill (+ x 24) row-y (- (nth 2 (e3-browser-panel)) 48) 26 55 78 112)
+        (e3-fill (+ x 24) row-y (- (nth 2 (e3-browser-panel)) 48) 26 24 29 39))
+    (let ((kind (nth 1 row)))
+      (e3-text (+ x 34) (+ row-y 4) (e3-browser-row-label row)
+               (if is-selected 242 (if (equal? kind "dir") 150 200))
+               (if is-selected 246 (if (equal? kind "dir") 205 212))
+               (if is-selected 255 (if (equal? kind "dir") 255 230))))))
+
+(define (e3-browser-draw-rows rows index selected x y)
+  (if (null? rows)
+      nil
+      (if (or (< index (e3-browser-page-start))
+              (>= index (+ (e3-browser-page-start) e3-browser-page-size)))
+          (e3-browser-draw-rows (cdr rows) (+ index 1) selected x y)
+          (begin
+            (e3-browser-draw-row (car rows) index selected x y)
+            (e3-browser-draw-rows (cdr rows) (+ index 1) selected x y)))))
+
+(define (e3-browser-draw)
+  (let* ((panel (e3-browser-panel))
+         (x (nth 0 panel)) (y (nth 1 panel))
+         (w (nth 2 panel)) (h (nth 3 panel))
+         (rows (e3-browser-rows))
+         (selected (e3-browser-selected))
+         (field (e3-browser-field)))
+    (e3-fill 0 0 E3-W E3-H 5 7 11)
+    (e3-panel x y w h)
+    (e3-fill (+ x 1) (+ y 1) (- w 2) 42 52 74 92)
+    (e3-text-scale (+ x 20) (+ y 10) "Open 3D Map" 235 240 255 0.84)
+    (e3-text (+ x 24) (+ y 56)
+             "Navigate folders with Up/Down, Enter or click · type a path · Esc cancels"
+             165 180 200)
+    (if field
+        (edit-draw field (+ x 24) (+ y 82) (- w 48) 34 0.72 #t)
+        nil)
+    (if (> (length rows) e3-browser-page-size)
+        (ui-draw-scrollbar (+ x (- w 28)) (+ y 136) 12 336
+          (e3-browser-page-start)
+          (ui-clamp (- (length rows) e3-browser-page-size) 0 9999)
+          e3-browser-page-size (length rows))
+        nil)
+    (e3-browser-draw-rows rows 0 selected x y)
+    (e3-text (+ x 24) (+ y 482)
+             (entity-get e3-state "browser-message") 190 205 225)
+    (let ((open-rect (e3-browser-button-rect 0 x y w h))
+          (home-rect (e3-browser-button-rect 1 x y w h))
+          (cancel-rect (e3-browser-button-rect 2 x y w h)))
+      (e3-button (nth 0 open-rect) (nth 1 open-rect)
+                 (nth 2 open-rect) (nth 3 open-rect) "Open Path" #t)
+      (e3-button (nth 0 home-rect) (nth 1 home-rect)
+                 (nth 2 home-rect) (nth 3 home-rect) "Home" #t)
+      (e3-button (nth 0 cancel-rect) (nth 1 cancel-rect)
+                 (nth 2 cancel-rect) (nth 3 cancel-rect) "Cancel" #t))))
+
+; --------------------------------- layout tests ----------------------------
+
+(define (e3-in-rect view mx my)
+  (and (>= mx (nth 1 view)) (< mx (+ (nth 1 view) (nth 3 view)))
+       (>= my (nth 2 view)) (< my (+ (nth 2 view) (nth 4 view)))))
+
+(define (e3-ortho-view-at mx my)
+  (cond ((e3-in-rect E3-TOP-VIEW mx my) E3-TOP-VIEW)
+        ((e3-in-rect E3-FRONT-VIEW mx my) E3-FRONT-VIEW)
+        ((e3-in-rect E3-SIDE-VIEW mx my) E3-SIDE-VIEW)
+        (else nil)))
+
+(define (e3-view-state kind) (entity-get e3-state (string-append "view-" kind)))
+
+(define (e3-set-view-state kind state) (entity-set e3-state (string-append "view-" kind) state))
+
+(define (e3-ortho-map view a b)
+  (let* ((kind (nth 0 view))
+         (vx (nth 1 view)) (vy (nth 2 view))
+         (vw (nth 3 view)) (vh (nth 4 view))
+         (state (e3-view-state kind))
+         (ca (nth 0 state)) (cb (nth 1 state)) (scale (nth 2 state)))
+    (if (equal? kind "top")
+        (list (+ vx (/ vw 2) (* (- a ca) scale))
+              (+ vy (/ vh 2) (* (- b cb) scale)))
+        (list (+ vx (/ vw 2) (* (- a ca) scale))
+              (+ vy (/ vh 2) (- (* (- b cb) scale)))))))
+
+(define (e3-ortho-unmap view sx sy)
+  (let* ((kind (nth 0 view))
+         (vx (nth 1 view)) (vy (nth 2 view))
+         (vw (nth 3 view)) (vh (nth 4 view))
+         (state (e3-view-state kind))
+         (ca (nth 0 state)) (cb (nth 1 state)) (scale (nth 2 state)))
+    (let ((a (+ ca (/ (- sx (+ vx (/ vw 2))) scale))))
+      (if (equal? kind "top")
+          (list a (+ cb (/ (- sy (+ vy (/ vh 2))) scale)))
+          (list a (- cb (/ (- sy (+ vy (/ vh 2))) scale)))))))
+
+(define (e3-ortho-rect view obj)
+  (let ((b (level3d-object-bounds obj))
+        (kind (nth 0 view)))
+    (let* ((lo-a (if (equal? kind "side") (nth 2 b) (nth 0 b)))
+           (hi-a (if (equal? kind "side") (nth 5 b) (nth 3 b)))
+           (lo-b (if (equal? kind "top") (nth 2 b) (nth 1 b)))
+           (hi-b (if (equal? kind "top") (nth 5 b) (nth 4 b)))
+           (p0 (e3-ortho-map view lo-a lo-b))
+           (p1 (e3-ortho-map view hi-a hi-b)))
+      (list (min (nth 0 p0) (nth 0 p1))
+            (min (nth 1 p0) (nth 1 p1))
+            (max (nth 0 p0) (nth 0 p1))
+            (max (nth 1 p0) (nth 1 p1))))))
+
+; ------------------------------ input handling -----------------------------
+
+(define (e3-set-tool tool)
+  (entity-set e3-state "tool" tool)
+  (entity-set e3-state "menu-open" nil)
+  (e3-status (string-append "Tool: " tool)))
+
+(define (e3-apply-palette item)
+  (let ((kind (nth 1 item)))
+    (entity-set e3-state "tool" kind)
+    (if (equal? kind "block")
+        (entity-set e3-state "block-size" (nth 2 item))
+        (begin
+          (entity-set e3-state "building-preset" (nth 3 item))
+          (entity-set e3-state "building-floors" (nth 4 item))))
+    (entity-set e3-state "menu-open" nil)
+    (e3-status (string-append "Selected: " (nth 0 item)))))
+
+(define (e3-place-block x z)
+  (if (e3-scene-mode?)
+      (e3-status "Scene mode: select existing nodes and move/rotate them (S saves)")
+  (let ((size (entity-get e3-state "block-size")))
+    (let ((sx (nth 0 size)) (sy (nth 1 size)) (sz (nth 2 size)))
+      (e3-add-object
+        (list "block" (e3-snap-value x) (/ sy 2) (e3-snap-value z)
+              sx sy sz 0))
+      (e3-status (string-append "Block placed at "
+                                (write-to-string (e3-snap-value x)) ", "
+                                (write-to-string (e3-snap-value z))))))))
+
+(define (e3-place-building x z)
+  (if (e3-scene-mode?)
+      (e3-status "Scene mode: select existing nodes and move/rotate them (S saves)")
+  (let ((preset (entity-get e3-state "building-preset"))
+        (floors (entity-get e3-state "building-floors")))
+    (e3-add-object
+      (list "building" (e3-snap-value x) 0 (e3-snap-value z)
+            preset 0 floors 1))
+    (e3-status (string-append "Building " preset " placed ("
+                              (write-to-string floors) " floors)")))))
+
+(define (e3-place-spawn x z)
+  (if (e3-scene-mode?)
+      (e3-status "Scene mode: spawn is authored by the scene")
+  (begin
+    (e3-set-spawn-xyz (e3-snap-value x) 0 (e3-snap-value z))
+    (e3-status (string-append "Spawn set to "
+                              (write-to-string (e3-snap-value x)) ", "
+                              (write-to-string (e3-snap-value z)))))))
+
+(define (e3-ground-point-from-view view mx my)
+  (if (equal? (nth 0 view) "top")
+      (let ((ab (e3-ortho-unmap view mx my)))
+        (list (nth 0 ab) (nth 1 ab)))
+      nil))
+
+(define (e3-ortho-pick view mx my)
+  (letrec
+    ((scan (lambda (items index best)
+             (if (null? items)
+                 best
+                 (let ((r (e3-ortho-rect view (car items))))
+                   (if (and (>= mx (nth 0 r)) (< mx (nth 2 r))
+                            (>= my (nth 1 r)) (< my (nth 3 r)))
+                       (scan (cdr items) (+ index 1) index)
+                       (scan (cdr items) (+ index 1) best)))))))
+    (scan (level3d-objects (e3-level)) 0 nil)))
+
+(define (e3-ortho-click view mx my)
+  (let ((tool (e3-tool)))
+    (cond
+      ((equal? tool "select")
+       (let ((hit (e3-ortho-pick view mx my)))
+         (entity-set e3-state "selected" hit)
+         (e3-status (if hit (string-append "Selected object #" (write-to-string hit))
+                        "No object selected"))))
+      ((equal? tool "erase")
+       (let ((hit (e3-ortho-pick view mx my)))
+         (if hit (begin (e3-delete-index hit) (e3-status "Object erased"))
+             (e3-status "Nothing to erase"))))
+      (else
+       (let ((ground (e3-ground-point-from-view view mx my)))
+         (if ground
+             (let ((x (nth 0 ground)) (z (nth 1 ground)))
+               (cond ((equal? tool "block") (e3-place-block x z))
+                     ((equal? tool "building") (e3-place-building x z))
+                     ((equal? tool "spawn") (e3-place-spawn x z))
+                     (else nil)))
+             (e3-status "Place in Top view or the 3D view")))))))
+
+(define (e3-3d-click mx my)
+  (let* ((view E3-3D-VIEW)
+         (vx (nth 1 view)) (vy (nth 2 view))
+         (vw (nth 3 view)) (vh (nth 4 view))
+         (cam (e3-camera))
+         (tool (e3-tool))
+         (ray (camera3d-ray cam mx my vx vy vw vh E3-FOV)))
+    (cond
+      ((equal? tool "select")
+       (let ((hit (level3d-ray-pick (level3d-objects (e3-level)) ray)))
+         (if hit
+             (let ((index (nth 0 hit))
+                   (ground (camera3d-ground-point cam mx my vx vy vw vh E3-FOV 0)))
+               (entity-set e3-state "selected" index)
+               (e3-status (string-append "Selected object #" (write-to-string index)))
+               (if ground
+                   (let ((obj (nth index (level3d-objects (e3-level)))))
+                     (entity-set e3-state "drag"
+                       (list "move3d" index (nth 0 ground) (nth 1 ground)
+                             (nth 1 obj) (nth 3 obj))))
+                   nil))
+             (begin (entity-set e3-state "selected" nil)
+                    (e3-status "No object selected")))))
+      ((equal? tool "erase")
+       (let ((hit (level3d-ray-pick (level3d-objects (e3-level)) ray)))
+         (if hit
+             (begin (e3-delete-index (nth 0 hit)) (e3-status "Object erased"))
+             (e3-status "Nothing to erase"))))
+      (else
+       (let ((ground (camera3d-ground-point cam mx my vx vy vw vh E3-FOV 0)))
+         (if ground
+             (let ((x (nth 0 ground)) (z (nth 1 ground)))
+               (cond ((equal? tool "block") (e3-place-block x z))
+                     ((equal? tool "building") (e3-place-building x z))
+                     ((equal? tool "spawn") (e3-place-spawn x z))
+                     (else nil)))
+             (e3-status "No ground under cursor")))))))
+
+(define (e3-dropdown-items menu)
+  (cond
+    ((equal? menu "file")
+     (list (list "file-new" "New Map")
+           (list "file-open" "Open Map...")
+           (list "file-save" "Save Map")))
+    ((equal? menu "view")
+     (list (list "view-unlit"
+                 (string-append "Unlit: " (if (e3-unlit?) "ON" "OFF")))
+           (list "view-toggle-top" "Toggle Top Viewport")
+           (list "view-toggle-front" "Toggle Front Viewport")
+           (list "view-toggle-side" "Toggle Side Viewport")
+           (list "view-toggle-3d" "Toggle 3D Viewport")
+           (list "view-show-all" "Show All Viewports")))
+    ((equal? menu "map")
+     (list (list "map-grid" "Cycle Grid Spacing")
+           (list "map-snap" "Toggle Snap to Grid")
+           (list "map-reset" "Reset Camera")))
+    (else nil)))
+
+; Click menu/dropdown. Returns #t if consumed.
+(define (e3-menubar-click mx my)
+  (let ((items (e3-menu-items)))
+    (letrec
+      ((find-item
+         (lambda (rest)
+           (if (null? rest)
+               nil
+               (let ((item (car rest)))
+                 (if (and (>= mx (nth 2 item))
+                          (< mx (+ (nth 2 item) (nth 3 item)))
+                          (>= my 0) (< my E3-MENU-H))
+                     item
+                     (find-item (cdr rest))))))))
+      (let ((hit (find-item items)))
+        (if hit
+            (begin
+              (let ((id (nth 0 hit)))
+                (if (equal? (entity-get e3-state "menu-open") id)
+                    (entity-set e3-state "menu-open" nil)
+                    (entity-set e3-state "menu-open" id)))
+              #t)
+            #f)))))
+
+(define (e3-menu-item-at mx my)
+  (let ((menu (entity-get e3-state "menu-open")))
+    (if menu
+        (let ((items (e3-dropdown-items menu)))
+          (letrec
+            ((scan (lambda (rest index)
+                     (if (null? rest)
+                         nil
+                         (if (and (>= mx 0) (< mx 220)
+                                  (>= my (+ E3-MENU-H (* index E3-MENU-ROW-H)))
+                                  (< my (+ E3-MENU-H (* (+ index 1) E3-MENU-ROW-H))))
+                             (list (nth 0 (car rest)) (nth 1 (car rest)))
+                             (scan (cdr rest) (+ index 1)))))))
+            (scan items 0)))
+        nil)))
+
+(define (e3-run-menu-action id label)
+  (entity-set e3-state "menu-open" nil)
+  (cond ((equal? id "file-new") (e3-new-map))
+        ((equal? id "file-open") (e3-browser-open))
+        ((equal? id "file-save") (e3-save))
+        ((equal? id "map-grid") (e3-cycle-grid))
+        ((equal? id "map-snap") (e3-toggle-snap))
+        ((equal? id "map-reset") (e3-reset-camera))
+        ((equal? id "view-unlit") (e3-toggle-unlit))
+        ((equal? id "view-toggle-top") (e3-toggle-view "top"))
+        ((equal? id "view-toggle-front") (e3-toggle-view "front"))
+        ((equal? id "view-toggle-side") (e3-toggle-view "side"))
+        ((equal? id "view-toggle-3d") (e3-toggle-view "3d"))
+        ((equal? id "view-show-all") (e3-show-all-views))
+        (else (e3-status (string-append "Menu: " label)))))
+
+(define (e3-toolbar-click mx my)
+  (let ((items (e3-toolbar-items)))
+    (letrec
+      ((scan (lambda (rest)
+               (if (null? rest)
+                   #f
+                   (let ((item (car rest)))
+                     (if (and (>= mx (nth 2 item))
+                              (< mx (+ (nth 2 item) (nth 3 item)))
+                              (>= my E3-MENU-H)
+                              (< my E3-TOP-H))
+                         (begin
+                           (cond ((equal? (nth 0 item) "new") (e3-new-map))
+                                 ((equal? (nth 0 item) "open") (e3-browser-open))
+                                 ((equal? (nth 0 item) "save") (e3-save))
+                                 ((equal? (nth 0 item) "grid") (e3-cycle-grid))
+                                 ((equal? (nth 0 item) "snap") (e3-toggle-snap))
+                                 ((equal? (nth 0 item) "cam-reset") (e3-reset-camera))
+                                 ((equal? (nth 0 item) "unlit") (e3-toggle-unlit))
+                                 ((equal? (nth 0 item) "view-top") (e3-toggle-view "top"))
+                                 ((equal? (nth 0 item) "view-front") (e3-toggle-view "front"))
+                                 ((equal? (nth 0 item) "view-side") (e3-toggle-view "side"))
+                                 ((equal? (nth 0 item) "view-3d") (e3-toggle-view "3d"))
+                                 ((equal? (nth 0 item) "view-all") (e3-show-all-views)))
+                           #t)
+                         (scan (cdr rest))))))))
+      (scan items))))
+
+(define (e3-left-tool-click mx my)
+  (if (and (>= mx 0) (< mx E3-LEFT-W) (>= my E3-TOP-H))
+      (let* ((start (+ E3-TOP-H 10))
+             (index (floor (/ (- my start) 48))))
+        (if (and (>= my start) (>= index 0) (< index (length e3-tools))
+                 (< my (+ start (* (length e3-tools) 48))))
+            (begin (e3-set-tool (nth 0 (nth index e3-tools))) #t)
+            #f))
+      #f))
+
+(define (e3-palette-click mx my)
+  (if (and (>= mx E3-RIGHT-X) (< mx E3-W)
+           (>= my E3-PALETTE-Y) (< my (+ E3-PALETTE-Y E3-PALETTE-H)))
+      (let* ((prim-y (+ E3-PALETTE-Y 62))
+             (bld-y (+ E3-PALETTE-Y 184))
+             (bld-count (- (length e3-palette) 4))
+             (index
+               (cond
+                 ((and (>= my prim-y) (< my (+ prim-y (* 4 E3-ROW-H))))
+                  (floor (/ (- my prim-y) E3-ROW-H)))
+                 ((and (>= my bld-y) (< my (+ bld-y (* bld-count E3-ROW-H))))
+                  (+ 4 (floor (/ (- my bld-y) E3-ROW-H))))
+                 (else nil))))
+        (if (and index (>= index 0) (< index (length e3-palette)))
+            (begin (e3-apply-palette (nth index e3-palette)) #t)
+            #f))
+      #f))
+
+(define (on-mouse-button-pressed button mx my)
+  (e3-layout!)
+  (if (e3-browser-open?)
+      (if (= button MOUSE-LEFT) (e3-browser-click mx my) nil)
+  (if (= button MOUSE-LEFT)
+      (let ((menu-hit (e3-menu-item-at mx my)))
+        (if menu-hit
+            (e3-run-menu-action (nth 0 menu-hit) (nth 1 menu-hit))
+            (if (e3-menubar-click mx my)
+                nil
+                (if (e3-toolbar-click mx my)
+                    nil
+                    (if (e3-left-tool-click mx my)
+                        nil
+                        (if (e3-palette-click mx my)
+                            nil
+                            (begin
+                              (entity-set e3-state "menu-open" nil)
+                              (if (e3-in-rect E3-3D-VIEW mx my)
+                                  (e3-3d-click mx my)
+                                  (let ((view (e3-ortho-view-at mx my)))
+                                    (if view (e3-ortho-click view mx my) nil))))))))))
+      (if (or (= button MOUSE-RIGHT) (= button MOUSE-MIDDLE))
+          (if (e3-in-rect E3-3D-VIEW mx my)
+              (let ((cam (e3-camera)))
+                (entity-set e3-state "drag"
+                  (list "orbit" mx my (entity-get cam "yaw")
+                        (entity-get cam "pitch"))))
+              (let ((view (e3-ortho-view-at mx my)))
+                (if view
+                    (let ((state (e3-view-state (nth 0 view))))
+                      (entity-set e3-state "drag"
+                        (list "pan" (nth 0 view) mx my
+                              (nth 0 state) (nth 1 state) (nth 2 state))))
+                    nil)))
+          nil))))
+
+(define (on-mouse-button-released button mx my)
+  (e3-layout!)
+  (if (or (= button MOUSE-LEFT) (= button MOUSE-RIGHT) (= button MOUSE-MIDDLE))
+      (entity-set e3-state "drag" nil)))
+
+(define (e3-update-moved-object index x z)
+  (let ((obj (nth index (level3d-objects (e3-level)))))
+    (if (equal? (nth 0 obj) "block")
+        (e3-list-replace (level3d-objects (e3-level)) index
+          (list "block" x (nth 2 obj) z (nth 4 obj) (nth 5 obj) (nth 6 obj) (nth 7 obj)))
+        (e3-list-replace (level3d-objects (e3-level)) index
+          (list "building" x (nth 2 obj) z (nth 4 obj) (nth 5 obj) (nth 6 obj) (nth 7 obj))))))
+
+(define (on-mouse-move mx my)
+  (e3-layout!)
+  (if (e3-browser-open?)
+      nil
+  (let ((drag (entity-get e3-state "drag")))
+    (if drag
+        (let ((kind (nth 0 drag)))
+          (cond
+            ((equal? kind "orbit")
+             (let ((cam (e3-camera))
+                   (dx (- mx (nth 1 drag)))
+                   (dy (- my (nth 2 drag))))
+               (entity-set cam "yaw" (- (nth 3 drag) (* dx 0.007)))
+               (entity-set cam "pitch"
+                 (clamp (+ (nth 4 drag) (* dy 0.007)) -1.40 1.40))))
+            ((equal? kind "pan")
+             (let* ((view-name (nth 1 drag))
+                    (scale (nth 6 drag))
+                    (dx (/ (- mx (nth 2 drag)) scale))
+                    (dy (/ (- my (nth 3 drag)) scale)))
+               (if (equal? view-name "top")
+                   (e3-set-view-state "top"
+                     (list (- (nth 4 drag) dx) (- (nth 5 drag) dy) scale))
+                   (e3-set-view-state view-name
+                     (list (- (nth 4 drag) dx) (+ (nth 5 drag) dy) scale)))))
+            ((equal? kind "move3d")
+             (let* ((view E3-3D-VIEW)
+                    (ground (camera3d-ground-point (e3-camera) mx my
+                              (nth 1 view) (nth 2 view) (nth 3 view) (nth 4 view)
+                              E3-FOV 0)))
+               (if ground
+                   (let ((nx (e3-snap-value
+                               (+ (nth 4 drag) (- (nth 0 ground) (nth 2 drag)))))
+                         (nz (e3-snap-value
+                               (+ (nth 5 drag) (- (nth 1 ground) (nth 3 drag))))))
+                     (e3-set-objects
+                       (e3-update-moved-object (nth 1 drag) nx nz))))))
+            (else nil)))
+        nil))))
+
+(define (on-mouse-wheel dx dy)
+  (e3-layout!)
+  (if (e3-browser-open?)
+      nil
+  (if (not (= dy 0))
+      (let ((mouse (renderer-mouse-pos)))
+        (cond
+          ((e3-in-rect E3-3D-VIEW (nth 0 mouse) (nth 1 mouse))
+           (let ((cam (e3-camera))
+                 (dist (entity-get (e3-camera) "distance")))
+             (entity-set cam "distance"
+               (clamp (* dist (if (> dy 0) 0.88 1.14)) 4 5000))))
+          (else
+           (let ((view (e3-ortho-view-at (nth 0 mouse) (nth 1 mouse))))
+             (if view
+                 (let* ((kind (nth 0 view))
+                        (state (e3-view-state kind))
+                        (factor (if (> dy 0) 1.15 (/ 1 1.15))))
+                   (e3-set-view-state kind
+                     (list (nth 0 state) (nth 1 state)
+                           (clamp (* (nth 2 state) factor) 1 40))))))))))))
+
+(define (e3-nudge-selected dx dy dz)
+  (let ((obj (e3-selected-object)))
+    (if obj
+        (let ((grid (e3-grid)))
+          (if (equal? (nth 0 obj) "block")
+              (e3-replace-selected
+                (list "block"
+                      (+ (nth 1 obj) (* dx grid))
+                      (+ (nth 2 obj) (* dy grid))
+                      (+ (nth 3 obj) (* dz grid))
+                      (nth 4 obj) (nth 5 obj) (nth 6 obj) (nth 7 obj)))
+              (e3-replace-selected
+                (list "building"
+                      (+ (nth 1 obj) (* dx grid))
+                      (max 0 (+ (nth 2 obj) (* dy grid)))
+                      (+ (nth 3 obj) (* dz grid))
+                      (nth 4 obj) (nth 5 obj) (nth 6 obj) (nth 7 obj)))))
+        (e3-status "No object selected"))))
+
+(define (e3-rotate-selected delta)
+  (let ((obj (e3-selected-object)))
+    (if obj
+        (let ((yaw (+ (nth (if (equal? (nth 0 obj) "block") 7 5) obj) delta)))
+          (if (equal? (nth 0 obj) "block")
+              (e3-replace-selected
+                (list "block" (nth 1 obj) (nth 2 obj) (nth 3 obj)
+                      (nth 4 obj) (nth 5 obj) (nth 6 obj) yaw))
+              (e3-replace-selected
+                (list "building" (nth 1 obj) (nth 2 obj) (nth 3 obj)
+                      (nth 4 obj) yaw (nth 6 obj) (nth 7 obj))))
+        (e3-status "No object selected")))))
+
+(define (e3-floors-selected delta)
+  (let ((obj (e3-selected-object)))
+    (if (and obj (equal? (nth 0 obj) "building"))
+        (let ((floors (max 0 (+ (nth 6 obj) delta))))
+          (e3-replace-selected
+            (list "building" (nth 1 obj) (nth 2 obj) (nth 3 obj)
+                  (nth 4 obj) (nth 5 obj) floors (nth 7 obj))))
+        (e3-status "Select a building first"))))
+
+(define (e3-vertical-selected delta)
+  (let ((obj (e3-selected-object)))
+    (if obj
+        (let ((grid (e3-grid)))
+          (if (equal? (nth 0 obj) "block")
+              (e3-replace-selected
+                (list "block" (nth 1 obj) (+ (nth 2 obj) (* delta grid))
+                      (nth 3 obj) (nth 4 obj) (nth 5 obj) (nth 6 obj) (nth 7 obj)))
+              (e3-replace-selected
+                (list "building" (nth 1 obj)
+                      (max 0 (+ (nth 2 obj) (* delta grid)))
+                      (nth 3 obj) (nth 4 obj) (nth 5 obj) (nth 6 obj) (nth 7 obj)))))
+        (e3-status "No object selected"))))
+
+(define (e3-map-key key)
+  (cond
+    ((= key KEY-1) (e3-set-tool "select"))
+    ((= key KEY-2) (e3-set-tool "block"))
+    ((= key KEY-3) (e3-set-tool "building"))
+    ((= key KEY-4) (e3-set-tool "spawn"))
+    ((= key KEY-5) (e3-set-tool "erase"))
+    ((= key KEY-S) (e3-save))
+    ((= key KEY-L) (e3-load))
+    ((= key KEY-O) (e3-browser-open))
+    ((= key KEY-G) (e3-toggle-snap))
+    ((= key KEY-U) (e3-toggle-unlit))
+    ((= key KEY-HOME) (e3-reset-camera))
+    ((= key KEY-ESCAPE) (entity-set e3-state "menu-open" nil))
+    ((= key KEY-DELETE) (e3-remove-selected))
+    ((= key KEY-LEFT) (e3-nudge-selected -1 0 0))
+    ((= key KEY-RIGHT) (e3-nudge-selected 1 0 0))
+    ((= key KEY-UP) (e3-nudge-selected 0 0 -1))
+    ((= key KEY-DOWN) (e3-nudge-selected 0 0 1))
+    ((= key KEY-Q) (e3-rotate-selected -15))
+    ((= key KEY-E) (e3-rotate-selected 15))
+    ((= key KEY-Z) (e3-vertical-selected 1))
+    ((= key KEY-X) (e3-vertical-selected -1))
+    ((= key KEY-9) (e3-floors-selected 1))
+    ((= key KEY-0) (e3-floors-selected -1))
+    (else nil)))
+
+(define (on-key-pressed key)
+  (e3-layout!)
+  (if (e3-browser-open?)
+      (e3-browser-key key)
+      (e3-map-key key)))
+
+(define (on-text-input text)
+  (if (e3-browser-open?)
+      (let ((field (e3-browser-field)))
+        (if field (edit-handle-text field text) #t))
+      #f))
+
+; ------------------------------- update ------------------------------------
+
+(define (e3-pan-camera dt)
+  (let* ((cam (e3-camera))
+         (yaw (entity-get cam "yaw"))
+         (speed (if (or (key-held? KEY-LSHIFT) (key-held? KEY-RSHIFT)) 70 32))
+         (fwd (if (or (key-held? KEY-W) (key-held? KEY-UP)) 1
+                   (if (or (key-held? KEY-S) (key-held? KEY-DOWN)) -1 0)))
+         (strafe (if (key-held? KEY-D) 1 (if (key-held? KEY-A) -1 0)))
+         (vertical (if (key-held? KEY-R) 1 (if (key-held? KEY-F) -1 0))))
+    (let ((fx (* (- (sin yaw)) fwd speed dt))
+          (fz (* (- (cos yaw)) fwd speed dt))
+          (rx (* (cos yaw) strafe speed dt))
+          (rz (* (- (sin yaw)) strafe speed dt)))
+      (if (or (not (= fwd 0)) (not (= strafe 0)))
+          (begin
+            (entity-set cam "tx" (+ (entity-get cam "tx") (+ fx rx)))
+            (entity-set cam "tz" (+ (entity-get cam "tz") (+ fz rz)))))
+      (if (not (= vertical 0))
+          (entity-set cam "ty" (+ (entity-get cam "ty") (* vertical speed dt)))))))
+
+(define (update dt)
+  (e3-layout!)
+  (if (e3-browser-open?)
+      nil
+      (e3-pan-camera dt)))
+
+; ------------------------------- rendering ---------------------------------
+
+(define (e3-fill x y w h r g b)
+  (renderer-draw-rect x y w h r g b 255 1))
+
+(define (e3-panel x y w h)
+  (e3-fill x y w h 48 52 60)
+  (renderer-draw-rect x y w h 20 22 26 255 0)
+  (e3-fill (+ x 1) (+ y 1) (- w 2) 1 78 84 96)
+  (e3-fill (+ x 1) (+ y 1) 1 (- h 2) 78 84 96)
+  (e3-fill (+ x 1) (+ y (- h 2)) (- w 2) 1 28 30 36)
+  (e3-fill (+ x (- w 2)) (+ y 1) 1 (- h 2) 28 30 36))
+
+(define (e3-text x y text r g b)
+  (renderer-draw-text text x y r g b 255 E3-TEXT-SCALE))
+
+(define (e3-text-scale x y text r g b scale)
+  (renderer-draw-text text x y r g b 255 scale))
+
+(define (e3-button x y w h label active)
+  (e3-fill x y w h (if active 84 62) (if active 104 66) (if active 140 76))
+  (renderer-draw-rect x y w h 20 22 26 255 0)
+  (e3-fill (+ x 1) (+ y 1) (- w 2) 1 96 102 114)
+  (e3-fill (+ x 1) (+ y 1) 1 (- h 2) 96 102 114)
+  (e3-fill (+ x 1) (+ y (- h 2)) (- w 2) 1 30 32 38)
+  (e3-fill (+ x (- w 2)) (+ y 1) 1 (- h 2) 30 32 38)
+  (if active (e3-fill x (+ y h 0) w 2 240 150 55))
+  (e3-text (+ x 8) (+ y (/ (- h (line-height E3-TEXT-SCALE)) 2))
+           label (if active 255 220) (if active 235 224) (if active 200 230)))
+
+; ----- 3D view -----
+
+(define (e3-draw-3d-objects items index selected)
+  (if (null? items)
+      nil
+      (let* ((obj (car items))
+             (is-selected (and selected (= index selected)))
+             (kind (nth 0 obj)))
+        (if (equal? kind "block")
+            (renderer3d-draw-primitive "cube"
+              (nth 1 obj) (nth 2 obj) (nth 3 obj)
+              (nth 4 obj) (nth 5 obj) (nth 6 obj)
+              (nth 7 obj) 0 0
+              (if is-selected 0.95 0.34) (if is-selected 0.70 0.37)
+              (if is-selected 0.30 0.43) 1)
+            (if (equal? kind "building")
+                (building3d-draw-stack
+                  (nth 4 obj) (nth 1 obj) (nth 2 obj) (nth 3 obj)
+                  (nth 5 obj) (nth 6 obj) (nth 7 obj)
+                  (if is-selected (list 1.0 0.78 0.45 1) (list 1 1 1 1)))
+                nil))
+        (e3-draw-3d-objects (cdr items) (+ index 1) selected))))
+
+(define (e3-apply-unlit)
+  (renderer3d-set-shadows #f)
+  (renderer3d-set-ambient 1 1 1)
+  (renderer3d-set-light 0.45 0.82 0.36 0 0 0)
+  (renderer3d-set-shader "unlit")
+  #t)
+
+(define (e3-render-3d-view)
+  (let ((view E3-3D-VIEW)
+        (cam (e3-camera)))
+    (renderer3d-set-viewport (nth 1 view) (nth 2 view) (nth 3 view) (nth 4 view))
+    (renderer3d-set-clear 0.07 0.09 0.13 1)
+    (if (e3-scene-mode?)
+        (begin
+          (tscn-viewer-apply-scene-lighting)
+          (if (e3-unlit?) (e3-apply-unlit) nil)
+          (camera3d-begin cam E3-FOV)
+          (if (tscn-viewer-loaded?) (tscn-viewer-draw-loaded) nil)
+          (renderer3d-end))
+        (begin
+          (if (e3-unlit?)
+              (e3-apply-unlit)
+              (begin
+                (renderer3d-set-shadows #f)
+                (renderer3d-set-ambient 0.34 0.36 0.42)
+                (renderer3d-set-light 0.45 0.82 0.36 0.92 0.88 0.80)
+                (renderer3d-set-shader "default")))
+          (camera3d-begin cam E3-FOV)
+          (renderer3d-draw-primitive "plane" 0 -0.04 0 240 1 240 0 0 0 0.10 0.12 0.15 1)
+          (e3-draw-3d-objects (level3d-objects (e3-level)) 0 (e3-selected))
+          (let ((spawn (level3d-spawn (e3-level))))
+            (renderer3d-draw-primitive "pyramid"
+              (nth 0 spawn) (+ (nth 1 spawn) 1) (nth 2 spawn)
+              1.4 2.8 1.4 0 45 0 0.18 0.82 0.95 1))
+          (renderer3d-end)))))
+
+; Draw selected AABB outline over the 3D viewport (2D overlay, clipped by view).
+(define (e3-draw-3d-selection)
+  (let ((obj (e3-selected-object)))
+    (if obj
+        (let* ((view E3-3D-VIEW)
+               (vx (nth 1 view)) (vy (nth 2 view))
+               (vw (nth 3 view)) (vh (nth 4 view))
+               (cam (e3-camera))
+               (b (level3d-object-bounds obj))
+               (pts (list
+                       (e3-proj-add cam (list (nth 0 b) (nth 1 b) (nth 2 b)) vx vy vw vh)
+                       (e3-proj-add cam (list (nth 3 b) (nth 1 b) (nth 2 b)) vx vy vw vh)
+                       (e3-proj-add cam (list (nth 3 b) (nth 1 b) (nth 5 b)) vx vy vw vh)
+                       (e3-proj-add cam (list (nth 0 b) (nth 1 b) (nth 5 b)) vx vy vw vh)
+                       (e3-proj-add cam (list (nth 0 b) (nth 4 b) (nth 2 b)) vx vy vw vh)
+                       (e3-proj-add cam (list (nth 3 b) (nth 4 b) (nth 2 b)) vx vy vw vh)
+                       (e3-proj-add cam (list (nth 3 b) (nth 4 b) (nth 5 b)) vx vy vw vh)
+                       (e3-proj-add cam (list (nth 0 b) (nth 4 b) (nth 5 b)) vx vy vw vh))))
+          (e3-draw-box-edges pts view 0
+            (list (list 0 1) (list 1 2) (list 2 3) (list 3 0)
+                  (list 4 5) (list 5 6) (list 6 7) (list 7 4)
+                  (list 0 4) (list 1 5) (list 2 6) (list 3 7))))
+        nil)))
+
+(define (e3-proj-add cam point vx vy vw vh)
+  (camera3d-project cam point vx vy vw vh E3-FOV))
+
+(define (e3-point-in-view point view)
+  (and point
+       (>= (nth 0 point) (nth 1 view))
+       (< (nth 0 point) (+ (nth 1 view) (nth 3 view)))
+       (>= (nth 1 point) (nth 2 view))
+       (< (nth 1 point) (+ (nth 2 view) (nth 4 view)))))
+
+(define (e3-draw-box-edges pts view index edges)
+  (if (null? edges)
+      nil
+      (let* ((edge (car edges))
+             (a (nth (nth 0 edge) pts))
+             (b (nth (nth 1 edge) pts)))
+        (if (and (e3-point-in-view a view) (e3-point-in-view b view))
+            (renderer-draw-line (nth 0 a) (nth 1 a) (nth 0 b) (nth 1 b)
+                                245 160 60 255 2)
+            nil)
+        (e3-draw-box-edges pts view (+ index 1) (cdr edges)))))
+
+; ----- orthographic views -----
+
+(define (e3-ortho-bounds view)
+  (let* ((vx (nth 1 view)) (vy (nth 2 view))
+         (vw (nth 3 view)) (vh (nth 4 view))
+         (state (e3-view-state (nth 0 view)))
+         (ca (nth 0 state)) (cb (nth 1 state)) (scale (nth 2 state)))
+    (list (- ca (/ vw 2 scale)) (+ ca (/ vw 2 scale))
+          (- cb (/ vh 2 scale)) (+ cb (/ vh 2 scale)))))
+
+(define (e3-draw-ortho-grid view step major-step)
+  (let* ((kind (nth 0 view))
+         (vx (nth 1 view)) (vy (nth 2 view))
+         (vw (nth 3 view)) (vh (nth 4 view))
+         (b (e3-ortho-bounds view))
+         (a0 (* step (floor (/ (nth 0 b) step))))
+         (a1 (nth 1 b))
+         (b0 (* step (floor (/ (nth 2 b) step))))
+         (b1 (nth 3 b)))
+    (letrec
+      ((draw-lines-a
+         (lambda (a)
+           (if (> a a1)
+               nil
+               (let* ((p0 (e3-ortho-map view a (nth 0 b)))
+                      (p1 (e3-ortho-map view a (nth 3 b)))
+                      (major (= 0 (mod a major-step))))
+                 (renderer-draw-line (nth 0 p0) vy (nth 0 p1) (+ vy vh)
+                                     (if major 56 36) (if major 62 40) (if major 74 48)
+                                     255 1)
+                 (draw-lines-a (+ a step))))))
+       (draw-lines-b
+         (lambda (bval)
+           (if (> bval b1)
+               nil
+               (let* ((p0 (e3-ortho-map view (nth 0 b) bval))
+                      (p1 (e3-ortho-map view (nth 3 b) bval))
+                      (major (= 0 (mod bval major-step))))
+                 (renderer-draw-line vx (nth 1 p0) (+ vx vw) (nth 1 p1)
+                                     (if major 56 36) (if major 62 40) (if major 74 48)
+                                     255 1)
+                 (draw-lines-b (+ bval step)))))))
+      (draw-lines-a a0)
+      (draw-lines-b b0))))
+
+(define (e3-clip-screen-rect r view)
+  (let* ((x0 (max (nth 0 r) (+ (nth 1 view) 1)))
+         (y0 (max (nth 1 r) (+ (nth 2 view) 1)))
+         (x1 (min (nth 2 r) (- (+ (nth 1 view) (nth 3 view)) 1)))
+         (y1 (min (nth 3 r) (- (+ (nth 2 view) (nth 4 view)) 1))))
+    (if (and (< x0 x1) (< y0 y1))
+        (list x0 y0 x1 y1)
+        nil)))
+
+(define (e3-draw-ortho-object view obj index selected world-index)
+  (let* ((rect (e3-ortho-rect view obj))
+         (r (e3-clip-screen-rect rect view))
+         (kind (nth 0 obj))
+         (sel (equal? world-index selected)))
+    (if r
+        (begin
+          (if (equal? kind "block")
+              (renderer-draw-rect (nth 0 r) (nth 1 r) (- (nth 2 r) (nth 0 r))
+                                  (- (nth 3 r) (nth 1 r))
+                                  (if sel 150 96) (if sel 108 102) (if sel 50 114)
+                                  190 1)
+              (renderer-draw-rect (nth 0 r) (nth 1 r) (- (nth 2 r) (nth 0 r))
+                                  (- (nth 3 r) (nth 1 r))
+                                  (if sel 145 76) (if sel 112 102) (if sel 68 132)
+                                  190 1))
+          (if sel
+              (begin
+                (e3-draw-outline (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r)
+                                 245 160 60 2))
+              (renderer-draw-rect (nth 0 r) (nth 1 r) (- (nth 2 r) (nth 0 r))
+                                  (- (nth 3 r) (nth 1 r))
+                                  28 30 36 255 0)))
+        nil)))
+
+(define (e3-draw-outline x0 y0 x1 y1 r g b thickness)
+  (renderer-draw-line x0 y0 x1 y0 r g b 255 thickness)
+  (renderer-draw-line x1 y0 x1 y1 r g b 255 thickness)
+  (renderer-draw-line x1 y1 x0 y1 r g b 255 thickness)
+  (renderer-draw-line x0 y1 x0 y0 r g b 255 thickness))
+
+(define (e3-draw-ortho-objects view items index selected)
+  (if (null? items)
+      nil
+      (begin
+        (e3-draw-ortho-object view (car items) index selected index)
+        (e3-draw-ortho-objects view (cdr items) (+ index 1) selected))))
+
+(define (e3-draw-ortho-view view)
+  (let* ((x (nth 1 view)) (y (nth 2 view))
+         (w (nth 3 view)) (h (nth 4 view))
+         (kind (nth 0 view)))
+    (e3-fill x y w h 18 20 24)
+    (e3-draw-ortho-grid view (e3-grid) (* (e3-grid) 4))
+    (e3-draw-ortho-objects view (level3d-objects (e3-level)) 0 (e3-selected))
+    (let ((spawn (level3d-spawn (e3-level))))
+      (let ((a (if (equal? kind "side") (nth 2 spawn) (nth 0 spawn)))
+            (b (if (equal? kind "top") (nth 2 spawn) (nth 1 spawn))))
+        (let ((p (e3-ortho-map view a b)))
+          (if (e3-point-in-view p view)
+              (begin
+                (renderer-draw-rect (- (nth 0 p) 5) (- (nth 1 p) 5) 10 10
+                                    40 190 220 230 1)
+                (e3-draw-outline (- (nth 0 p) 5) (- (nth 1 p) 5)
+                                 (+ (nth 0 p) 5) (+ (nth 1 p) 5) 160 240 255 1))
+              nil))))
+    (e3-fill x y w 24 36 40 48)
+    (e3-text (+ x 8) (+ y 4) kind 210 216 226)
+    (renderer-draw-rect x y w h 10 12 16 255 0)))
+
+(define (e3-draw-3d-frame)
+  (let ((view E3-3D-VIEW))
+    (renderer-draw-rect (nth 1 view) (nth 2 view) (nth 3 view) (nth 4 view)
+                        10 12 16 255 0)
+    (e3-fill (nth 1 view) (nth 2 view) (nth 3 view) 24 36 40 48)
+    (e3-text (+ (nth 1 view) 8) (+ (nth 2 view) 4) "3d" 210 216 226)
+    (e3-text (+ (nth 1 view) 56) (+ (nth 2 view) 4)
+             "perspective - right-drag orbit / wheel zoom" 150 160 174)))
+
+; ----- chrome -----
+
+(define (e3-draw-menubar)
+  (e3-fill 0 0 E3-W E3-MENU-H 40 44 52)
+  (e3-fill 0 (- E3-MENU-H 1) E3-W 1 78 84 96)
+  (let ((items (e3-menu-items))
+        (open (entity-get e3-state "menu-open")))
+    (letrec
+      ((draw-items
+         (lambda (rest)
+           (if (null? rest)
+               nil
+               (let ((item (car rest)))
+                 (if (and open (equal? open (nth 0 item)))
+                     (e3-fill (nth 2 item) 2 (nth 3 item) (- E3-MENU-H 4) 70 78 94))
+                 (e3-text (+ (nth 2 item) 8) 6 (nth 1 item) 220 224 232)
+                 (draw-items (cdr rest)))))))
+      (draw-items items))))
+
+(define (e3-draw-dropdown)
+  (let ((menu (entity-get e3-state "menu-open")))
+    (if menu
+        (let ((items (e3-dropdown-items menu)))
+          (if (null? items)
+              nil
+              (begin
+                (e3-fill 0 E3-MENU-H 220 (* E3-MENU-ROW-H (length items)) 42 46 54)
+                (renderer-draw-rect 0 E3-MENU-H 220 (* E3-MENU-ROW-H (length items)) 18 20 24 255 0)
+                (letrec
+                  ((draw-items
+                     (lambda (rest index)
+                       (if (null? rest)
+                           nil
+                           (begin
+                             (e3-text 14 (+ E3-MENU-H 6 (* index E3-MENU-ROW-H))
+                                      (nth 1 (car rest)) 220 224 232)
+                             (draw-items (cdr rest) (+ index 1)))))))
+                  (draw-items items 0)))))
+        nil)))
+
+(define (e3-draw-toolbar)
+  (e3-fill 0 E3-MENU-H E3-W E3-TOOLBAR-H 56 60 68)
+  (e3-fill 0 (- E3-TOP-H 1) E3-W 1 24 26 30)
+  (let ((items (e3-toolbar-items)))
+    (letrec
+      ((draw-items
+         (lambda (rest)
+           (if (null? rest)
+               nil
+               (let* ((item (car rest))
+                      (id (nth 0 item))
+                      (label (cond
+                               ((equal? id "grid")
+                                (string-append "Grid: " (write-to-string (e3-grid))))
+                               ((equal? id "snap")
+                                (string-append "Snap: " (if (e3-snap) "ON" "OFF")))
+                               ((equal? id "unlit")
+                                (string-append "Unlit: " (if (e3-unlit?) "ON" "OFF")))
+                               (else (nth 1 item))))
+                      (active (cond
+                                ((equal? id "snap") (e3-snap))
+                                ((equal? id "grid") #t)
+                                ((equal? id "unlit") (e3-unlit?))
+                                ((equal? id "view-top") (e3-view-visible? "top"))
+                                ((equal? id "view-front") (e3-view-visible? "front"))
+                                ((equal? id "view-side") (e3-view-visible? "side"))
+                                ((equal? id "view-3d") (e3-view-visible? "3d"))
+                                ((equal? id "view-all") (e3-all-views-visible?))
+                                (else #f))))
+                 (e3-button (nth 2 item) (+ E3-MENU-H 6) (nth 3 item) 34
+                            label active)
+                 (draw-items (cdr rest)))))))
+      (draw-items items))))
+
+(define (e3-draw-left-tools)
+  (e3-panel 0 E3-TOP-H E3-LEFT-W (- E3-BOTTOM E3-TOP-H))
+  (let ((tool (e3-tool)))
+    (letrec
+      ((draw-tools
+         (lambda (rest index)
+           (if (null? rest)
+               nil
+               (let* ((entry (car rest))
+                      (path (nth 0 entry))
+                      (label (nth 1 entry))
+                      (y (+ E3-TOP-H 10 (* index 48)))
+                      (active (equal? tool path)))
+                 (e3-button 6 y 44 42 label active)
+                 (draw-tools (cdr rest) (+ index 1)))))))
+      (draw-tools e3-tools 0))))
+
+(define (e3-palette-item-active? item)
+  (let ((kind (nth 1 item))
+        (tool (e3-tool)))
+    (if (equal? kind "block")
+        (and (equal? tool "block")
+             (equal? (nth 2 item) (entity-get e3-state "block-size")))
+        (and (equal? tool "building")
+             (equal? (nth 3 item) (entity-get e3-state "building-preset"))))))
+
+(define (e3-draw-palette-row item index)
+  (let ((y (e3-palette-row-y index))
+        (active (e3-palette-item-active? item)))
+    (if active
+        (e3-fill (+ E3-RIGHT-X 6) (- y 1) (- E3-RIGHT-W 12) E3-ROW-H 76 86 106))
+    (renderer-draw-rect (+ E3-RIGHT-X 10) (+ y 5) 13 13
+                        (if (equal? (nth 1 item) "block") 130 88)
+                        (if (equal? (nth 1 item) "block") 138 148)
+                        (if (equal? (nth 1 item) "block") 150 190) 255 1)
+    (e3-text (+ E3-RIGHT-X 28) (+ y 1) (nth 0 item)
+             (if active 255 214) (if active 236 218) (if active 196 226))))
+
+(define (e3-draw-palette)
+  (e3-panel E3-RIGHT-X E3-PALETTE-Y E3-RIGHT-W E3-PALETTE-H)
+  (e3-fill (+ E3-RIGHT-X 1) (+ E3-PALETTE-Y 1) (- E3-RIGHT-W 2) 30 40 44 54)
+  (e3-text-scale (+ E3-RIGHT-X 10) (+ E3-PALETTE-Y 7) "New Objects" 235 238 244 0.84)
+  (e3-text-scale (+ E3-RIGHT-X 10) (+ E3-PALETTE-Y 42) "Primitives" 150 160 178 0.72)
+  (e3-text-scale (+ E3-RIGHT-X 10) (+ E3-PALETTE-Y 164) "Buildings - Stackable" 150 160 178 0.72)
+  (letrec
+    ((draw-rows
+       (lambda (rest index)
+         (if (null? rest)
+             nil
+             (begin
+               (e3-draw-palette-row (car rest) index)
+               (draw-rows (cdr rest) (+ index 1)))))))
+    (draw-rows e3-palette 0)))
+
+(define (e3-draw-props)
+  (e3-panel E3-RIGHT-X E3-PROPS-Y E3-RIGHT-W E3-PROPS-H)
+  (e3-fill (+ E3-RIGHT-X 1) (+ E3-PROPS-Y 1) (- E3-RIGHT-W 2) 30 40 44 54)
+  (e3-text-scale (+ E3-RIGHT-X 10) (+ E3-PROPS-Y 7) "Object Properties" 235 238 244 0.84)
+  (let ((obj (e3-selected-object)))
+    (if obj
+        (let ((px (+ E3-RIGHT-X 12))
+              (py (+ E3-PROPS-Y 40)))
+          (if (equal? (nth 0 obj) "block")
+              (begin
+                (e3-text px py (if (e3-scene-mode?) "Type: Scene node (converted TSCN)" "Type: Block (brush)") 220 224 232)
+                (e3-text px (+ py 22)
+                         (string-append "Pos  " (write-to-string (nth 1 obj)) " "
+                                        (write-to-string (nth 2 obj)) " "
+                                        (write-to-string (nth 3 obj))) 200 208 220)
+                (e3-text px (+ py 44)
+                         (string-append "Size " (write-to-string (nth 4 obj)) " x "
+                                        (write-to-string (nth 5 obj)) " x "
+                                        (write-to-string (nth 6 obj))) 200 208 220)
+                (e3-text px (+ py 66)
+                         (string-append "Yaw  " (write-to-string (nth 7 obj)) " deg")
+                         200 208 220)
+                (if (e3-scene-mode?)
+                    (let* ((idx (e3-selected))
+                           (paths (entity-get e3-state "scene-paths"))
+                           (path (if (and idx (< idx (length paths))) (nth idx paths) "?")))
+                      (e3-text px (+ py 88) (string-append "Node: " path) 190 220 240))
+                    nil))
+              (begin
+                (e3-text px py "Type: Building (Stackable)" 220 224 232)
+                (e3-text px (+ py 22)
+                         (string-append "Preset  " (nth 4 obj)) 200 208 220)
+                (e3-text px (+ py 44)
+                         (string-append "Pos  " (write-to-string (nth 1 obj)) " "
+                                        (write-to-string (nth 2 obj)) " "
+                                        (write-to-string (nth 3 obj))) 200 208 220)
+                (e3-text px (+ py 66)
+                         (string-append "Floors  " (write-to-string (nth 6 obj))
+                                        "   Scale " (write-to-string (nth 7 obj)))
+                         200 208 220)
+                (e3-text px (+ py 88)
+                         (string-append "Yaw  " (write-to-string (nth 5 obj)) " deg")
+                         200 208 220)))
+          (e3-text px (+ E3-PROPS-Y 146) "Edit shortcuts" 150 160 178)
+          (e3-text px (+ E3-PROPS-Y 168) "Arrows: nudge X/Z  Q/E: rotate yaw" 190 198 212)
+          (e3-text px (+ E3-PROPS-Y 188) "Z/X: raise/lower  9/0: floors" 190 198 212)
+          (e3-text px (+ E3-PROPS-Y 208) "Delete: remove object" 190 198 212))
+        (begin
+          (e3-text (+ E3-RIGHT-X 12) (+ E3-PROPS-Y 38) "No object selected" 220 224 232)
+          (e3-text (+ E3-RIGHT-X 12) (+ E3-PROPS-Y 64) "1 Select  2 Block  3 Building" 190 198 212)
+          (e3-text (+ E3-RIGHT-X 12) (+ E3-PROPS-Y 86) "4 Spawn   5 Erase" 190 198 212)
+          (e3-text (+ E3-RIGHT-X 12) (+ E3-PROPS-Y 114) "Pick a primitive or building in" 170 178 194)
+          (e3-text (+ E3-RIGHT-X 12) (+ E3-PROPS-Y 134) "New Objects, then click the 3D" 170 178 194)
+          (e3-text (+ E3-RIGHT-X 12) (+ E3-PROPS-Y 154) "or Top viewport to place it." 170 178 194)
+          (e3-text (+ E3-RIGHT-X 12) (+ E3-PROPS-Y 186) "File > Open Map... or O: open a map at any location" 150 170 195)))))
+
+(define (e3-draw-statusbar)
+  (e3-fill 0 E3-BOTTOM E3-W E3-STATUS-H 36 40 48)
+  (e3-fill 0 E3-BOTTOM E3-W 1 74 80 92)
+  (let ((text-y (+ E3-BOTTOM (/ (- E3-STATUS-H (line-height E3-TEXT-SCALE)) 2))))
+    (e3-text 10 text-y (entity-get e3-state "status") 214 220 230)
+    (let* ((tool-name (let ((t (e3-tool)))
+                        (cond ((equal? t "select") "Select")
+                              ((equal? t "block") "Block")
+                              ((equal? t "building") "Building")
+                              ((equal? t "spawn") "Spawn")
+                              (else "Erase"))))
+           (right (string-append (if (e3-scene-mode?) "SCENE  |  " "")
+                                 "Tool: " tool-name
+                                 "  |  Grid: " (write-to-string (e3-grid))
+                                 "  |  Snap: " (if (e3-snap) "ON" "OFF")
+                                 "  |  Objects: "
+                                 (write-to-string (length (level3d-objects (e3-level)))))))
+      (e3-text (- E3-W 14 (string-width right E3-TEXT-SCALE))
+               text-y right 170 178 194))))
+
+(define (e3-draw-3d-overlay)
+  (e3-draw-3d-frame)
+  (e3-draw-3d-selection)
+  ; crosshair/ground cursor marker from mouse in 3D view
+  (let ((mouse (renderer-mouse-pos)))
+    (if (e3-in-rect E3-3D-VIEW (nth 0 mouse) (nth 1 mouse))
+        (let ((ground (camera3d-ground-point (e3-camera)
+                        (nth 0 mouse) (nth 1 mouse)
+                        (nth 1 E3-3D-VIEW) (nth 2 E3-3D-VIEW)
+                        (nth 3 E3-3D-VIEW) (nth 4 E3-3D-VIEW) E3-FOV 0)))
+          (if ground
+              (let ((p (camera3d-project (e3-camera)
+                         (list (e3-snap-value (nth 0 ground)) 0.02
+                               (e3-snap-value (nth 1 ground)))
+                         (nth 1 E3-3D-VIEW) (nth 2 E3-3D-VIEW)
+                         (nth 3 E3-3D-VIEW) (nth 4 E3-3D-VIEW) E3-FOV)))
+                (if (and p (e3-point-in-view p E3-3D-VIEW))
+                    (begin
+                      (renderer-draw-line (- (nth 0 p) 7) (nth 1 p)
+                                          (+ (nth 0 p) 7) (nth 1 p)
+                                          255 170 60 230 1)
+                      (renderer-draw-line (nth 0 p) (- (nth 1 p) 7)
+                                          (nth 0 p) (+ (nth 1 p) 7)
+                                          255 170 60 230 1))
+                    nil))
+              nil))
+        nil)))
+
+(define (render)
+  (e3-layout!)
+  (renderer-clear 24 27 32 255)
+  (if (e3-view-visible? "3d")
+      (e3-render-3d-view)
+      nil)
+  (if (e3-view-visible? "top")
+      (e3-draw-ortho-view E3-TOP-VIEW)
+      nil)
+  (if (e3-view-visible? "front")
+      (e3-draw-ortho-view E3-FRONT-VIEW)
+      nil)
+  (if (e3-view-visible? "side")
+      (e3-draw-ortho-view E3-SIDE-VIEW)
+      nil)
+  (if (e3-view-visible? "3d")
+      (e3-draw-3d-overlay)
+      nil)
+  (e3-draw-menubar)
+  (e3-draw-toolbar)
+  (e3-draw-left-tools)
+  (e3-draw-palette)
+  (e3-draw-props)
+  (e3-draw-statusbar)
+  (e3-draw-dropdown)
+  (if (e3-browser-open?)
+      (e3-browser-draw)
+      nil))

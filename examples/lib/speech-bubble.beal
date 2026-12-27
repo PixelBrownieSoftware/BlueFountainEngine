@@ -1,0 +1,383 @@
+; Speech bubbles styled after classic 3D-game dialogue boxes: a light grey
+; chamfered panel with a thick dark outline, a pointed tail, and dark text.
+; Written in BEAL on top of the renderer's rect/line/text primitives.
+;
+; API:
+;   (speech-bubble-draw-anchored text ax ay max-width scale tail-side ratio reveal skew)
+;       ax, ay  : tail tip anchor (screen pixels)
+;       tail-side: "top" "bottom" "left" "right"
+;       ratio   : 0..1 position of the tail base along that side
+;       reveal  : 0..1 typewriter reveal
+;       skew    : tip offset from the tail base center (pixels)
+;       returns (box-x box-y box-w box-h)
+;   (speech-bubble-draw text ax ay max-width)  ; image-style defaults
+;   (speech-bubble-visible-text text reveal)
+
+(require "examples/lib/text-ui.beal")
+
+(define sb-fill-r 216)
+(define sb-fill-g 216)
+(define sb-fill-b 218)
+(define sb-border-r 27)
+(define sb-border-g 30)
+(define sb-border-b 46)
+(define sb-shadow-r 8)
+(define sb-shadow-g 10)
+(define sb-shadow-b 16)
+(define sb-text-r 42)
+(define sb-text-g 44)
+(define sb-text-b 56)
+(define sb-pad-x 26)
+(define sb-pad-y 16)
+(define sb-min-width 110)
+(define sb-border 3)
+(define sb-chamfer 7)
+(define sb-tail-height 20)
+(define sb-tail-half 14)
+
+(define (speech-bubble-visible-text text reveal)
+  (let ((n (string-char-length text)))
+    (if (>= reveal 1)
+        text
+        (let ((count (clamp (floor (* n reveal)) 0 n)))
+          (string-take text count)))))
+
+(define (speech-lines-accumulate raw max-width scale acc)
+  (if (null? raw)
+      (reverse acc)
+      (let ((line (car raw)))
+        (if (= (string-byte-length line) 0)
+            (speech-lines-accumulate (cdr raw) max-width scale (cons "" acc))
+            (let ((wrapped (wrap-pixels line max-width scale nil)))
+              (speech-lines-accumulate (cdr raw) max-width scale
+                                       (append (reverse wrapped) acc)))))))
+
+(define (speech-layout-uncached text max-width scale)
+  (let* ((inner (max 24 (- max-width (* 2 sb-pad-x))))
+         (raw (split-lines-helper text (list) ""))
+         (lines (speech-lines-accumulate raw inner scale nil))
+         (lines (if (null? lines) (list "") lines))
+         (line-h (line-height scale)))
+    (letrec
+      ((max-w (lambda (rest best)
+                (if (null? rest)
+                    best
+                    (max-w (cdr rest) (max best (string-width (car rest) scale)))))))
+      (let* ((text-w (max-w lines 0))
+             (w (max sb-min-width (+ text-w (* 2 sb-pad-x))))
+             (w (min max-width w))
+             (h (+ (* (length lines) line-h) (* 2 sb-pad-y))))
+        (list w h lines line-h)))))
+
+(define-persistent speech-bubble-layout-cache
+  (entity-create "speech-bubble-layout-cache"))
+
+(define (speech-layout-find entries max-width scale)
+  (if (null? entries)
+      nil
+      (let ((entry (car entries)))
+        (if (and (= max-width (nth 0 entry)) (= scale (nth 1 entry)))
+            (nth 2 entry)
+            (speech-layout-find (cdr entries) max-width scale)))))
+
+(define (speech-layout text max-width scale)
+  (let ((entries (entity-get speech-bubble-layout-cache text)))
+    (let ((hit (speech-layout-find entries max-width scale)))
+      (if hit
+          hit
+          (let ((layout (speech-layout-uncached text max-width scale)))
+            (entity-set speech-bubble-layout-cache text
+                        (cons (list max-width scale layout) entries))
+            layout)))))
+
+(define (speech-chamfer-shape x y w h c r g b a)
+  (renderer-draw-rect (+ x c) y (- w (* 2 c)) h r g b a 1)
+  (renderer-draw-rect (+ x 2) (+ y 1) (- w 4) (- h 2) r g b a 1)
+  (renderer-draw-rect x (+ y c) w (- h (* 2 c)) r g b a 1))
+
+(define (speech-draw-panel x y w h)
+  ; Subtle bottom-right shadow
+  (speech-chamfer-shape (+ x 4) (+ y 5) w h sb-chamfer
+                        sb-shadow-r sb-shadow-g sb-shadow-b 90)
+  ; Dark outline shape then inset light fill
+  (speech-chamfer-shape x y w h sb-chamfer
+                        sb-border-r sb-border-g sb-border-b 255)
+  (speech-chamfer-shape (+ x sb-border) (+ y sb-border)
+                        (- w (* 2 sb-border)) (- h (* 2 sb-border))
+                        (max 0 (- sb-chamfer sb-border))
+                        sb-fill-r sb-fill-g sb-fill-b 255))
+
+; Scanline triangle for the tail. base-x/base-y is the centre of the base
+; (on the bubble edge); tip-x/tip-y is the pointed tip.
+(define (speech-triangle-vertical base-x base-y tip-x tip-y half)
+  (let* ((lo (min base-y tip-y))
+         (hi (max base-y tip-y))
+         (span (- hi lo))
+         (dy (- base-y tip-y)))
+    (if (or (<= span 0) (= dy 0))
+        nil
+        (letrec
+          ((row (lambda (y)
+                  (if (>= y hi)
+                      nil
+                      (let* ((u (clamp (/ (- y tip-y) dy) 0 1))
+                             (outer (+ 0.6 (* (+ half sb-border) u)))
+                             (inner (max 0 (- (* half u) sb-border)))
+                             (cx (+ tip-x (* (- base-x tip-x) u))))
+                        (renderer-draw-rect
+                          (- cx outer) y (+ outer outer) 2
+                          sb-border-r sb-border-g sb-border-b 255 1)
+                        (if (> inner 0.4)
+                            (renderer-draw-rect
+                              (- cx inner) y (+ inner inner) 2
+                              sb-fill-r sb-fill-g sb-fill-b 255 1)
+                            nil)
+                        (row (+ y 2)))))))
+          (row lo)))))
+
+(define (speech-triangle-horizontal base-x base-y tip-x tip-y half)
+  (let* ((lo (min base-x tip-x))
+         (hi (max base-x tip-x))
+         (span (- hi lo))
+         (dx (- base-x tip-x)))
+    (if (or (<= span 0) (= dx 0))
+        nil
+        (letrec
+          ((col (lambda (x)
+                  (if (>= x hi)
+                      nil
+                      (let* ((u (clamp (/ (- x tip-x) dx) 0 1))
+                             (outer (+ 0.6 (* (+ half sb-border) u)))
+                             (inner (max 0 (- (* half u) sb-border)))
+                             (cy (+ tip-y (* (- base-y tip-y) u))))
+                        (renderer-draw-rect
+                          x (- cy outer) 2 (+ outer outer)
+                          sb-border-r sb-border-g sb-border-b 255 1)
+                        (if (> inner 0.4)
+                            (renderer-draw-rect
+                              x (- cy inner) 2 (+ inner inner)
+                              sb-fill-r sb-fill-g sb-fill-b 255 1)
+                            nil)
+                        (col (+ x 2)))))))
+          (col lo)))))
+
+(define (speech-draw-tail side tip-x tip-y base-x base-y ratio skew)
+  (cond
+    ((equal? side "top")
+     (speech-triangle-vertical base-x (+ base-y 3) tip-x tip-y sb-tail-half))
+    ((equal? side "bottom")
+     (speech-triangle-vertical base-x (- base-y 3) tip-x tip-y sb-tail-half))
+    ((equal? side "left")
+     (speech-triangle-horizontal (+ base-x 3) base-y tip-x tip-y sb-tail-half))
+    ((equal? side "right")
+     (speech-triangle-horizontal (- base-x 3) base-y tip-x tip-y sb-tail-half))
+    (else nil)))
+
+; Position the bubble box relative to the tail tip anchor.
+(define (speech-box-anchor ax ay w h side ratio skew)
+  (cond
+    ((equal? side "top")
+     (let ((base-x (- ax skew)))
+       (list (- base-x (* ratio w)) (+ ay sb-tail-height) base-x (+ ay sb-tail-height))))
+    ((equal? side "bottom")
+     (let ((base-x (- ax skew)))
+       (list (- base-x (* ratio w)) (- ay sb-tail-height h) base-x (- ay sb-tail-height))))
+    ((equal? side "left")
+     (let ((base-y (- ay skew)))
+       (list (+ ax sb-tail-height) (- base-y (* ratio h)) (+ ax sb-tail-height) base-y)))
+    ((equal? side "right")
+     (let ((base-y (- ay skew)))
+       (list (- ax sb-tail-height w) (- base-y (* ratio h)) (- ax sb-tail-height) base-y)))
+    (else
+     (list ax ay (+ ax (/ w 2)) ay))))
+
+(define (speech-draw-lines lines x y line-h remaining scale)
+  (if (null? lines)
+      nil
+      (if (<= remaining 0)
+          nil
+          (let* ((line (car lines))
+                 (shown (string-take line remaining)))
+            (if (> (string-byte-length shown) 0)
+                (renderer-draw-text shown x y sb-text-r sb-text-g sb-text-b 255 scale)
+                nil)
+            (speech-draw-lines (cdr lines) x (+ y line-h) line-h
+                               (- remaining (string-char-length line)) scale)))))
+
+(define (speech-bubble-draw-anchored text ax ay max-width scale side ratio reveal skew)
+  (let* ((layout (speech-layout text max-width scale))
+         (w (nth 0 layout))
+         (h (nth 1 layout))
+         (lines (nth 2 layout))
+         (line-h (nth 3 layout))
+         (box (speech-box-anchor ax ay w h side ratio skew))
+         (bx (nth 0 box))
+         (by (nth 1 box))
+         (base-x (nth 2 box))
+         (base-y (nth 3 box)))
+    (speech-draw-tail side ax ay base-x base-y ratio skew)
+    (speech-draw-panel bx by w h)
+    (let* ((total (length lines))
+           (full-chars 0))
+      (letrec
+        ((count-chars (lambda (rest total)
+                        (if (null? rest) total
+                            (count-chars (cdr rest)
+                                         (+ total (string-char-length (car rest))))))))
+        (let* ((char-total (count-chars lines 0))
+               (visible (clamp (floor (* char-total (clamp reveal 0 1))) 0 char-total)))
+          (speech-draw-lines lines (+ bx sb-pad-x) (+ by sb-pad-y)
+                             line-h visible scale)))
+      (list bx by w h))))
+
+(define (speech-bubble-draw text ax ay max-width)
+  (speech-bubble-draw-anchored text ax ay max-width 0.78 "top" 0.35 1 -6))
+
+; Explicit-position variant: bubble top-left is (x, y); tail points at (ax, ay).
+; Used by editors/runtime when the bubble box and its tail anchor can move
+; independently.
+(define (speech-bubble-draw-box-anchored text x y max-width scale ax ay reveal)
+  (let* ((layout (speech-layout text max-width scale))
+         (w (nth 0 layout))
+         (h (nth 1 layout))
+         (lines (nth 2 layout))
+         (line-h (nth 3 layout))
+         (cx (+ x (/ w 2)))
+         (cy (+ y (/ h 2)))
+         (dx (- ax cx))
+         (dy (- ay cy))
+         (side (if (>= (abs dx) (abs dy))
+                   (if (< dx 0) "left" "right")
+                   (if (< dy 0) "top" "bottom")))
+         (base-x (cond
+                   ((equal? side "left") x)
+                   ((equal? side "right") (+ x w))
+                   (else (clamp ax (+ x sb-tail-half)
+                                (- (+ x w) sb-tail-half)))))
+         (base-y (cond
+                   ((equal? side "top") y)
+                   ((equal? side "bottom") (+ y h))
+                   (else (clamp ay (+ y sb-tail-half)
+                                (- (+ y h) sb-tail-half))))))
+    (speech-draw-tail side ax ay base-x base-y 0.5 0)
+    (speech-draw-panel x y w h)
+    (letrec
+      ((count-chars (lambda (rest total)
+                      (if (null? rest) total
+                          (count-chars (cdr rest)
+                                       (+ total (string-char-length (car rest))))))))
+      (let* ((char-total (count-chars lines 0))
+             (visible (clamp (floor (* char-total (clamp reveal 0 1)))
+                             0 char-total)))
+        (speech-draw-lines lines (+ x sb-pad-x) (+ y sb-pad-y)
+                           line-h visible scale)))
+    (list x y w h)))
+
+; Styled drawing used by cutscene word-sockets (waits reduce visible chars,
+; shake spans jitter individual characters over time).
+(define (speech-shake-amp-at index spans)
+  (if (null? spans)
+      0
+      (let* ((span (car spans))
+             (start (nth 0 span))
+             (count (nth 1 span))
+             (amp (nth 2 span)))
+        (if (and (>= index start) (< index (+ start count)))
+            amp
+            (speech-shake-amp-at index (cdr spans))))))
+
+(define (speech-shake-relevant? index count spans)
+  (if (or (<= count 0) (null? spans))
+      #f
+      (let* ((span (car spans))
+             (start (nth 0 span))
+             (len (nth 1 span)))
+        (if (and (not (<= (+ start len) index))
+                 (not (>= start (+ index count))))
+            #t
+            (speech-shake-relevant? index count (cdr spans))))))
+
+(define (speech-draw-chars-styled chunk x y scale time spans char-index i n)
+  (if (>= i n)
+      nil
+      (let* ((ch (string-utf8-first-char (string-drop chunk i)))
+             (prefix (string-take chunk i))
+             (px (+ x (string-width prefix scale)))
+             (amp (speech-shake-amp-at (+ char-index i) spans))
+             (jx (if (> amp 0)
+                     (* amp (sin (+ (* time 22) (* (+ char-index i) 1.7))))
+                     0))
+             (jy (if (> amp 0)
+                     (* amp (cos (+ (* time 17) (* (+ char-index i) 2.3))))
+                     0)))
+        (renderer-draw-text ch (+ px jx) (+ y jy)
+                            sb-text-r sb-text-g sb-text-b 255 scale)
+        (speech-draw-chars-styled chunk x y scale time spans
+                                   char-index (+ i 1) n))))
+
+(define (speech-draw-lines-styled lines x y line-h remaining scale
+                                   time spans char-index)
+  (if (or (null? lines) (<= remaining 0))
+      nil
+      (let* ((line (car lines))
+             (len (string-char-length line))
+             (shown (clamp (floor remaining) 0 len))
+             (chunk (string-take line shown)))
+        (if (> shown 0)
+            (if (speech-shake-relevant? char-index shown spans)
+                (speech-draw-chars-styled chunk x y scale time spans
+                                          char-index 0 shown)
+                (renderer-draw-text chunk x y sb-text-r sb-text-g sb-text-b
+                                    255 scale))
+            nil)
+        (speech-draw-lines-styled (cdr lines) x (+ y line-h) line-h
+          (- remaining shown) scale time spans (+ char-index shown)))))
+
+(define (speech-bubble-draw-box-styled text x y max-width scale ax ay
+                                       visible time shake-spans)
+  (let* ((layout (speech-layout text max-width scale))
+         (w (nth 0 layout))
+         (h (nth 1 layout))
+         (lines (nth 2 layout))
+         (line-h (nth 3 layout))
+         (cx (+ x (/ w 2)))
+         (cy (+ y (/ h 2)))
+         (dx (- ax cx))
+         (dy (- ay cy))
+         (side (if (>= (abs dx) (abs dy))
+                   (if (< dx 0) "left" "right")
+                   (if (< dy 0) "top" "bottom")))
+         (base-x (cond
+                   ((equal? side "left") x)
+                   ((equal? side "right") (+ x w))
+                   (else (clamp ax (+ x sb-tail-half)
+                                (- (+ x w) sb-tail-half)))))
+         (base-y (cond
+                   ((equal? side "top") y)
+                   ((equal? side "bottom") (+ y h))
+                   (else (clamp ay (+ y sb-tail-half)
+                                (- (+ y h) sb-tail-half))))))
+    (speech-draw-tail side ax ay base-x base-y 0.5 0)
+    (speech-draw-panel x y w h)
+    (speech-draw-lines-styled lines (+ x sb-pad-x) (+ y sb-pad-y)
+      line-h (clamp visible 0 1000000) scale time shake-spans 0)
+    (list x y w h)))
+
+(define (speech-bubble-draw-box text x y max-width scale reveal)
+  ; Box top-left anchored variant (without a tail); useful for lists/UI.
+  (let* ((layout (speech-layout text max-width scale))
+         (w (nth 0 layout))
+         (h (nth 1 layout))
+         (lines (nth 2 layout))
+         (line-h (nth 3 layout)))
+    (speech-draw-panel x y w h)
+    (letrec
+      ((count-chars (lambda (rest total)
+                      (if (null? rest) total
+                          (count-chars (cdr rest)
+                                       (+ total (string-char-length (car rest))))))))
+      (let* ((char-total (count-chars lines 0))
+             (visible (clamp (floor (* char-total (clamp reveal 0 1))) 0 char-total)))
+        (speech-draw-lines lines (+ x sb-pad-x) (+ y sb-pad-y)
+                           line-h visible scale)))
+    (list x y w h)))

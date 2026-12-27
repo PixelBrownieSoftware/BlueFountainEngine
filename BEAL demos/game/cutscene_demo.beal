@@ -1,0 +1,78 @@
+; Cutscene runtime demo: plays BEAL demos/cutscenes/demo.beal with actor-track animation,
+; Phantom-Camera shot transitions/follow and speech bubbles.
+;
+; Controls: Space play/pause   R restart   L toggle loop   Left/Right seek
+
+(load-file "examples/lib/input.beal")
+(load-file "examples/lib/text-ui.beal")
+(load-file "examples/lib/cutscene-playback.beal")
+
+(define-persistent cutscene-demo-state (entity-create "cutscene-demo-state"))
+
+(define-persistent cutscene-demo-init
+  (begin
+    (let ((data (cutscene-read-safe "BEAL demos/cutscenes/demo.beal")))
+      (if (not data) (set! data (cutscene-default)))
+      (entity-set cutscene-demo-state "player" (cutscene-player-create data))
+      (entity-set cutscene-demo-state "data" data))
+    #t))
+
+(define (update dt)
+  (let ((player (entity-get cutscene-demo-state "player")))
+    (if (cutscene-player-finished? player)
+        (begin
+          ; Dialogue ended: wait for player confirmation before replaying.
+          (if (or (key-pressed? KEY-SPACE) (key-pressed? KEY-ENTER))
+              (begin
+                (cutscene-player-seek player 0)
+                (entity-set player "playing" #t))
+              nil))
+        (begin
+          (if (key-pressed? KEY-SPACE)
+              (entity-set player "playing" (not (entity-get player "playing"))))
+          (if (key-pressed? KEY-R)
+              (begin (cutscene-player-seek player 0)
+                     (entity-set player "playing" #t)))
+          (if (key-pressed? KEY-L)
+              (entity-set player "loop" (not (entity-get player "loop"))))
+          (if (key-pressed? KEY-LEFT)
+              (cutscene-player-seek player (- (entity-get player "time") 0.25)))
+          (if (key-pressed? KEY-RIGHT)
+              (cutscene-player-seek player (+ (entity-get player "time") 0.25)))))
+    (cutscene-player-update player dt)))
+
+(define (render)
+  (let* ((player (entity-get cutscene-demo-state "player"))
+         (data (entity-get player "data"))
+         (time (entity-get player "time")))
+    (renderer-clear 10 12 18 255)
+    (renderer3d-set-viewport 0 0 0 0)
+    (renderer3d-set-clear 0.05 0.06 0.09 1)
+    (cutscene-player-begin player)
+    (renderer3d-set-ambient 0.38 0.40 0.46)
+    (renderer3d-set-light 0.45 0.82 0.36 0.96 0.92 0.82)
+    (renderer3d-set-shader "default")
+    (renderer3d-draw-primitive "plane" 0 -0.04 0 40 1 40 0 0 0 0.22 0.25 0.30 1)
+    (renderer3d-draw-primitive "cube" 0 2.5 -5 24 5 1 0 0 0 0.26 0.29 0.34 1)
+    (renderer3d-draw-primitive "cube" -6 1 2 1 2 1 0 0 0 0.30 0.33 0.38 1)
+    (renderer3d-draw-primitive "cube" 6 1 2 1 2 1 0 0 0 0.30 0.33 0.38 1)
+    (cutscene-player-draw-actors player)
+    (renderer3d-end)
+    (cutscene-player-draw-speech player 0 0 1280 720 0.88)
+    (ui-draw-label 20 18
+      (string-append "BlueFountainEngine — cutscene playback: " (cutscene-name data))
+      1100 26 "left" 1 #f)
+    (ui-draw-label 20 50
+      (string-append "Space play/pause   R restart   L loop: "
+                     (if (entity-get player "loop") "on" "off")
+                     "   Left/Right seek")
+      1100 22 "left" 1 #f)
+    (let ((progress (/ time (cutscene-duration data))))
+      (renderer-draw-rect 20 84 400 6 40 44 54 255 1)
+      (renderer-draw-rect 20 84 (* 400 progress) 6 240 150 55 255 1))
+    (ui-draw-label 20 680
+      (string-append "t = " (write-to-string (floor (* time 100))) "/100 s   "
+                     (if (cutscene-player-finished? player)
+                         "ENDED — press Space/Enter to continue"
+                         (if (entity-get player "playing") "PLAYING" "PAUSED")))
+      1100 22 "left" 1 #f)))

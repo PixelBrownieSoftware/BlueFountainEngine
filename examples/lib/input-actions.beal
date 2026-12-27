@@ -1,0 +1,448 @@
+; Reusable BEAL action-binding model for keyboard, mouse and gamepads.
+;
+; A binding descriptor is a list:
+;   ("key" keycode)
+;   ("mouse" button)
+;   ("gamepad" button)
+;   ("axis" axis direction threshold)   direction is +1 or -1
+;
+; An action entry is (action-name (descriptor ...)). The legacy form
+; (action-name keycode) is also accepted and treated as one key descriptor.
+;
+; Files in examples/config/keybindings.beal define engine-keybindings and the
+; engine-action-* helpers; this library supplies the reusable model, matching,
+; conflict checks and human-readable labels for settings/binding UIs.
+
+(require "examples/lib/input.beal")
+
+(define (ia-proper-list? value)
+  (cond
+    ((null? value) #t)
+    ((pair? value) (ia-proper-list? (cdr value)))
+    (else #f)))
+
+; ---------------------------------------------------------------------------
+; Descriptor constructors / validation
+; ---------------------------------------------------------------------------
+
+(define (ia-key keycode)
+  (list "key" keycode))
+
+(define (ia-mouse button)
+  (list "mouse" button))
+
+(define (ia-gamepad button)
+  (list "gamepad" button))
+
+(define (ia-axis axis direction &optional (threshold 0.25))
+  (list "axis" axis direction threshold))
+
+(define (ia-binding-kind binding)
+  (if (pair? binding) (car binding) nil))
+
+(define (ia-binding-code binding)
+  (nth 1 binding))
+
+(define (ia-binding-valid? binding)
+  (and (ia-proper-list? binding)
+       (let ((kind (ia-binding-kind binding)))
+         (cond
+           ((or (equal? kind "key")
+                (equal? kind "mouse")
+                (equal? kind "gamepad"))
+            (and (= (length binding) 2)
+                 (integer? (nth 1 binding))
+                 (>= (nth 1 binding) 0)))
+           ((equal? kind "axis")
+            (and (= (length binding) 4)
+                 (integer? (nth 1 binding))
+                 (>= (nth 1 binding) 0)
+                 (< (nth 1 binding) 6)
+                 (number? (nth 2 binding))
+                 (or (> (nth 2 binding) 0) (< (nth 2 binding) 0))
+                 (number? (nth 3 binding))
+                 (>= (nth 3 binding) 0)
+                 (<= (nth 3 binding) 1)))
+           (else #f)))))
+
+(define (ia-binding-direction binding)
+  (if (< (nth 2 binding) 0) -1 1))
+
+; True when two descriptors refer to the same physical input. Axis thresholds
+; are ignored because binding the same stick direction twice still conflicts.
+(define (ia-binding-same-input? first second)
+  (and (ia-binding-valid? first)
+       (ia-binding-valid? second)
+       (equal? (ia-binding-kind first) (ia-binding-kind second))
+       (if (equal? (ia-binding-kind first) "axis")
+           (and (= (nth 1 first) (nth 1 second))
+                (= (ia-binding-direction first)
+                   (ia-binding-direction second)))
+           (= (ia-binding-code first) (ia-binding-code second)))))
+
+; ---------------------------------------------------------------------------
+; Entry normalization / action lookup
+; ---------------------------------------------------------------------------
+
+(define (ia-entry-action entry)
+  (if (and (pair? entry) (ia-proper-list? entry)) (car entry) nil))
+
+(define (ia-entry-bindings entry)
+  (let ((rest (cdr entry)))
+    (cond
+      ((null? rest) nil)
+      ((number? (car rest)) (list (ia-key (car rest))))
+      ((null? (cdr rest)) (car rest))
+      (else (car rest)))))
+
+(define (ia-action-find name bindings)
+  (cond
+    ((null? bindings) nil)
+    ((equal? name (ia-entry-action (car bindings))) (car bindings))
+    (else (ia-action-find name (cdr bindings)))))
+
+(define (ia-action-bindings name bindings)
+  (let ((entry (ia-action-find name bindings)))
+    (if entry (ia-entry-bindings entry) nil)))
+
+(define (ia-action-names bindings)
+  (map ia-entry-action bindings))
+
+(define (ia-bindings-valid? bindings)
+  (and (ia-proper-list? bindings)
+       (ia-bindings-valid-loop bindings nil)))
+
+(define (ia-bindings-valid-loop bindings seen)
+  (cond
+    ((null? bindings) #t)
+    ((not (and (ia-proper-list? (car bindings))
+               (= (length (car bindings)) 2)
+               (string? (ia-entry-action (car bindings)))
+               (> (string-byte-length (ia-entry-action (car bindings))) 0)))
+     #f)
+    ((member (ia-entry-action (car bindings)) seen) #f)
+    ((not (ia-descriptors-valid? (ia-entry-bindings (car bindings)))) #f)
+    (else
+     (ia-bindings-valid-loop (cdr bindings)
+       (cons (ia-entry-action (car bindings)) seen)))))
+
+(define (ia-descriptors-valid? descriptors)
+  (and (ia-proper-list? descriptors)
+       (ia-descriptors-valid-loop descriptors)))
+
+(define (ia-descriptors-valid-loop descriptors)
+  (cond
+    ((null? descriptors) #t)
+    ((not (ia-binding-valid? (car descriptors))) #f)
+    (else (ia-descriptors-valid-loop (cdr descriptors)))))
+
+; ---------------------------------------------------------------------------
+; Input matching
+; ---------------------------------------------------------------------------
+
+(define (ia-gamepad-held-any? button pad)
+  (if (>= pad 4)
+      #f
+      (if (and (gamepad-connected? pad)
+               (gamepad-button-held? pad button))
+          #t
+          (ia-gamepad-held-any? button (+ pad 1)))))
+
+(define (ia-gamepad-pressed-any? button pad)
+  (if (>= pad 4)
+      #f
+      (if (and (gamepad-connected? pad)
+               (gamepad-button-pressed? pad button))
+          #t
+          (ia-gamepad-pressed-any? button (+ pad 1)))))
+
+(define (ia-gamepad-released-any? button pad)
+  (if (>= pad 4)
+      #f
+      (if (and (gamepad-connected? pad)
+               (gamepad-button-released? pad button))
+          #t
+          (ia-gamepad-released-any? button (+ pad 1)))))
+
+(define (ia-axis-signed axis direction pad)
+  (* (gamepad-axis pad axis) (if (< direction 0) -1 1)))
+
+(define (ia-axis-held-any? axis direction threshold pad)
+  (if (>= pad 4)
+      #f
+      (if (and (gamepad-connected? pad)
+               (>= (ia-axis-signed axis direction pad) threshold))
+          #t
+          (ia-axis-held-any? axis direction threshold (+ pad 1)))))
+
+(define (ia-axis-pressed-any? axis direction threshold pad)
+  (if (>= pad 4)
+      #f
+      (if (and (gamepad-connected? pad)
+               (gamepad-axis-pressed? pad axis direction threshold))
+          #t
+          (ia-axis-pressed-any? axis direction threshold (+ pad 1)))))
+
+(define (ia-axis-released-any? axis direction threshold pad)
+  (if (>= pad 4)
+      #f
+      (if (and (gamepad-connected? pad)
+               (gamepad-axis-released? pad axis direction threshold))
+          #t
+          (ia-axis-released-any? axis direction threshold (+ pad 1)))))
+
+(define (ia-axis-value-any axis direction threshold pad best)
+  (if (>= pad 4)
+      best
+      (let ((value (if (gamepad-connected? pad)
+                       (ia-axis-signed axis direction pad)
+                       0)))
+        (if (and (> value threshold) (> value best))
+            (ia-axis-value-any axis direction threshold (+ pad 1) value)
+            (ia-axis-value-any axis direction threshold (+ pad 1) best)))))
+
+(define (ia-binding-held? binding)
+  (let ((kind (ia-binding-kind binding)))
+    (cond
+      ((equal? kind "key") (key-held? (ia-binding-code binding)))
+      ((equal? kind "mouse") (mouse-button-held? (ia-binding-code binding)))
+      ((equal? kind "gamepad") (ia-gamepad-held-any? (ia-binding-code binding) 0))
+      ((equal? kind "axis")
+       (ia-axis-held-any? (nth 1 binding) (ia-binding-direction binding)
+                          (nth 3 binding) 0))
+      (else #f))))
+
+(define (ia-binding-pressed? binding)
+  (let ((kind (ia-binding-kind binding)))
+    (cond
+      ((equal? kind "key") (key-pressed? (ia-binding-code binding)))
+      ((equal? kind "mouse") (mouse-button-pressed? (ia-binding-code binding)))
+      ((equal? kind "gamepad") (ia-gamepad-pressed-any? (ia-binding-code binding) 0))
+      ((equal? kind "axis")
+       (ia-axis-pressed-any? (nth 1 binding) (ia-binding-direction binding)
+                             (nth 3 binding) 0))
+      (else #f))))
+
+(define (ia-binding-released? binding)
+  (let ((kind (ia-binding-kind binding)))
+    (cond
+      ((equal? kind "key") (key-released? (ia-binding-code binding)))
+      ((equal? kind "mouse") (mouse-button-released? (ia-binding-code binding)))
+      ((equal? kind "gamepad") (ia-gamepad-released-any? (ia-binding-code binding) 0))
+      ((equal? kind "axis")
+       (ia-axis-released-any? (nth 1 binding) (ia-binding-direction binding)
+                              (nth 3 binding) 0))
+      (else #f))))
+
+(define (ia-binding-value binding)
+  (let ((kind (ia-binding-kind binding)))
+    (cond
+      ((equal? kind "key") (if (key-held? (ia-binding-code binding)) 1 0))
+      ((equal? kind "mouse")
+       (if (mouse-button-held? (ia-binding-code binding)) 1 0))
+      ((equal? kind "gamepad")
+       (if (ia-gamepad-held-any? (ia-binding-code binding) 0) 1 0))
+      ((equal? kind "axis")
+       (ia-axis-value-any (nth 1 binding) (ia-binding-direction binding)
+                          (nth 3 binding) 0 0))
+      (else 0))))
+
+(define (ia-any-pressed? descriptors)
+  (if (null? descriptors)
+      #f
+      (if (ia-binding-pressed? (car descriptors))
+          #t
+          (ia-any-pressed? (cdr descriptors)))))
+
+(define (ia-any-held? descriptors)
+  (if (null? descriptors)
+      #f
+      (if (ia-binding-held? (car descriptors))
+          #t
+          (ia-any-held? (cdr descriptors)))))
+
+(define (ia-any-released? descriptors)
+  (if (null? descriptors)
+      #f
+      (if (ia-binding-released? (car descriptors))
+          #t
+          (ia-any-released? (cdr descriptors)))))
+
+(define (ia-any-value descriptors best)
+  (if (null? descriptors)
+      best
+      (let ((value (ia-binding-value (car descriptors))))
+        (if (> value best)
+            (ia-any-value (cdr descriptors) value)
+            (ia-any-value (cdr descriptors) best)))))
+
+(define (ia-action-pressed? name bindings)
+  (ia-any-pressed? (ia-action-bindings name bindings)))
+
+(define (ia-action-held? name bindings)
+  (ia-any-held? (ia-action-bindings name bindings)))
+
+(define (ia-action-released? name bindings)
+  (ia-any-released? (ia-action-bindings name bindings)))
+
+(define (ia-action-value name bindings)
+  (ia-any-value (ia-action-bindings name bindings) 0))
+
+; ---------------------------------------------------------------------------
+; Editing / conflict detection
+; ---------------------------------------------------------------------------
+
+(define (ia-bindings-set bindings name descriptors)
+  (cond
+    ((null? bindings) (list (list name descriptors)))
+    ((equal? (ia-entry-action (car bindings)) name)
+     (cons (list name descriptors) (cdr bindings)))
+    (else
+     (cons (car bindings)
+           (ia-bindings-set (cdr bindings) name descriptors)))))
+
+(define (ia-bindings-add-binding bindings name descriptor)
+  (let ((current (ia-action-bindings name bindings)))
+    (ia-bindings-set bindings name (append current (list descriptor)))))
+
+(define (ia-find-conflict bindings binding ignore-action)
+  (ia-find-conflict-entries bindings binding ignore-action))
+
+(define (ia-find-conflict-entries entries binding ignore-action)
+  (if (null? entries)
+      nil
+      (let ((name (ia-entry-action (car entries))))
+        (if (equal? name ignore-action)
+            (ia-find-conflict-entries (cdr entries) binding ignore-action)
+            (if (ia-descriptors-conflict? (ia-entry-bindings (car entries)) binding)
+                name
+                (ia-find-conflict-entries (cdr entries) binding ignore-action))))))
+
+(define (ia-descriptors-conflict? descriptors binding)
+  (if (null? descriptors)
+      #f
+      (if (ia-binding-same-input? (car descriptors) binding)
+          #t
+          (ia-descriptors-conflict? (cdr descriptors) binding))))
+
+(define (ia-descriptors-set descriptors index descriptor)
+  (cond
+    ((null? descriptors) (list descriptor))
+    ((= index 0) (cons descriptor (cdr descriptors)))
+    (else
+     (cons (car descriptors)
+           (ia-descriptors-set (cdr descriptors) (- index 1) descriptor)))))
+
+(define (ia-descriptors-remove descriptors index)
+  (cond
+    ((null? descriptors) nil)
+    ((= index 0) (cdr descriptors))
+    (else
+     (cons (car descriptors)
+           (ia-descriptors-remove (cdr descriptors) (- index 1))))))
+
+; ---------------------------------------------------------------------------
+; Human-readable labels for settings/binding UI
+; ---------------------------------------------------------------------------
+
+(define (ia-name-find items value)
+  (cond
+    ((null? items) #f)
+    ((equal? (car (car items)) value) (nth 1 (car items)))
+    (else (ia-name-find (cdr items) value))))
+
+(define ia-key-names
+  (list
+    (list KEY-A "A") (list KEY-B "B") (list KEY-C "C") (list KEY-D "D")
+    (list KEY-E "E") (list KEY-F "F") (list KEY-G "G") (list KEY-H "H")
+    (list KEY-I "I") (list KEY-J "J") (list KEY-K "K") (list KEY-L "L")
+    (list KEY-M "M") (list KEY-N "N") (list KEY-O "O") (list KEY-P "P")
+    (list KEY-Q "Q") (list KEY-R "R") (list KEY-S "S") (list KEY-T "T")
+    (list KEY-U "U") (list KEY-V "V") (list KEY-W "W") (list KEY-X "X")
+    (list KEY-Y "Y") (list KEY-Z "Z")
+    (list KEY-0 "0") (list KEY-1 "1") (list KEY-2 "2") (list KEY-3 "3")
+    (list KEY-4 "4") (list KEY-5 "5") (list KEY-6 "6") (list KEY-7 "7")
+    (list KEY-8 "8") (list KEY-9 "9")
+    (list KEY-SPACE "Space") (list KEY-ENTER "Enter")
+    (list KEY-ESCAPE "Escape") (list KEY-BACKSPACE "Backspace")
+    (list KEY-TAB "Tab") (list KEY-LSHIFT "Left Shift")
+    (list KEY-RSHIFT "Right Shift") (list KEY-LCTRL "Left Ctrl")
+    (list KEY-RCTRL "Right Ctrl") (list KEY-LALT "Left Alt")
+    (list KEY-RALT "Right Alt") (list KEY-LEFT "Left Arrow")
+    (list KEY-RIGHT "Right Arrow") (list KEY-UP "Up Arrow")
+    (list KEY-DOWN "Down Arrow") (list KEY-HOME "Home")
+    (list KEY-END "End") (list KEY-DELETE "Delete")
+    (list KEY-F1 "F1") (list KEY-F2 "F2") (list KEY-F3 "F3")
+    (list KEY-F4 "F4") (list KEY-F5 "F5") (list KEY-F6 "F6")
+    (list KEY-LGUI "Left GUI") (list KEY-RGUI "Right GUI")))
+
+(define ia-mouse-names
+  (list (list MOUSE-LEFT "Left Mouse")
+        (list MOUSE-MIDDLE "Middle Mouse")
+        (list MOUSE-RIGHT "Right Mouse")))
+
+(define ia-gamepad-button-names
+  (list (list GAMEPAD-A "Gamepad A")
+        (list GAMEPAD-B "Gamepad B")
+        (list GAMEPAD-X "Gamepad X")
+        (list GAMEPAD-Y "Gamepad Y")
+        (list GAMEPAD-LB "LB")
+        (list GAMEPAD-RB "RB")
+        (list GAMEPAD-BACK "Back")
+        (list GAMEPAD-START "Start")
+        (list GAMEPAD-LTHUMB "Left Stick Button")
+        (list GAMEPAD-RTHUMB "Right Stick Button")
+        (list GAMEPAD-DPAD-UP "D-Pad Up")
+        (list GAMEPAD-DPAD-DOWN "D-Pad Down")
+        (list GAMEPAD-DPAD-LEFT "D-Pad Left")
+        (list GAMEPAD-DPAD-RIGHT "D-Pad Right")))
+
+(define ia-axis-names
+  (list (list GAMEPAD-LX "Left Stick")
+        (list GAMEPAD-LY "Left Stick")
+        (list GAMEPAD-RX "Right Stick")
+        (list GAMEPAD-RY "Right Stick")
+        (list GAMEPAD-LT "Left Trigger")
+        (list GAMEPAD-RT "Right Trigger")))
+
+(define (ia-axis-direction-label axis direction)
+  (cond
+    ((= axis GAMEPAD-LX) (if (< direction 0) " Left" " Right"))
+    ((= axis GAMEPAD-LY) (if (< direction 0) " Up" " Down"))
+    ((= axis GAMEPAD-RX) (if (< direction 0) " Left" " Right"))
+    ((= axis GAMEPAD-RY) (if (< direction 0) " Up" " Down"))
+    (else "")))
+
+(define (ia-key-name code)
+  (let ((name (ia-name-find ia-key-names code)))
+    (if name name (string-append "Key " (write-to-string code)))))
+
+(define (ia-describe-binding binding)
+  (let ((kind (ia-binding-kind binding)))
+    (cond
+      ((equal? kind "key")
+       (ia-key-name (ia-binding-code binding)))
+      ((equal? kind "mouse")
+       (let ((name (ia-name-find ia-mouse-names (ia-binding-code binding))))
+         (if name name (string-append "Mouse "
+                                      (write-to-string (ia-binding-code binding))))))
+      ((equal? kind "gamepad")
+       (let ((name (ia-name-find ia-gamepad-button-names
+                                 (ia-binding-code binding))))
+         (if name name (string-append "Gamepad "
+                                      (write-to-string (ia-binding-code binding))))))
+      ((equal? kind "axis")
+       (let ((base (ia-name-find ia-axis-names (nth 1 binding))))
+         (string-append (if base base "Axis")
+                        (ia-axis-direction-label (nth 1 binding)
+                                                 (ia-binding-direction binding)))))
+      (else "Unbound"))))
+
+(define (ia-describe-bindings descriptors)
+  (if (null? descriptors)
+      "Unbound"
+      (let ((head (ia-describe-binding (car descriptors)))
+            (tail (ia-describe-bindings (cdr descriptors))))
+        (if (equal? tail "Unbound")
+            head
+            (string-append head ", " tail)))))

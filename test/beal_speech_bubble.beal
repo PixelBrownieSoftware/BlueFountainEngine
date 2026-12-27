@@ -1,0 +1,55 @@
+; Speech bubble layout / reveal tests with a headless fake font renderer.
+(load-file "beal/core.beal")
+(load-file "beal/prelude.beal")
+(load-file "examples/lib/speech-bubble.beal")
+
+(define (measure-text text scale)
+  (list (* (string-byte-length text) 8 scale) (* 16 scale)))
+
+(define (renderer-draw-rect x y w h r g b a filled) #t)
+(define (renderer-draw-text text x y r g b a scale) #t)
+(define (renderer-draw-line x1 y1 x2 y2 r g b a thickness) #t)
+
+(define (update dt)
+  (assert-equal (speech-bubble-visible-text "Hello" 0.6) "Hel")
+  (assert-equal (speech-bubble-visible-text "Hello" 1) "Hello")
+  (assert-equal (speech-bubble-visible-text "Hello" 0) "")
+  (let ((layout (speech-layout "Finally." 400 0.78)))
+    (assert (>= (nth 0 layout) sb-min-width))
+    (assert (> (nth 1 layout) 0))
+    (assert-equal (length (nth 2 layout)) 1))
+  ; Multi-line wrapping preserves line order
+  (let ((layout (speech-layout "first line\nsecond line here" 220 0.6)))
+    (assert (> (length (nth 2 layout)) 1))
+    (assert (equal? (nth 0 (nth 2 layout)) "first line")))
+  ; Anchored top-tail geometry: tail tip is at anchor, box hangs below it
+  (let ((box (speech-bubble-draw-anchored "Finally." 470 300 430 0.78
+                                           "top" 0.35 1 -6)))
+    (let ((w (nth 2 box)))
+      (assert (< (abs (- (nth 0 box) (- 476 (* 0.35 w)))) 0.001))
+      (assert-equal (nth 1 box) (+ 300 sb-tail-height))
+      (assert (> (nth 3 box) 0))))
+  ; Other tail sides also produce finite boxes
+  (let ((box (speech-bubble-draw-anchored "Bottom" 300 200 300 0.7
+                                           "bottom" 0.5 1 0)))
+    (assert (> (nth 2 box) 0))
+    (assert (< (nth 1 box) 200)))
+  (let ((box (speech-bubble-draw-box "Box only" 20 30 300 0.7 1)))
+    (assert-equal (nth 0 box) 20)
+    (assert-equal (nth 1 box) 30))
+  ; Explicit box position with tail pointing to an independent anchor.
+  (let ((box (speech-bubble-draw-box-anchored "Dragged" 320 220 430 0.72
+                                              450 300 1)))
+    (assert-equal (nth 0 box) 320)
+    (assert-equal (nth 1 box) 220)
+    (assert (> (nth 2 box) 0))
+    (assert (> (nth 3 box) 0)))
+  ; Styled draw: waits/reveal count and shake spans.
+  (let ((box (speech-bubble-draw-box-styled "Hi!!" 100 100 400 0.72
+                                            200 80 3 0.7
+                                            (list (list 2 2 2.0)))))
+    (assert-equal (nth 0 box) 100)
+    (assert-equal (nth 1 box) 100))
+  (print "Speech bubble tests passed"))
+
+(define (render) nil)

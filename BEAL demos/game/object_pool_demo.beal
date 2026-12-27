@@ -1,0 +1,117 @@
+; Object pool demo: a small bullet fountain built with examples/lib/object-pool.beal.
+; Hold Space or left mouse to increase the emission rate; F1 opens global commands.
+; Bullets are preallocated BEAL entities recycled through an intrusive free list.
+
+(load-file "examples/lib/input.beal")
+(load-file "examples/lib/text-ui.beal")
+(load-file "examples/lib/object-pool.beal")
+
+(define-persistent pool-demo-state (entity-create "pool-demo-state"))
+
+; Only invariant fields live in the reset hook; spawn sets the per-shot values.
+(define (pool-demo-reset item)
+  (entity-set item "red" 110)
+  (entity-set item "green" 200)
+  (entity-set item "blue" 255))
+
+(define-persistent pool-demo-init
+  (begin
+    (entity-set pool-demo-state "pool"
+                (pool-create "demo-bullet" 256 "grow" 512 pool-demo-reset nil))
+    (entity-set pool-demo-state "emit-accum" 0)
+    (entity-set pool-demo-state "spawned" 0)
+    (entity-set pool-demo-state "time" 0)
+    #t))
+
+(define (pool-demo-emit-count count)
+  (if (<= count 0)
+      nil
+      (begin
+        (pool-demo-spawn)
+        (pool-demo-emit-count (- count 1)))))
+
+(define (pool-demo-spawn)
+  (let* ((pool (entity-get pool-demo-state "pool"))
+         (item (pool-acquire pool)))
+    (if item
+        (let ((angle (* 0.0174532925199433 (mod (random-u32) 360)))
+              (speed (+ 45 (* 180 (/ (mod (random-u32) 1000) 1000.0)))))
+          (entity-set item "x" 640)
+          (entity-set item "y" 360)
+          (entity-set item "vx" (* speed (cos angle)))
+          (entity-set item "vy" (* speed (sin angle)))
+          (entity-set item "age" 0)
+          (entity-set item "life" (+ 1.5 (* 2.0 (/ (mod (random-u32) 1000) 1000.0))))
+          (entity-set item "size" (+ 3 (* 4 (/ (mod (random-u32) 1000) 1000.0))))
+          (entity-set pool-demo-state "spawned"
+            (+ 1 (entity-get pool-demo-state "spawned"))))
+        nil)))
+
+(define (pool-demo-update-bullets pool dt)
+  (pool-each pool
+    (lambda (item)
+      (let ((age (+ dt (entity-get item "age"))))
+        (entity-set item "age" age)
+        (entity-set item "x" (+ (entity-get item "x")
+                                (* (entity-get item "vx") dt)))
+        (entity-set item "y" (+ (entity-get item "y")
+                                (* (entity-get item "vy") dt)))
+        (if (or (>= age (entity-get item "life"))
+                (< (entity-get item "x") -20)
+                (> (entity-get item "x") 1300)
+                (< (entity-get item "y") -20)
+                (> (entity-get item "y") 740))
+            (pool-release pool item)
+            nil)))))
+
+(define (update dt)
+  (let* ((holding (or (key-held? KEY-SPACE)
+                      (mouse-button-held? MOUSE-LEFT)))
+         (rate (if holding 140 22))
+         (accum (+ (entity-get pool-demo-state "emit-accum") (* dt rate)))
+         (count (floor accum)))
+    (if (> count 24) (set! count 24))
+    (entity-set pool-demo-state "emit-accum" (- accum (floor accum)))
+    (entity-set pool-demo-state "time"
+      (+ dt (entity-get pool-demo-state "time")))
+    (pool-demo-emit-count count)
+    (pool-demo-update-bullets (entity-get pool-demo-state "pool") dt)))
+
+(define (render)
+  (let* ((pool (entity-get pool-demo-state "pool"))
+         (active (pool-active-count pool))
+         (capacity (pool-capacity pool)))
+    (renderer-clear 10 13 20 255)
+    (renderer-draw-rect 616 336 48 48 42 56 82 255 1)
+    (renderer-draw-rect 632 352 16 16 120 200 255 255 1)
+    (pool-each pool
+      (lambda (item)
+        (let ((size (entity-get item "size")))
+          (renderer-draw-rect
+            (- (entity-get item "x") (* size 0.5))
+            (- (entity-get item "y") (* size 0.5))
+            size size
+            (entity-get item "red")
+            (entity-get item "green")
+            (entity-get item "blue")
+            230 1))))
+    (ui-draw-label 24 18 "BlueFountainEngine — BEAL object pool"
+                   900 30 "left" 1 #f)
+    (ui-draw-label 24 54 "Hold Space or left mouse to spray bullets; every bullet is a pooled entity."
+                   1200 22 "left" 1 #f)
+    (ui-draw-label 24 86
+      (string-append
+        "active " (write-to-string active)
+        " / capacity " (write-to-string capacity)
+        "   free " (write-to-string (pool-free-count pool))
+        "   peak " (write-to-string (pool-peak pool))
+        "   grown " (write-to-string (pool-grown-count pool))
+        "   overflows " (write-to-string (pool-overflow-count pool))
+        "   rejected " (write-to-string (pool-rejected-count pool)))
+      1240 22 "left" 1 #f)
+    (ui-draw-label 24 116
+      (string-append
+        "spawned " (write-to-string (entity-get pool-demo-state "spawned"))
+        "   resets on acquire, releases return items to the intrusive free list"
+        "   (capacity is lazily grown up to 512)")
+      1240 22 "left" 1 #f)))

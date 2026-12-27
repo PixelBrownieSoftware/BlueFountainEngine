@@ -1,0 +1,141 @@
+; examples/lib/tscn.beal
+; Format helpers for Godot scene data converted with tools/tscn_to_beal.py.
+;
+; File format ("bfe-tscn-v1"):
+;   ("bfe-tscn-v1"
+;     ("source" "res://path/to/scene.tscn")
+;     ("gd_scene" (("format" 3) ...))
+;     ("ext_resources" (("id" ...) ("type" ...) ("path" ...) ...))
+;     ("sub_resources" (("id" ...) ("type" ...) ("properties" ...)))
+;     ("nodes" (("name" ...) ("parent" ...) ("type" ...) ("properties" ...)))
+;     ("connections" ...)
+;     ("editables" ...))
+;
+; Each resource, node, connection and editable is a field alist (string key,
+; value). Property and attribute values preserve Godot variant types as tagged
+; BEAL lists: ("vector3" x y z), ("transform3d" ...), ("node-path" "..."),
+; ("ext-resource" "id"), ("sub-resource" "id"), ("array" ...),
+; ("typed-array" "Type" ...), ("dict" ("pair" key value) ...).
+; Strings longer than the BEAL reader's string buffer are stored as
+; ("long-string" "chunk" ...) and reconstructed with tscn-value-string.
+
+(define tscn-format-name "bfe-tscn-v1")
+
+(define (tscn-proper-list? value)
+  (cond ((null? value) #t)
+        ((pair? value) (tscn-proper-list? (cdr value)))
+        (else #f)))
+
+(define (tscn-field fields key)
+  (if (not (tscn-proper-list? fields))
+      nil
+      (let ((entry (assoc key fields)))
+        (if entry (nth 1 entry) nil))))
+
+(define (tscn-entry-with key value entries)
+  (cond
+    ((null? entries) nil)
+    ((equal? (tscn-field (car entries) key) value) (car entries))
+    (else (tscn-entry-with key value (cdr entries)))))
+
+(define (tscn-valid? data)
+  (and (tscn-proper-list? data) (= (length data) 8)
+       (equal? (nth 0 data) tscn-format-name)
+       (string? (tscn-field (cdr data) "source"))
+       (tscn-proper-list? (tscn-field (cdr data) "gd_scene"))
+       (tscn-proper-list? (tscn-field (cdr data) "ext_resources"))
+       (tscn-proper-list? (tscn-field (cdr data) "sub_resources"))
+       (tscn-proper-list? (tscn-field (cdr data) "nodes"))
+       (tscn-proper-list? (tscn-field (cdr data) "connections"))
+       (tscn-proper-list? (tscn-field (cdr data) "editables"))))
+
+(define (tscn-source data) (tscn-field (cdr data) "source"))
+(define (tscn-gd-scene data) (tscn-field (cdr data) "gd_scene"))
+(define (tscn-ext-resources data) (tscn-field (cdr data) "ext_resources"))
+(define (tscn-sub-resources data) (tscn-field (cdr data) "sub_resources"))
+(define (tscn-nodes data) (tscn-field (cdr data) "nodes"))
+(define (tscn-connections data) (tscn-field (cdr data) "connections"))
+(define (tscn-editables data) (tscn-field (cdr data) "editables"))
+
+(define (tscn-gd-scene-field data key)
+  (tscn-field (tscn-gd-scene data) key))
+
+(define (tscn-node-name node) (tscn-field node "name"))
+(define (tscn-node-type node) (tscn-field node "type"))
+(define (tscn-node-parent node) (tscn-field node "parent"))
+(define (tscn-node-instance node) (tscn-field node "instance"))
+(define (tscn-node-field node key) (tscn-field node key))
+(define (tscn-node-properties node) (tscn-field node "properties"))
+(define (tscn-node-property node key)
+  (tscn-field (tscn-node-properties node) key))
+
+(define (tscn-ext-resource-field ext key) (tscn-field ext key))
+(define (tscn-ext-resource-id ext) (tscn-field ext "id"))
+(define (tscn-ext-resource-type ext) (tscn-field ext "type"))
+(define (tscn-ext-resource-path ext) (tscn-field ext "path"))
+
+(define (tscn-sub-resource-field sub key) (tscn-field sub key))
+(define (tscn-sub-resource-id sub) (tscn-field sub "id"))
+(define (tscn-sub-resource-type sub) (tscn-field sub "type"))
+(define (tscn-sub-resource-properties sub) (tscn-field sub "properties"))
+(define (tscn-sub-resource-property sub key)
+  (tscn-field (tscn-sub-resource-properties sub) key))
+
+(define (tscn-find-ext-resource data id)
+  (tscn-entry-with "id" id (tscn-ext-resources data)))
+(define (tscn-find-sub-resource data id)
+  (tscn-entry-with "id" id (tscn-sub-resources data)))
+
+(define (tscn-connection-field connection key)
+  (tscn-field connection key))
+(define (tscn-editable-field editable key)
+  (tscn-field editable key))
+
+; Tagged value helpers.
+(define (tscn-value-tag value)
+  (if (and (tscn-proper-list? value) (pair? value) (string? (car value)))
+      (car value)
+      nil))
+
+(define (tscn-value-is? value tag)
+  (equal? (tscn-value-tag value) tag))
+
+(define (tscn-transform3d-origin value)
+  (if (and (tscn-value-is? value "transform3d")
+           (>= (length value) 13))
+      (list (nth 10 value) (nth 11 value) (nth 12 value))
+      nil))
+
+(define (tscn-vector3-list value)
+  (if (and (tscn-value-is? value "vector3")
+           (>= (length value) 4))
+      (list (nth 1 value) (nth 2 value) (nth 3 value))
+      nil))
+
+(define (tscn-join-strings items)
+  (if (null? items)
+      ""
+      (string-append (car items) (tscn-join-strings (cdr items)))))
+
+; Plain string or joined ("long-string" "chunk" ...) value; nil otherwise.
+(define (tscn-value-string value)
+  (cond
+    ((string? value) value)
+    ((and (tscn-value-is? value "long-string") (pair? (cdr value)))
+     (tscn-join-strings (cdr value)))
+    (else nil)))
+
+(define (tscn-read-safe path)
+  (if (not (file-exists? path))
+      nil
+      (let ((data (read-data-file path)))
+        (if (tscn-valid? data) data nil))))
+
+(define (tscn-read path)
+  (let ((data (tscn-read-safe path)))
+    (if data data (error (string-append "TSCN data: invalid or missing: " path)))))
+
+(define (tscn-write path data)
+  (if (tscn-valid? data)
+      (file-write path (string-append (write-data data) "\n"))
+      (error "TSCN data: refusing to write invalid scene data")))

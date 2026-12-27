@@ -1,0 +1,107 @@
+; Procedural asset recipe demo (pure BEAL, no C asset pipeline):
+; Generates a 48x48 albedo PNG with texgen operators and a textured GLB mesh
+; with meshgen modifiers, writes them through file-write-bytes, and loads them
+; back through the normal renderer3d model/texture loaders.
+;
+; Controls: Mouse drag orbit   Wheel zoom   R reset camera
+
+(load-file "examples/lib/input.beal")
+(load-file "examples/lib/text-ui.beal")
+(load-file "examples/lib/camera3d.beal")
+(require "examples/lib/procgen-presets.beal")
+
+(define-persistent procgen-demo-state (entity-create "procgen-demo-state"))
+(define-persistent procgen-demo-init
+  (begin
+    (entity-set procgen-demo-state "camera" (camera3d-create 0.75 0.32 7.5 0.8 1.2 0))
+    (entity-set procgen-demo-state "loaded" #f)
+    (entity-set procgen-demo-state "model" nil)
+    (entity-set procgen-demo-state "preview" nil)
+    (entity-set procgen-demo-state "status" "Generating texture + mesh...")
+    (entity-set procgen-demo-state "dragging" #f)
+    (entity-set procgen-demo-state "last-mx" 0)
+    (entity-set procgen-demo-state "last-my" 0)
+    #t))
+
+(define (procgen-demo-load)
+  (unless (entity-get procgen-demo-state "loaded")
+    (entity-set procgen-demo-state "loaded" #t)
+    (let* ((size 24)
+           (image (procgen-stone-recipe size size))
+           (png (png-encode-rgba size size (tex-pixels image)))
+           (mesh (procgen-demo-mesh))
+           (png-path (user-data-path "procgen/demo-scene.png"))
+           (glb-path (user-data-path "procgen/demo-scene.glb")))
+      (png-write-rgba png-path size size (tex-pixels image))
+      (mesh-write-glb glb-path mesh png)
+      (let ((model (renderer3d-load-model glb-path))
+            (preview (renderer-load-texture png-path)))
+        (entity-set procgen-demo-state "model" model)
+        (entity-set procgen-demo-state "preview" preview)
+        (entity-set procgen-demo-state "status"
+          (string-append
+            "recipe -> PNG (" (write-to-string size) "x" (write-to-string size)
+            ") + GLB (" (write-to-string (length (mesh-vertices mesh)))
+            " verts, " (write-to-string (/ (length (mesh-indices mesh)) 3))
+            " tris, embedded texture) -> "
+            (if model "loaded" "load failed")))))))
+
+(define (update dt)
+  (camera3d-rotate (entity-get procgen-demo-state "camera") (* 0.25 dt) 0))
+
+(define (on-mouse-button-pressed button mx my)
+  (if (or (= button MOUSE-LEFT) (= button MOUSE-RIGHT) (= button MOUSE-MIDDLE))
+      (begin
+        (entity-set procgen-demo-state "dragging" #t)
+        (entity-set procgen-demo-state "last-mx" mx)
+        (entity-set procgen-demo-state "last-my" my))))
+
+(define (on-mouse-button-released button mx my)
+  (if (or (= button MOUSE-LEFT) (= button MOUSE-RIGHT) (= button MOUSE-MIDDLE))
+      (entity-set procgen-demo-state "dragging" #f)))
+
+(define (on-mouse-move mx my)
+  (if (entity-get procgen-demo-state "dragging")
+      (let ((dx (- mx (entity-get procgen-demo-state "last-mx")))
+            (dy (- my (entity-get procgen-demo-state "last-my"))))
+        (camera3d-rotate (entity-get procgen-demo-state "camera")
+                         (* dx 0.008) (* dy 0.008))
+        (entity-set procgen-demo-state "last-mx" mx)
+        (entity-set procgen-demo-state "last-my" my))))
+
+(define (on-mouse-wheel dx dy)
+  (if (not (= dy 0))
+      (camera3d-zoom (entity-get procgen-demo-state "camera") (* dy -1.2))))
+
+(define (on-key-pressed key)
+  (if (= key KEY-R)
+      (let ((cam (entity-get procgen-demo-state "camera")))
+        (entity-set cam "yaw" 0.75)
+        (entity-set cam "pitch" 0.32)
+        (entity-set cam "distance" 7.5))))
+
+(define (render)
+  (procgen-demo-load)
+  (let ((cam (entity-get procgen-demo-state "camera"))
+        (model (entity-get procgen-demo-state "model"))
+        (preview (entity-get procgen-demo-state "preview")))
+    (renderer-clear 10 14 22 255)
+    (renderer3d-set-clear 0.04 0.05 0.08 1)
+    (camera3d-begin cam 50)
+    (renderer3d-set-ambient 0.36 0.38 0.44)
+    (renderer3d-set-light 0.45 0.80 0.40 0.95 0.90 0.80)
+    (renderer3d-set-shader "default")
+    (if model
+        (renderer3d-draw-model model 0 0 0 1 1 1 0 0 0 1 1 1 1))
+    (renderer3d-end)
+    (ui-draw-label 20 18
+      "BlueFountainEngine — pure-BEAL procedural assets (texgen + meshgen -> PNG/GLB)"
+      1200 28 "left" 1 #f)
+    (ui-draw-label 20 50 (entity-get procgen-demo-state "status")
+      1200 22 "left" 1 #f)
+    (if preview
+        (begin
+          (renderer-draw-rect 23 97 138 138 0 0 0 180 1)
+          (renderer-draw-texture preview 26 100 132 132)))
+    (ui-draw-label 20 242 "Generated albedo texture (24x24 recipe output)"
+      560 22 "left" 1 #f)))

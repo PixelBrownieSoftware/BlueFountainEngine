@@ -1,0 +1,988 @@
+; BlueFountain launcher and BEAL world workbench.
+; Worlds are discovered from the saved Worlds folder (F3/click to change),
+; falling back to BFE_WORLDS_DIR via engine-world-project-entries.
+; World actions are declarative (id label predicate handler) records filtered
+; through inverse_parser.beal; the UI only renders and dispatches those actions.
+
+(load-file "beal/runtime/ui.beal")
+(load-file "examples/lib/input.beal")
+(load-file "examples/lib/text-ui.beal")
+(load-file "examples/config/projects.beal")
+(load-file "examples/lib/world_workbench.beal")
+
+; Compatibility helpers used by world UI tests and the examples browser.
+(define (strip-suffix text suffix)
+  (let ((text-length (string-byte-length text))
+        (suffix-length (string-byte-length suffix)))
+    (if (and (>= text-length suffix-length)
+             (equal? (string-byte-drop text (- text-length suffix-length)) suffix))
+        (string-byte-take text (- text-length suffix-length))
+        text)))
+
+(define (strip-prefix text prefix)
+  (let ((prefix-length (string-byte-length prefix)))
+    (if (and (>= (string-byte-length text) prefix-length)
+             (equal? (string-byte-take text prefix-length) prefix))
+        (string-byte-drop text prefix-length)
+        text)))
+
+(define (humanize-project-name text)
+  (if (= (string-byte-length text) 0)
+      ""
+      (let ((ch (string-utf8-first-char text))
+            (rest (string-utf8-rest text)))
+        (string-append (if (equal? ch "_") " " ch)
+                       (humanize-project-name rest)))))
+
+(define (project-label filename)
+  (let ((title (engine-project-title filename)))
+    (if title
+        title
+        (if (equal? filename "BEAL demos/character-editor/main.beal")
+            "Character appearance editor"
+            (if (equal? filename "tools/rvasm_editor.beal")
+                "BEAL assembler editor"
+                (humanize-project-name
+                  (strip-suffix (strip-prefix filename "BEAL demos/game/") ".beal")))))))
+
+(define launcher-row-height 54)
+(define launcher-world-page-size 8)
+(define launcher-world-row-x 40)
+(define launcher-world-row-width 430)
+(define launcher-world-list-y 190)
+(define launcher-world-scrollbar-x 478)
+(define launcher-world-scrollbar-width 14)
+(define launcher-test-page-size 4)
+(define launcher-example-page-size 12)
+
+(define launcher (entity-create "launcher"))
+
+(define (launcher-clamp value minimum maximum)
+  (ui-clamp value minimum maximum))
+
+(define (launcher-worlds) (entity-get launcher "worlds"))
+(define (launcher-world-selected) (entity-get launcher "world-selected"))
+(define (launcher-test-selected) (entity-get launcher "test-selected"))
+(define (launcher-action-selected) (entity-get launcher "action-selected"))
+(define (launcher-focus) (entity-get launcher "focus"))
+(define (launcher-show-examples?) (entity-get launcher "show-examples"))
+(define (launcher-current-world)
+  (let ((worlds (launcher-worlds)))
+    (if (or (null? worlds) (>= (launcher-world-selected) (length worlds)))
+        nil
+        (nth (launcher-world-selected) worlds))))
+(define (launcher-current-tests)
+  (let ((world (launcher-current-world)))
+    (if (null? world) nil (ww-world-tests world))))
+(define (launcher-current-test)
+  (let ((tests (launcher-current-tests)))
+    (if (or (null? tests) (>= (launcher-test-selected) (length tests)))
+        nil
+        (nth (launcher-test-selected) tests))))
+(define (launcher-current-data-files)
+  (let ((world (launcher-current-world)))
+    (if (null? world) nil (ww-world-data-files world))))
+(define (launcher-truncate-menu menu)
+  (if (null? menu)
+      nil
+      (let ((entry (car menu)))
+        (cons (list (nth 0 entry) (launcher-truncate (nth 1 entry) 70))
+              (launcher-truncate-menu (cdr menu))))))
+
+(define (launcher-action-menu)
+  (let ((world (launcher-current-world)))
+    (if (null? world)
+        nil
+        (let ((test (launcher-current-test)))
+          (if (and (entity-get launcher "action-cache-valid")
+                   (eq? world (entity-get launcher "action-cache-world"))
+                   (equal? test (entity-get launcher "action-cache-test")))
+              (let ((cached (entity-get launcher "action-cache-menu")))
+                (if cached cached nil))
+              (let ((menu (launcher-truncate-menu
+                            (ww-action-menu world test))))
+                (entity-set launcher "action-cache-valid" #t)
+                (entity-set launcher "action-cache-world" world)
+                (entity-set launcher "action-cache-test" test)
+                (entity-set launcher "action-cache-menu" menu)
+                menu))))))
+(define (launcher-example-files) engine-example-project-files)
+(define (launcher-example-selected) (entity-get launcher "example-selected"))
+
+(define (launcher-set-status text)
+  (entity-set launcher "status" text))
+
+(define (launcher-truncate text limit)
+  (if (> (string-char-length text) limit)
+      (string-append (string-take text (- limit 1)) "…")
+      text))
+
+(define (launcher-world-row-data world)
+  (let ((meta (string-append (ww-world-id world) " · "
+                 (write-to-string (length (ww-world-tests world))) " tests · "
+                 (write-to-string (length (ww-world-data-files world))) " data")))
+    (list (launcher-truncate (ww-world-title world) 48)
+          (launcher-truncate meta 64))))
+
+(define (launcher-worlds-folder-label)
+  (let ((dir (ww-worlds-directory)))
+    (if (> (string-byte-length dir) 0)
+        (launcher-truncate dir 48)
+        "Load worlds folder — click or press F3")))
+
+(define (launcher-refresh-worlds)
+  (let ((worlds (ww-discover-worlds)))
+    (entity-set launcher "worlds" worlds)
+    (entity-set launcher "world-rows" (map launcher-world-row-data worlds))
+    (entity-set launcher "worlds-folder-label" (launcher-worlds-folder-label))
+    (entity-set launcher "worlds-folder-active"
+      (> (string-byte-length (ww-worlds-directory)) 0))
+    (entity-set launcher "action-cache-valid" #f)
+    (entity-set launcher "action-cache-world" nil)
+    (entity-set launcher "action-cache-test" nil)
+    (entity-set launcher "action-cache-menu" nil)
+    (entity-set launcher "world-selected"
+      (launcher-clamp (launcher-world-selected) 0
+        (if (null? worlds) 0 (- (length worlds) 1))))
+    (let ((scroll (entity-get launcher "world-scroll")))
+      (entity-set launcher "world-scroll"
+        (launcher-clamp (if (number? scroll) scroll 0) 0
+          (max 0 (- (length worlds) launcher-world-page-size)))))
+    (entity-set launcher "action-selected" 0)
+    (entity-set launcher "test-selected" 0)
+    (entity-set launcher "test-result" (ww-last-test-result))
+    (if (null? worlds)
+        (launcher-set-status
+          "No BFE worlds found. Press F3 or click Worlds folder to choose a folder of manifest.beal worlds.")
+        (launcher-set-status "Select a world, then choose an action or press Enter"))))
+
+(entity-set launcher "show-examples" #f)
+(entity-set launcher "example-selected" 0)
+(entity-set launcher "focus" "worlds")
+(entity-set launcher "test-result" nil)
+(entity-set launcher "status" "")
+(entity-set launcher "worlds" nil)
+(entity-set launcher "world-rows" nil)
+(entity-set launcher "worlds-folder-label" "")
+(entity-set launcher "worlds-folder-active" #f)
+(entity-set launcher "action-cache-valid" #f)
+(entity-set launcher "action-cache-world" nil)
+(entity-set launcher "action-cache-test" nil)
+(entity-set launcher "action-cache-menu" nil)
+(entity-set launcher "world-selected" 0)
+(entity-set launcher "world-scroll" 0)
+(entity-set launcher "world-drag" nil)
+(entity-set launcher "test-selected" 0)
+(entity-set launcher "action-selected" 0)
+(entity-set launcher "worlds-browser-open" #f)
+(entity-set launcher "worlds-browser-path" "")
+(entity-set launcher "worlds-browser-entries" nil)
+(entity-set launcher "worlds-browser-selected" 0)
+(launcher-refresh-worlds)
+
+(define launcher-browser-page-size 12)
+(define (launcher-browser-open?) (entity-get launcher "worlds-browser-open"))
+(define (launcher-browser-path) (entity-get launcher "worlds-browser-path"))
+(define (launcher-browser-entries) (entity-get launcher "worlds-browser-entries"))
+(define (launcher-browser-selected) (entity-get launcher "worlds-browser-selected"))
+(define (launcher-browser-count)
+  (+ 2 (length (launcher-browser-entries))))
+
+(define (launcher-last-separator-index text index)
+  (if (< index 0)
+      nil
+      (let ((code (string-byte-code text index)))
+        (if (or (= code 47) (= code 92))
+            index
+            (launcher-last-separator-index text (- index 1))))))
+
+(define (launcher-parent-directory path)
+  (let ((trimmed (ww-normalize-world-directory path)))
+    (let ((length (string-byte-length trimmed)))
+      (if (or (<= length 1)
+              (and (= length 3)
+                   (= (string-byte-code trimmed 1) 58)
+                   (or (= (string-byte-code trimmed 2) 47)
+                       (= (string-byte-code trimmed 2) 92))))
+          trimmed
+          (let ((index (launcher-last-separator-index trimmed (- length 1))))
+            (if (null? index)
+                "."
+                (if (= index 0)
+                    (string-byte-take trimmed 1)
+                    (let ((parent (string-byte-take trimmed index)))
+                      (if (and (= (string-byte-length parent) 2)
+                               (= (string-byte-code parent 1) 58))
+                          (string-append parent "/")
+                          parent)))))))))
+
+(define (launcher-browser-list-directories path)
+  (let ((names (dir-list path)))
+    (if (not (pair? names))
+        nil
+        (ww-sort-strings
+          (filter (lambda (name)
+                    (file-directory? (ww-join-path path name)))
+            names)))))
+
+(define (launcher-browser-refresh path)
+  (let ((normalized (ww-normalize-world-directory path)))
+    (if (not (file-directory? normalized))
+        (begin
+          (launcher-set-status
+            (string-append "Folder does not exist: " normalized))
+          #f)
+        (begin
+          (entity-set launcher "worlds-browser-path" normalized)
+          (entity-set launcher "worlds-browser-entries"
+            (launcher-browser-list-directories normalized))
+          (entity-set launcher "worlds-browser-selected" 0)
+          #t))))
+
+(define (launcher-browser-open)
+  (let* ((current (ww-worlds-directory))
+         (home (ww-env-home))
+         (start (if (and (string? current)
+                         (> (string-byte-length current) 0)
+                         (file-directory? current))
+                    current
+                    (if (and (string? home) (file-directory? home))
+                        home
+                        "."))))
+    (entity-set launcher "show-examples" #f)
+    (entity-set launcher "world-drag" nil)
+    (entity-set launcher "worlds-browser-open" #t)
+    (launcher-browser-refresh start)
+    (launcher-set-status
+      "Load worlds folder: choose a directory, then Use this folder · Esc cancels")
+    #t))
+
+(define (launcher-browser-close)
+  (entity-set launcher "worlds-browser-open" #f)
+  (entity-set launcher "worlds-browser-entries" nil)
+  (launcher-set-status "Worlds folder selection cancelled")
+  #t)
+
+(define (launcher-browser-select index)
+  (let ((count (launcher-browser-count)))
+    (let ((selected (ui-clamp index 0 (if (> count 0) (- count 1) 0))))
+      (entity-set launcher "worlds-browser-selected" selected)
+      selected)))
+
+(define (launcher-browser-move direction)
+  (launcher-browser-select
+    (ui-menu-move (launcher-browser-selected)
+                  (launcher-browser-count) direction)))
+
+(define (launcher-browser-page-start)
+  (de-page-start (launcher-browser-selected)
+    (launcher-browser-count) launcher-browser-page-size))
+
+(define (launcher-browser-choose)
+  (if (ww-set-world-directory (launcher-browser-path))
+      (begin
+        (entity-set launcher "worlds-browser-open" #f)
+        (entity-set launcher "worlds-browser-entries" nil)
+        (launcher-refresh-worlds)
+        (launcher-set-status (ww-status))
+        #t)
+      (begin
+        (launcher-set-status (ww-status))
+        #f)))
+
+(define (launcher-browser-activate-index index)
+  (cond
+    ((= index 0) (launcher-browser-choose))
+    ((= index 1)
+     (begin
+       (launcher-browser-refresh
+         (launcher-parent-directory (launcher-browser-path)))
+       #t))
+    (else
+      (let* ((entries (launcher-browser-entries))
+             (entry-index (- index 2)))
+        (if (and (>= entry-index 0) (< entry-index (length entries)))
+            (begin
+              (launcher-browser-refresh
+                (ww-join-path (launcher-browser-path)
+                              (nth entry-index entries)))
+              #t)
+            #f)))))
+
+(define (launcher-world-count) (length (launcher-worlds)))
+(define (launcher-world-scroll-max)
+  (max 0 (- (launcher-world-count) launcher-world-page-size)))
+(define (launcher-world-page-start)
+  (let ((scroll (entity-get launcher "world-scroll")))
+    (launcher-clamp (if (number? scroll) (ui-floor scroll) 0)
+                    0 (launcher-world-scroll-max))))
+(define (launcher-set-world-scroll value)
+  (let ((next (launcher-clamp (ui-floor value) 0
+                (launcher-world-scroll-max))))
+    (entity-set launcher "world-scroll" next)
+    next))
+(define (launcher-world-scroll-by delta)
+  (launcher-set-world-scroll (+ (launcher-world-page-start) delta)))
+(define (launcher-world-ensure-visible index)
+  (let* ((start (launcher-world-page-start))
+         (end (+ start launcher-world-page-size)))
+    (cond
+      ((< index start) (launcher-set-world-scroll index))
+      ((>= index end)
+       (launcher-set-world-scroll (- index launcher-world-page-size -1)))
+      (else (launcher-set-world-scroll start)))))
+
+(define (launcher-default-test-index world)
+  (let ((tests (ww-world-tests world)))
+    (let ((default (ww-default-test world)))
+      (let ((found (ww-test-index world default 0)))
+        (if found found 0)))))
+
+(define (launcher-select-world index)
+  (let ((worlds (launcher-worlds)))
+    (if (null? worlds)
+        nil
+        (let ((clamped (launcher-clamp index 0 (- (length worlds) 1))))
+          (entity-set launcher "world-selected" clamped)
+          (launcher-world-ensure-visible clamped)
+          (entity-set launcher "test-selected"
+            (launcher-default-test-index (nth clamped worlds)))
+          (entity-set launcher "action-selected" 0)
+          (entity-set launcher "test-result" nil)
+          (launcher-set-status
+            (string-append "Selected " (ww-world-title (nth clamped worlds))))
+          clamped))))
+
+(define (launcher-select-test index)
+  (let ((tests (launcher-current-tests)))
+    (if (null? tests)
+        nil
+        (let ((clamped (launcher-clamp index 0 (- (length tests) 1))))
+          (entity-set launcher "test-selected" clamped)
+          (entity-set launcher "action-selected" 0)
+          clamped))))
+
+(define (launcher-select-action index)
+  (let ((menu (launcher-action-menu)))
+    (if (null? menu)
+        nil
+        (let ((clamped (launcher-clamp index 0 (- (length menu) 1))))
+          (entity-set launcher "action-selected" clamped)
+          clamped))))
+
+(define (launcher-action-id-at index)
+  (let ((menu (launcher-action-menu)))
+    (if (or (null? menu) (< index 0) (>= index (length menu)))
+        nil
+        (car (nth index menu)))))
+
+(define (launcher-record-test-outcome result)
+  (if (and (pair? result) (>= (length result) 11))
+      (begin
+        (entity-set launcher "test-result" result)
+        (launcher-set-status (ww-status)))
+      (launcher-set-status (ww-status))))
+
+(define (launcher-run-action-id id)
+  (let ((world (launcher-current-world))
+        (test (launcher-current-test)))
+    (if (or (null? world) (not (string? id)))
+        (begin (launcher-set-status "Choose a world action first") #f)
+        (let ((result (ww-run-action world test id)))
+          (launcher-record-test-outcome result)
+          result))))
+
+(define (launcher-run-action-index index)
+  (let ((id (launcher-action-id-at index)))
+    (if id
+        (launcher-run-action-id id)
+        #f)))
+
+(define (launcher-launch-current)
+  (launcher-run-action-id "launch"))
+
+(define (launcher-run-current-test)
+  (launcher-run-action-id "run-test"))
+
+(define (launcher-open-data-editor)
+  (launcher-run-action-id "edit-data"))
+
+(define (launcher-open-data-index index)
+  (let ((world (launcher-current-world)))
+    (if (null? world)
+        #f
+        (let ((result (ww-open-data-editor-at world index)))
+          (launcher-set-status (ww-status))
+          result))))
+
+(define (launcher-focus-cycle)
+  (let ((focus (launcher-focus)))
+    (entity-set launcher "focus"
+      (cond
+        ((equal? focus "worlds") "actions")
+        ((equal? focus "actions") "tests")
+        (else "worlds")))))
+
+(define (launcher-move-selection direction)
+  (let ((focus (launcher-focus))
+        (move (if (< direction 0) "up" "down")))
+    (cond
+      ((equal? focus "worlds")
+       (launcher-select-world
+         (ui-menu-move (launcher-world-selected)
+                       (launcher-world-count) move)))
+      ((equal? focus "actions")
+       (launcher-select-action
+         (ui-menu-move (launcher-action-selected)
+                       (length (launcher-action-menu)) move)))
+      (else
+       (launcher-select-test
+         (ui-menu-move (launcher-test-selected)
+                       (length (launcher-current-tests)) move))))))
+
+(define (launcher-activate-focus)
+  (let ((focus (launcher-focus)))
+    (cond
+      ((equal? focus "worlds") (launcher-launch-current))
+      ((equal? focus "actions")
+       (launcher-run-action-index (launcher-action-selected)))
+      (else (launcher-run-current-test)))))
+
+(define (launcher-key-matches? action key)
+  (equal? key (engine-keybinding-find action engine-keybindings)))
+
+(define (launcher-example-launch-index index)
+  (let ((files (launcher-example-files)))
+    (if (or (null? files) (< index 0) (>= index (length files)))
+        #f
+        (let ((path (nth index files)))
+          (engine-launch-project path)))))
+
+(define (on-key-pressed key)
+  (if (de-open?)
+      (de-handle-key key)
+      (if (launcher-browser-open?)
+          (cond
+            ((= key KEY-ESCAPE) (launcher-browser-close))
+            ((= key KEY-UP) (begin (launcher-browser-move -1) #t))
+            ((= key KEY-DOWN) (begin (launcher-browser-move 1) #t))
+            ((= key KEY-ENTER)
+             (launcher-browser-activate-index
+               (launcher-browser-selected)))
+            ((= key KEY-BACKSPACE)
+             (launcher-browser-activate-index 1))
+            ((= key KEY-LEFT)
+             (launcher-browser-activate-index 1))
+            (else #t))
+          (if (= key KEY-F4)
+              (begin
+                (entity-set launcher "show-examples"
+                  (not (launcher-show-examples?)))
+                (launcher-set-status
+                  (if (launcher-show-examples?)
+                      "Engine examples — Enter/click opens"
+                      "BFE worlds — F3 changes worlds folder"))
+                #t)
+              (if (= key KEY-F3)
+                  (launcher-browser-open)
+                  (if (launcher-show-examples?)
+                      (cond
+                        ((= key KEY-UP)
+                         (entity-set launcher "example-selected"
+                           (ui-menu-move (launcher-example-selected)
+                             (length (launcher-example-files)) "up")))
+                        ((= key KEY-DOWN)
+                         (entity-set launcher "example-selected"
+                           (ui-menu-move (launcher-example-selected)
+                             (length (launcher-example-files)) "down")))
+                        ((= key KEY-ENTER)
+                         (launcher-example-launch-index (launcher-example-selected)))
+                        (else #f))
+                      (cond
+                        ((= key KEY-TAB) (begin (launcher-focus-cycle) #t))
+                        ((= key KEY-UP) (begin (launcher-move-selection -1) #t))
+                        ((= key KEY-DOWN) (begin (launcher-move-selection 1) #t))
+                        ((= key KEY-ENTER) (launcher-activate-focus))
+                        ((= key KEY-F5) (begin (launcher-refresh-worlds) #t))
+                        (else #f))))))))
+
+(define (on-text-input text)
+  (if (de-open?)
+      (de-handle-text text)
+      (if (launcher-browser-open?)
+          #t
+          #f)))
+
+(define (launcher-hit-row mx my x y width row-height rows)
+  (if (or (< mx x) (>= mx (+ x width)) (< my y) (>= my (+ y (* rows row-height))))
+      nil
+      (ui-clamp (ui-floor (/ (- my y) row-height)) 0 (- rows 1))))
+
+(define (launcher-worlds-folder-hit mx my)
+  (and (>= mx 40) (< mx 490) (>= my 146) (< my 180)))
+
+(define (launcher-browser-panel)
+  (let ((size (renderer-size)))
+    (let ((width 760) (height 560))
+      (list (ui-clamp (ui-floor (/ (- (car size) width) 2)) 0
+                      (if (> (car size) width) (- (car size) width) 0))
+            (ui-clamp (ui-floor (/ (- (nth 1 size) height) 2)) 0
+                      (if (> (nth 1 size) height) (- (nth 1 size) height) 0))
+            width height))))
+
+(define (launcher-browser-hit-row mx my x y)
+  (if (or (< mx (+ x 24)) (>= mx (+ x 736))
+          (< my (+ y 136)) (>= my (+ y 472)))
+      nil
+      (let ((row (ui-floor (/ (- my (+ y 136)) 28))))
+        (let ((index (+ (launcher-browser-page-start) row)))
+          (if (and (>= row 0) (< row launcher-browser-page-size)
+                   (< index (launcher-browser-count)))
+              index
+              nil)))))
+
+(define (launcher-browser-click mx my)
+  (let* ((panel (launcher-browser-panel))
+         (x (nth 0 panel)) (y (nth 1 panel))
+         (w (nth 2 panel)) (h (nth 3 panel)))
+    (if (not (ui-hit? x y w h mx my))
+        #f
+        (let ((row (launcher-browser-hit-row mx my x y)))
+          (if (not (null? row))
+              (begin
+                (launcher-browser-select row)
+                (launcher-browser-activate-index row))
+              (if (ui-hit? (+ x (- w 360)) (+ y 512) 170 34 mx my)
+                  (launcher-browser-choose)
+                  (if (ui-hit? (+ x (- w 180)) (+ y 512) 156 34 mx my)
+                      (launcher-browser-close)
+                      #f)))))))
+
+(define (launcher-world-hit mx my)
+  (let ((row (launcher-hit-row mx my launcher-world-row-x
+                launcher-world-list-y launcher-world-row-width
+                launcher-row-height launcher-world-page-size)))
+    (if row
+        (let ((index (+ (launcher-world-page-start) row)))
+          (if (< index (launcher-world-count)) index nil))
+        nil)))
+
+(define (launcher-world-scrollbar-hit mx my)
+  (and (> (launcher-world-count) launcher-world-page-size)
+       (>= mx (- launcher-world-scrollbar-x 4))
+       (< mx (+ launcher-world-scrollbar-x launcher-world-scrollbar-width 4))
+       (>= my launcher-world-list-y)
+       (< my (+ launcher-world-list-y
+                  (* launcher-world-page-size launcher-row-height)))))
+
+(define (launcher-world-scrollbar-drag my)
+  (launcher-set-world-scroll
+    (ui-scrollbar-value-at my launcher-world-list-y
+      (* launcher-world-page-size launcher-row-height)
+      (launcher-world-scroll-max))))
+
+(define (launcher-world-panel-hit? mx my)
+  (and (>= mx 30) (< mx 500) (>= my 106) (< my 646)))
+
+(define (launcher-action-hit mx my)
+  (let ((row (launcher-hit-row mx my 550 230 660 34 5)))
+    (if row
+        (let ((count (length (launcher-action-menu))))
+          (if (< row count) row nil))
+        nil)))
+
+(define (launcher-test-page-start)
+  (de-page-start (launcher-test-selected)
+    (length (launcher-current-tests)) launcher-test-page-size))
+
+(define (launcher-test-hit mx my)
+  (let ((row (launcher-hit-row mx my 550 408 330 28 launcher-test-page-size)))
+    (if row
+        (let ((index (+ (launcher-test-page-start) row)))
+          (if (< index (length (launcher-current-tests))) index nil))
+        nil)))
+
+(define (launcher-data-hit mx my)
+  (launcher-hit-row mx my 900 408 330 28 4))
+
+(define (launcher-example-hit mx my)
+  (let ((row (launcher-hit-row mx my 40 150 450 30 launcher-example-page-size)))
+    (if row
+        (let ((index (+ (entity-get launcher "example-start") row)))
+          (if (< index (length (launcher-example-files))) index nil))
+        nil)))
+
+(define (on-mouse-button-pressed button mx my)
+  (if (not (= button MOUSE-LEFT))
+      nil
+      (cond
+        ((de-open?) (de-handle-click mx my))
+        ((launcher-browser-open?) (launcher-browser-click mx my))
+        ((launcher-show-examples?)
+         (let ((hit (launcher-example-hit mx my)))
+           (if hit (launcher-example-launch-index hit) nil)))
+        ((launcher-worlds-folder-hit mx my)
+         (launcher-browser-open))
+        ((launcher-world-scrollbar-hit mx my)
+         (entity-set launcher "world-drag" "world-scroll")
+         (launcher-world-scrollbar-drag my)
+         #t)
+        (else
+          (let ((world-hit (launcher-world-hit mx my)))
+            (if world-hit
+                (begin
+                  (launcher-select-world world-hit)
+                  (entity-set launcher "focus" "worlds"))
+                (let ((action-hit (launcher-action-hit mx my)))
+                  (if action-hit
+                      (begin
+                        (launcher-select-action action-hit)
+                        (entity-set launcher "focus" "actions")
+                        (launcher-run-action-index action-hit))
+                      (let ((test-hit (launcher-test-hit mx my)))
+                        (if test-hit
+                            (begin
+                              (launcher-select-test test-hit)
+                              (entity-set launcher "focus" "tests"))
+                            (let ((data-hit (launcher-data-hit mx my)))
+                              (if data-hit
+                                  (launcher-open-data-index data-hit)
+                                  nil))))))))))))
+
+(define (on-mouse-move mx my)
+  (if (and (not (de-open?))
+           (not (launcher-browser-open?))
+           (equal? (entity-get launcher "world-drag") "world-scroll"))
+      (begin
+        (launcher-world-scrollbar-drag my)
+        #t)
+      nil))
+
+(define (on-mouse-button-released button mx my)
+  (if (and (not (de-open?)) (= button MOUSE-LEFT))
+      (begin
+        (entity-set launcher "world-drag" nil)
+        #t)
+      nil))
+
+(define (on-mouse-wheel dx dy)
+  (if (or (de-open?)
+          (launcher-browser-open?)
+          (launcher-show-examples?))
+      nil
+      (let ((mouse (renderer-mouse-pos)))
+        (if (and (launcher-world-panel-hit? (nth 0 mouse) (nth 1 mouse))
+                 (not (= dy 0)))
+            (begin
+              (launcher-world-scroll-by (if (> dy 0) -1 1))
+              #t)
+            nil))))
+(define (update dt) nil)
+
+; ------------------------------------------------------------------ drawing
+
+(define (launcher-one-line text)
+  (let ((lines (string-split-lines text)))
+    (launcher-join-lines lines " ")))
+
+(define (launcher-join-lines lines separator)
+  (cond
+    ((null? lines) "")
+    ((null? (cdr lines)) (car lines))
+    (else (string-append (car lines) separator
+                         (launcher-join-lines (cdr lines) separator)))))
+
+(define (launcher-draw-row x y width height selected title subtitle)
+  (if selected
+      (renderer-draw-rect x y width height 48 68 98 255 1)
+      (renderer-draw-rect x y width height 25 30 40 255 1))
+  (ui-draw-colored-text title
+    (+ x 10) (+ y 6)
+    (if selected 245 210) (if selected 245 218) 255 255 1)
+  (if (and (string? subtitle) (> (string-byte-length subtitle) 0))
+      (ui-draw-colored-text subtitle
+        (+ x 10) (+ y 28) 150 170 195 255 0.8)
+      nil))
+
+(define (launcher-draw-worlds-folder)
+  (renderer-draw-rect 40 146 450 34 27 32 44 255 1)
+  (if (entity-get launcher "worlds-folder-active")
+      (ui-draw-colored-text (entity-get launcher "worlds-folder-label")
+        48 153 200 215 235 255 1)
+      (ui-draw-colored-text (entity-get launcher "worlds-folder-label")
+        48 153 145 165 190 255 1)))
+
+(define (launcher-draw-worlds)
+  (let* ((worlds (launcher-worlds))
+         (rows (entity-get launcher "world-rows"))
+         (start (launcher-world-page-start)))
+    (renderer-draw-rect 30 106 470 540 17 21 31 255 1)
+    (ui-draw-colored-text "Blue Fountain Worlds"
+      42 116 140 220 255 255 1.1)
+    (ui-draw-colored-text "Worlds folder · F3"
+      338 118 140 160 185 255 0.8)
+    (launcher-draw-worlds-folder)
+    (if (null? worlds)
+        (begin
+          (ui-draw-colored-text "No worlds discovered."
+            42 204 220 190 160 255 1)
+          (ui-draw-colored-text "Choose the folder containing world directories"
+            42 232 180 195 215 255 1)
+          (ui-draw-colored-text "with manifest.beal (click folder above or F3)."
+            42 256 180 195 215 255 1))
+        (launcher-draw-world-rows rows start 0 launcher-world-list-y))
+    (if (> (length worlds) launcher-world-page-size)
+        (ui-draw-scrollbar launcher-world-scrollbar-x launcher-world-list-y
+          launcher-world-scrollbar-width
+          (* launcher-world-page-size launcher-row-height)
+          (launcher-world-page-start)
+          (launcher-world-scroll-max)
+          launcher-world-page-size
+          (length worlds))
+        nil)))
+
+(define (launcher-draw-world-rows rows start row y)
+  (if (or (>= row launcher-world-page-size) (>= start (length rows)))
+      nil
+      (let* ((row-data (nth start rows))
+             (selected (= start (launcher-world-selected))))
+        (launcher-draw-row launcher-world-row-x (+ y (* row launcher-row-height))
+          launcher-world-row-width (- launcher-row-height 6) selected
+          (nth 0 row-data) (nth 1 row-data))
+        (launcher-draw-world-rows rows (+ start 1) (+ row 1) y))))
+
+(define (launcher-draw-actions world)
+  (let ((menu (launcher-action-menu))
+        (selected (launcher-action-selected)))
+    (ui-draw-colored-text "Actions · inverse-parser"
+      550 196 140 220 255 255 1)
+    (if (null? menu)
+        (ui-draw-colored-text "Select a world to see actions"
+          550 230 170 185 205 255 1)
+        (launcher-draw-action-rows menu selected 0 230))))
+
+(define (launcher-draw-action-rows menu selected row y)
+  (if (or (null? menu) (>= row 5))
+      nil
+      (let ((entry (car menu))
+            (is-selected (= row selected)))
+        (if is-selected
+            (renderer-draw-rect 550 (+ y (* row 34)) 660 30 55 78 112 255 1)
+            (renderer-draw-rect 550 (+ y (* row 34)) 660 30 27 32 44 255 1))
+        (ui-draw-colored-text (string-append (if is-selected "› " "  ")
+                               (nth 1 entry))
+          562 (+ y (* row 34) 7)
+          (if is-selected 240 205) (if is-selected 245 214)
+          (if is-selected 255 232) 255 1)
+        (launcher-draw-action-rows (cdr menu) selected (+ row 1) y))))
+
+(define (launcher-draw-tests)
+  (let ((tests (launcher-current-tests))
+        (selected (launcher-test-selected))
+        (start (launcher-test-page-start)))
+    (ui-draw-colored-text "Headless tests"
+      550 384 140 220 255 255 1)
+    (if (null? tests)
+        (ui-draw-colored-text "No tests/*.beal discovered"
+          550 412 170 185 205 255 1)
+        (launcher-draw-test-rows tests start selected 0 408))))
+
+(define (launcher-draw-test-rows tests index selected row y)
+  (if (or (>= row launcher-test-page-size) (>= index (length tests)))
+      nil
+      (begin
+        (if (= index selected)
+            (renderer-draw-rect 550 (+ y (* row 28)) 330 24 55 78 112 255 1)
+            nil)
+        (ui-draw-colored-text (nth index tests)
+          558 (+ y (* row 28) 4)
+          (if (= index selected) 235 190)
+          (if (= index selected) 242 205)
+          (if (= index selected) 255 220) 255 1)
+        (launcher-draw-test-rows tests (+ index 1) selected (+ row 1) y))))
+
+(define (launcher-draw-data-files)
+  (let ((files (launcher-current-data-files)))
+    (ui-draw-colored-text "Passive .beal data"
+      900 384 140 220 255 255 1)
+    (if (null? files)
+        (ui-draw-colored-text "No passive data files"
+          900 412 170 185 205 255 1)
+        (launcher-draw-data-rows files 0 408))))
+
+(define (launcher-draw-data-rows files row y)
+  (if (or (>= row 4) (null? files))
+      nil
+      (begin
+        (ui-draw-colored-text (string-append "• " (car files))
+          908 (+ y (* row 28) 4) 190 205 225 255 1)
+        (launcher-draw-data-rows (cdr files) (+ row 1) y))))
+
+(define (launcher-draw-result)
+  (let ((result (entity-get launcher "test-result")))
+    (renderer-draw-rect 550 520 660 108 21 26 36 255 1)
+    (if (null? result)
+        (ui-draw-colored-text "Test result appears here"
+          562 536 140 155 175 255 1)
+        (let ((ok (ww-result-ok? result))
+              (file (ww-result-file result))
+              (line (ww-result-line result))
+              (column (ww-result-column result))
+              (message (ww-result-message result))
+              (node (ww-result-node-text result)))
+          (ui-draw-colored-text
+            (string-append (if ok "PASS  " "FAIL  ") (ww-result-test result))
+            562 532
+            (if ok 110 230) (if ok 225 150) (if ok 160 145) 255 1.1)
+          (if ok
+              (ui-draw-colored-text "Tests completed without errors."
+                562 558 170 200 190 255 1)
+              (begin
+                (ui-draw-colored-text
+                  (string-append "Error: " (launcher-truncate message 78))
+                  562 556 255 190 170 255 1)
+                (ui-draw-colored-text
+                  (string-append file ":" (write-to-string line) ":"
+                                 (write-to-string column))
+                  562 578 220 205 170 255 0.9)
+                (ui-draw-colored-text
+                  (string-append "Node [" (write-to-string
+                                     (ww-result-node-start result))
+                                 "-" (write-to-string
+                                       (ww-result-node-end result)) "]: "
+                                 (launcher-truncate
+                                   (launcher-one-line node) 58))
+                  562 600 160 190 220 255 0.85)))))))
+
+(define (launcher-draw-home)
+  (let ((size (renderer-size)))
+    (renderer-clear 14 16 22 255)
+    (ui-draw-colored-text "BlueFountain · BFE workbench"
+      32 20 245 245 250 255 1.4)
+    (ui-draw-colored-text
+      "Worlds follow the selected worlds folder. Tab/arrows select · Enter runs · F3 folder · F4 examples · F1 commands"
+      32 58 175 190 210 255 1)
+    (if (launcher-show-examples?)
+        (launcher-draw-examples)
+        (begin
+          (launcher-draw-worlds)
+          (renderer-draw-rect 520 106 730 540 17 21 31 255 1)
+          (let ((world (launcher-current-world)))
+            (if (null? world)
+                (begin
+                  (ui-draw-colored-text "BFE world workbench"
+                    550 130 150 170 195 255 1.2)
+                  (ui-draw-colored-text
+                    "Create a world folder with manifest.beal, then choose"
+                    550 166 180 195 215 255 1)
+                  (ui-draw-colored-text
+                    "its parent folder in Worlds folder (F3 or click above)."
+                    550 194 180 195 215 255 1))
+                (begin
+                  (ui-draw-colored-text (ww-world-title world)
+                    550 128 245 245 250 255 1.25)
+                  (ui-draw-colored-text
+                    (string-append "id: " (ww-world-id world))
+                    550 158 150 170 195 255 1)
+                  (launcher-draw-actions world)
+                  (launcher-draw-tests)
+                  (launcher-draw-data-files)
+                  (launcher-draw-result))))))
+    (ui-draw-colored-text (entity-get launcher "status")
+      32 670 190 205 225 255 1)))
+
+(define (launcher-draw-examples)
+  (let ((files (launcher-example-files))
+        (selected (launcher-example-selected)))
+    (renderer-draw-rect 30 106 470 540 17 21 31 255 1)
+    (ui-draw-colored-text "Engine examples"
+      42 116 140 220 255 255 1.1)
+    (launcher-draw-example-rows files 0 selected)
+    (renderer-draw-rect 520 106 730 540 17 21 31 255 1)
+    (ui-draw-colored-text "Built-in projects"
+      550 130 140 220 255 255 1.1)
+    (ui-draw-colored-text "Click or press Enter to open an example project."
+      550 166 180 195 215 255 1)
+    (ui-draw-colored-text "Press F4 to return to BFE worlds."
+      550 192 180 195 215 255 1)))
+
+(define (launcher-draw-example-rows files row selected)
+  (if (or (null? files) (>= row launcher-example-page-size))
+      nil
+      (let ((y (+ 150 (* row 30))))
+        (if (= row selected)
+            (renderer-draw-rect 40 y 450 26 48 68 98 255 1)
+            (renderer-draw-rect 40 y 450 26 25 30 40 255 1))
+        (ui-draw-colored-text (project-label (car files))
+          50 (+ y 5)
+          (if (= row selected) 240 205)
+          (if (= row selected) 245 214)
+          (if (= row selected) 255 232) 255 1)
+        (launcher-draw-example-rows (cdr files) (+ row 1) selected))))
+
+(define (launcher-browser-row-label index)
+  (cond
+    ((= index 0) "Use this folder")
+    ((= index 1) "..  (parent folder)")
+    (else
+      (let ((entries (launcher-browser-entries)))
+        (let ((entry-index (- index 2)))
+          (if (and (>= entry-index 0) (< entry-index (length entries)))
+              (string-append "› " (nth entry-index entries))
+              ""))))))
+
+(define (launcher-browser-draw-rows index row x y)
+  (if (or (>= row launcher-browser-page-size)
+          (>= index (launcher-browser-count)))
+      nil
+      (let ((selected (= index (launcher-browser-selected)))
+            (row-y (+ y 136 (* row 28))))
+        (if selected
+            (renderer-draw-rect (+ x 24) row-y 712 26 55 78 112 255 1)
+            (renderer-draw-rect (+ x 24) row-y 712 26 24 29 39 255 1))
+        (ui-draw-colored-text (launcher-browser-row-label index)
+          (+ x 34) (+ row-y 4)
+          (if selected 240 200) (if selected 245 212)
+          (if selected 255 230) 255 1)
+        (launcher-browser-draw-rows (+ index 1) (+ row 1) x y))))
+
+(define (launcher-browser-draw)
+  (let* ((size (renderer-size))
+         (panel (launcher-browser-panel))
+         (x (nth 0 panel)) (y (nth 1 panel))
+         (w (nth 2 panel)))
+    (renderer-draw-rect 0 0 (car size) (nth 1 size) 5 7 11 225 1)
+    (renderer-draw-rect x y w 560 18 22 32 255 1)
+    (renderer-draw-rect x y w 44 60 91 120 255 1)
+    (ui-draw-rich-text-runs
+      (list (list "Load " 115 205 255 255)
+            (list "Worlds Folder" 245 245 250 255))
+      (+ x 20) (+ y 12) 1)
+    (ui-draw-colored-text
+      "Navigate folders with Up/Down · Enter opens · Use this folder chooses"
+      (+ x 24) (+ y 56) 165 180 200 255 0.9)
+    (renderer-draw-rect (+ x 24) (+ y 82) (- w 48) 34 27 32 44 255 1)
+    (ui-draw-colored-text
+      (launcher-truncate (launcher-browser-path) 82)
+      (+ x 34) (+ y 89) 200 215 235 255 1)
+    (launcher-browser-draw-rows
+      (launcher-browser-page-start) 0 x y)
+    (ui-draw-scrollbar (+ x (- w 28)) (+ y 136) 12 336
+      (launcher-browser-page-start)
+      (ui-clamp (- (launcher-browser-count) launcher-browser-page-size) 0 9999)
+      launcher-browser-page-size (launcher-browser-count))
+    (ui-draw-colored-text (entity-get launcher "status")
+      (+ x 24) (+ y 484) 190 205 225 255 0.95)
+    (ui-draw-button (+ x (- w 360)) (+ y 512) 170 34
+      "Use this folder" 1)
+    (ui-draw-button (+ x (- w 180)) (+ y 512) 156 34
+      "Cancel (Esc)" 1)))
+
+(define (render)
+  (if (de-open?)
+      (de-render)
+      (if (launcher-browser-open?)
+          (launcher-browser-draw)
+          (begin
+            (launcher-draw-home)
+            nil))))

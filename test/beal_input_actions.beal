@@ -1,0 +1,275 @@
+; Headless tests for keyboard/mouse/gamepad action bindings.
+; Run via test/test_headless.sh or:
+;   ./build/game --headless --ticks 1 test/beal_input_actions.beal
+
+(load-file "beal/core.beal")
+(load-file "beal/prelude.beal")
+(load-file "examples/lib/input.beal")
+(load-file "examples/lib/input-actions.beal")
+(load-file "examples/config/keybindings.beal")
+
+(define fake-input (entity-create "fake-input"))
+(define (fake-pad pad)
+  (nth pad (entity-get fake-input "pads")))
+
+(define (fake-list-set items index value)
+  (if (null? items)
+      nil
+      (if (= index 0)
+          (cons value (cdr items))
+          (cons (car items) (fake-list-set (cdr items) (- index 1) value)))))
+
+(define (fake-zero-axes)
+  (list 0 0 0 0 0 0))
+
+(define (fake-reset!)
+  (entity-set fake-input "held" nil)
+  (entity-set fake-input "pressed" nil)
+  (entity-set fake-input "released" nil)
+  (entity-set fake-input "mheld" nil)
+  (entity-set fake-input "mpressed" nil)
+  (entity-set fake-input "mreleased" nil)
+  (let ((pads (entity-get fake-input "pads")))
+    (dotimes (i 4)
+      (let ((pad (nth i pads)))
+        (entity-set pad "connected" #f)
+        (entity-set pad "held" nil)
+        (entity-set pad "pressed" nil)
+        (entity-set pad "released" nil)
+        (entity-set pad "axes" (fake-zero-axes))
+        (entity-set pad "prev-axes" (fake-zero-axes))))))
+
+(define (fake-reset-init)
+  (entity-set fake-input "pads"
+    (list (entity-create "pad0") (entity-create "pad1")
+          (entity-create "pad2") (entity-create "pad3")))
+  (fake-reset!)
+  #t)
+(define-persistent fake-input-init (fake-reset-init))
+
+(define (fake-pad-connect! pad connected)
+  (entity-set (fake-pad pad) "connected" connected))
+
+(define (fake-key-press! key)
+  (entity-set fake-input "held" (cons key (entity-get fake-input "held")))
+  (entity-set fake-input "pressed" (cons key (entity-get fake-input "pressed"))))
+
+(define (fake-mouse-press! button)
+  (entity-set fake-input "mheld" (cons button (entity-get fake-input "mheld")))
+  (entity-set fake-input "mpressed" (cons button (entity-get fake-input "mpressed"))))
+
+(define (fake-pad-press! pad button)
+  (entity-set (fake-pad pad) "held"
+    (cons button (entity-get (fake-pad pad) "held")))
+  (entity-set (fake-pad pad) "pressed"
+    (cons button (entity-get (fake-pad pad) "pressed"))))
+
+(define (fake-pad-set-axis! pad axis value)
+  (let ((state (fake-pad pad)))
+    (entity-set state "axes"
+      (fake-list-set (entity-get state "axes") axis value))))
+
+(define (fake-pad-advance-axes! pad)
+  (let ((state (fake-pad pad)))
+    (entity-set state "prev-axes" (entity-get state "axes"))))
+
+(define (fake-has? value items)
+  (if (member value items) #t #f))
+
+; Fake input builtins shadowing the metal bindings for this test program.
+(define (key-held? key)
+  (fake-has? key (entity-get fake-input "held")))
+(define (key-pressed? key)
+  (fake-has? key (entity-get fake-input "pressed")))
+(define (key-released? key)
+  (fake-has? key (entity-get fake-input "released")))
+(define (mouse-button-held? button)
+  (fake-has? button (entity-get fake-input "mheld")))
+(define (mouse-button-pressed? button)
+  (fake-has? button (entity-get fake-input "mpressed")))
+(define (mouse-button-released? button)
+  (fake-has? button (entity-get fake-input "mreleased")))
+
+(define (gamepad-connected? pad)
+  (and (>= pad 0) (< pad 4) (entity-get (fake-pad pad) "connected")))
+(define (gamepad-button-held? pad button)
+  (and (gamepad-connected? pad)
+       (fake-has? button (entity-get (fake-pad pad) "held"))))
+(define (gamepad-button-pressed? pad button)
+  (and (gamepad-connected? pad)
+       (fake-has? button (entity-get (fake-pad pad) "pressed"))))
+(define (gamepad-button-released? pad button)
+  (and (gamepad-connected? pad)
+       (fake-has? button (entity-get (fake-pad pad) "released"))))
+(define (gamepad-axis pad axis)
+  (if (gamepad-connected? pad)
+      (nth axis (entity-get (fake-pad pad) "axes"))
+      0))
+(define (fake-signed-axis state field axis direction)
+  (* (nth axis (entity-get state field)) (if (< direction 0) -1 1)))
+(define (gamepad-axis-pressed? pad axis direction threshold)
+  (and (gamepad-connected? pad)
+       (let ((state (fake-pad pad)))
+         (and (>= (fake-signed-axis state "axes" axis direction) threshold)
+              (< (fake-signed-axis state "prev-axes" axis direction) threshold)))))
+(define (gamepad-axis-released? pad axis direction threshold)
+  (and (gamepad-connected? pad)
+       (let ((state (fake-pad pad)))
+         (and (< (fake-signed-axis state "axes" axis direction) threshold)
+              (>= (fake-signed-axis state "prev-axes" axis direction) threshold)))))
+
+(define (update dt)
+  (fake-reset!)
+
+  ; --- defaults and descriptors ---
+  (assert-equal (engine-keybinding-find "command-menu" engine-keybindings)
+                KEY-F1)
+  (assert-equal (length (engine-action-bindings "command-menu")) 2)
+  (assert-equal (engine-action-describe "menu-confirm")
+                "Enter, Gamepad A")
+  (assert-equal (engine-action-describe "move-left")
+                "A, D-Pad Left, Left Stick Left")
+  (assert-equal (ia-describe-binding (ia-mouse MOUSE-RIGHT)) "Right Mouse")
+  (assert-equal (ia-describe-binding (ia-axis GAMEPAD-LT 1 0.4))
+                "Left Trigger")
+  (assert-equal (ia-describe-binding (ia-axis GAMEPAD-LY 1 0.4))
+                "Left Stick Down")
+  (assert-equal (ia-binding-valid? (ia-key KEY-A)) #t)
+  (assert-equal (ia-binding-valid? (list "key" "A")) #f)
+  (assert-equal (ia-binding-valid? (list "axis" GAMEPAD-LX 0 0.5)) #f)
+  (assert-equal (ia-binding-valid? (list "axis" GAMEPAD-LX 1 2)) #f)
+
+  ; --- keyboard / mouse sources ---
+  (fake-key-press! KEY-ENTER)
+  (assert-equal (engine-action-pressed? "menu-confirm") #t)
+  (assert-equal (engine-action-held? "menu-confirm") #t)
+  (assert-equal (engine-action-value "menu-confirm") 1)
+  (assert-equal (engine-action-pressed? "menu-cancel") #f)
+  (entity-set fake-input "released" (list KEY-ENTER))
+  (entity-set fake-input "pressed" nil)
+  (assert-equal (engine-action-released? "menu-confirm") #t)
+
+  (fake-reset!)
+  (fake-mouse-press! MOUSE-RIGHT)
+  (assert-equal (ia-binding-pressed? (ia-mouse MOUSE-RIGHT)) #t)
+  (assert-equal (ia-binding-held? (ia-mouse MOUSE-RIGHT)) #t)
+  (assert-equal (ia-binding-value (ia-mouse MOUSE-RIGHT)) 1)
+  (assert-equal (ia-binding-held? (ia-mouse MOUSE-LEFT)) #f)
+
+  ; --- gamepad buttons and multiple pads ---
+  (fake-reset!)
+  (fake-pad-connect! 1 #t)
+  (fake-pad-press! 1 GAMEPAD-A)
+  (assert-equal (engine-action-pressed? "menu-confirm") #t)
+  (assert-equal (engine-action-held? "menu-confirm") #t)
+  (fake-pad-press! 1 GAMEPAD-DPAD-DOWN)
+  (assert-equal (engine-action-pressed? "menu-down") #t)
+  (assert-equal (engine-action-pressed? "menu-up") #f)
+  (entity-set (fake-pad 1) "released" (list GAMEPAD-A))
+  (entity-set (fake-pad 1) "pressed" nil)
+  (assert-equal (engine-action-released? "menu-confirm") #t)
+
+  ; --- analog stick edges and values ---
+  (fake-reset!)
+  (fake-pad-connect! 0 #t)
+  (fake-pad-advance-axes! 0) ; previous = 0
+  (fake-pad-set-axis! 0 GAMEPAD-LY -0.8)
+  (assert-equal (engine-action-pressed? "menu-up") #t)
+  (assert-equal (engine-action-held? "menu-up") #t)
+  (assert-equal (engine-action-pressed? "menu-down") #f)
+  (assert (> (engine-action-value "move-up") 0.79))
+  (assert (< (engine-action-value "move-down") 0.01))
+  (assert (> (engine-action-value "move-left") -0.01))
+
+  (fake-pad-advance-axes! 0) ; previous = -0.8
+  (fake-pad-set-axis! 0 GAMEPAD-LY 0)
+  (assert-equal (engine-action-released? "menu-up") #t)
+  (assert-equal (engine-action-pressed? "menu-up") #f)
+  (assert-equal (engine-action-pressed? "menu-down") #f)
+
+  (fake-pad-advance-axes! 0) ; previous = 0
+  (fake-pad-set-axis! 0 GAMEPAD-LY 0.9)
+  (assert-equal (engine-action-pressed? "menu-down") #t)
+  (assert-equal (engine-action-pressed? "menu-up") #f)
+
+  ; Below action threshold but above stick deadline: held false, pressed false.
+  (fake-reset!)
+  (fake-pad-connect! 0 #t)
+  (fake-pad-set-axis! 0 GAMEPAD-LX 0.4)
+  (assert-equal (engine-action-pressed? "move-right") #t)
+  (assert-equal (engine-action-held? "menu-right") #f)
+
+  ; --- editing, conflicts, persistence ---
+  (engine-bindings-reset)
+  (assert-equal (engine-bindings-conflict "menu-confirm" (ia-key KEY-UP))
+                "menu-up")
+  (assert-equal (engine-bindings-conflict "menu-confirm" (ia-key KEY-F1))
+                "command-menu")
+  (assert-equal (engine-bindings-conflict "menu-confirm" (ia-key KEY-Y))
+                nil)
+
+  (assert-equal
+    (engine-action-set-bindings "menu-confirm"
+      (list (ia-key KEY-SPACE) (ia-mouse MOUSE-LEFT)
+            (ia-gamepad GAMEPAD-A) (ia-axis GAMEPAD-RT 1 0.5)))
+    #t)
+  (assert-equal (length (engine-action-bindings "menu-confirm")) 4)
+  (fake-reset!)
+  (fake-key-press! KEY-SPACE)
+  (assert-equal (engine-action-pressed? "menu-confirm") #t)
+  (fake-reset!)
+  (fake-mouse-press! MOUSE-LEFT)
+  (assert-equal (engine-action-pressed? "menu-confirm") #t)
+  (fake-reset!)
+  (fake-pad-connect! 0 #t)
+  (fake-pad-advance-axes! 0)
+  (fake-pad-set-axis! 0 GAMEPAD-RT 0.75)
+  (assert-equal (engine-action-held? "menu-confirm") #t)
+  (assert (> (engine-action-value "menu-confirm") 0.7))
+
+  (engine-bindings-reset)
+  (assert-equal (engine-action-add-binding "menu-cancel"
+                  (ia-key KEY-BACKSPACE)) #t)
+  (assert-equal (length (engine-action-bindings "menu-cancel")) 3)
+  (fake-reset!)
+  (fake-key-press! KEY-BACKSPACE)
+  (assert-equal (engine-action-pressed? "menu-cancel") #t)
+
+  ; Save custom binding, reset to defaults, then load it back.
+  (let ((path "/tmp/bfe-keybindings-test.beal"))
+    (assert-equal
+      (engine-action-set-bindings "menu-confirm"
+        (list (ia-key KEY-SPACE) (ia-gamepad GAMEPAD-Y)))
+      #t)
+    (assert-equal (engine-bindings-save path) #t)
+    (assert-equal (engine-bindings-reset) #t)
+    (assert-equal (engine-keybinding-find "menu-confirm" engine-keybindings)
+                  KEY-ENTER)
+    (assert-equal (engine-bindings-load path) #t)
+    (assert-equal (engine-keybinding-find "menu-confirm" engine-keybindings)
+                  KEY-SPACE)
+    (fake-reset!)
+    (fake-pad-connect! 0 #t)
+    (fake-pad-press! 0 GAMEPAD-Y)
+    (assert-equal (engine-action-pressed? "menu-confirm") #t)
+
+    ; Invalid files are rejected without replacing active bindings.
+    (assert-equal (file-write path "(\"bfe-keybindings-v1\" ((\"x\" ((\"key\" \"bad\")))))")
+                  #t)
+    (assert-equal (engine-bindings-load path) #f)
+    (assert-equal (engine-keybinding-find "menu-confirm" engine-keybindings)
+                  KEY-SPACE)
+    (assert-equal (file-delete path) #t))
+
+  (engine-bindings-reset)
+  (assert-equal (engine-keybinding-find "menu-confirm" engine-keybindings)
+                KEY-ENTER)
+
+  (guard (lambda (result) (assert-equal (nth 0 result) #f))
+    (engine-action-set-bindings "menu-confirm" (list (list "bogus" 1))))
+  (guard (lambda (result) (assert-equal (nth 0 result) #f))
+    (engine-action-add-binding "menu-confirm" (list "axis" GAMEPAD-LX 1 5)))
+
+  (print "Input action binding tests passed"))
+
+(define (render) nil)

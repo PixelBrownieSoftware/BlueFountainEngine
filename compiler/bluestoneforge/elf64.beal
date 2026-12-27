@@ -1,0 +1,460 @@
+; BEAL compiler bsfrg ELF64 executable writer.
+;
+; Takes the assembled image from compiler/bluestoneforge/x86_asm.beal and lays out a
+; freestanding Linux x86-64 ET_EXEC ELF64 binary:
+;   - ELF header (64 bytes) + one PT_LOAD program header (56 bytes)
+;   - sections laid out in image order: text, data, rodata, bss
+;   - one RWX PT_LOAD mapping virtual address 0x400000 to file offset 0
+;   - .bss occupies the memsz tail beyond filesz (zero-filled by the loader)
+;   - rel32 / rip32 fixups patched to resolved section-relative label addresses
+;
+; The emitted program uses direct Linux syscalls and needs no libc, dynamic
+; linker, section headers or host assembler/linker.
+
+(load-file "compiler/bluestoneforge/x86_asm.beal")
+
+(define bsfrg-elf64-base-address 4194304)
+(define bsfrg-elf64-machine-x86_64 62)
+(define bsfrg-elf64-machine-aarch64 183)
+(define bsfrg-elf64-machine-riscv64 243)
+
+(define (bsfrg-elf64-fail message)
+  (throw 'bsfrg-elf-error (list message 0)))
+
+(define (bsfrg-elf64-u16 value)
+  (bsfrg-asm-le-bytes value 2))
+
+(define (bsfrg-elf64-u32 value)
+  (bsfrg-asm-le-bytes value 4))
+
+(define (bsfrg-elf64-u64 value)
+  (bsfrg-asm-le-bytes value 8))
+
+(define (bsfrg-elf64-align-up value alignment)
+  (let ((remainder (bsfrg-asm-mod value alignment)))
+    (if (= remainder 0)
+        value
+        (+ value (- alignment remainder)))))
+
+(define (bsfrg-elf64-section-alignment name)
+  (cond
+    ((equal? name "text") 16)
+    ((equal? name "rodata") 16)
+    ((equal? name "bss") 16)
+    ((equal? name "data") 8)
+    (else 8)))
+
+; Returns (file-end bss-offset layout) where layout = list of (name offset).
+(define (bsfrg-elf64-layout-loop sections cursor bss-offset layout)
+  (if (null? sections)
+      (list cursor
+            (if bss-offset bss-offset cursor)
+            (reverse layout))
+      (let* ((section (car sections))
+             (name (nth 0 section))
+             (length (nth 2 section))
+             (alignment (bsfrg-elf64-section-alignment name))
+             (offset (bsfrg-elf64-align-up cursor alignment))
+             (entry (list name offset)))
+        (if (equal? name "bss")
+            (bsfrg-elf64-layout-loop
+              (cdr sections) cursor offset (cons entry layout))
+            (bsfrg-elf64-layout-loop
+              (cdr sections) (+ offset length) bss-offset
+              (cons entry layout))))))
+
+(define (bsfrg-elf64-layout sections)
+  (bsfrg-elf64-layout-loop sections 120 #f nil))
+
+(define (bsfrg-elf64-section-offset layout name)
+  (cond
+    ((null? layout)
+     (bsfrg-elf64-fail (string-append "unknown section in layout: " name)))
+    ((equal? name (nth 0 (car layout))) (nth 1 (car layout)))
+    (else (bsfrg-elf64-section-offset (cdr layout) name))))
+
+; Labels are resolved through a balanced binary search tree keyed by name.
+; Fixup resolution used to scan the 1.5k+ label list linearly per fixup; the
+; tree makes the resolver O(fixups * log labels) instead of O(fixups * labels).
+(define (bsfrg-elf64-string-compare a b)
+  (bsfrg-elf64-string-compare-loop
+    a b 0 (string-byte-length a) (string-byte-length b)))
+
+(define (bsfrg-elf64-string-compare-loop a b index length-a length-b)
+  (cond
+    ((and (>= index length-a) (>= index length-b)) 0)
+    ((>= index length-a) -1)
+    ((>= index length-b) 1)
+    (else
+     (let ((ca (string-byte-code a index))
+           (cb (string-byte-code b index)))
+       (cond
+         ((< ca cb) -1)
+         ((> ca cb) 1)
+         (else
+          (bsfrg-elf64-string-compare-loop
+            a b (+ index 1) length-a length-b)))))))
+
+(define (bsfrg-elf64-label-entry-less? a b)
+  (< (bsfrg-elf64-string-compare (nth 0 a) (nth 0 b)) 0))
+
+(define (bsfrg-elf64-take-loop items count reversed)
+  (if (or (<= count 0) (null? items))
+      (reverse reversed)
+      (bsfrg-elf64-take-loop (cdr items) (- count 1)
+        (cons (car items) reversed))))
+
+(define (bsfrg-elf64-take items count)
+  (bsfrg-elf64-take-loop items count nil))
+
+(define (bsfrg-elf64-list-drop items count)
+  (if (or (<= count 0) (null? items))
+      items
+      (bsfrg-elf64-list-drop (cdr items) (- count 1))))
+
+(define (bsfrg-elf64-merge-lists left right acc)
+  (cond
+    ((null? left) (append (reverse acc) right))
+    ((null? right) (append (reverse acc) left))
+    ((bsfrg-elf64-label-entry-less? (car left) (car right))
+     (bsfrg-elf64-merge-lists (cdr left) right (cons (car left) acc)))
+    (else
+     (bsfrg-elf64-merge-lists left (cdr right) (cons (car right) acc)))))
+
+(define (bsfrg-elf64-sort-labels items)
+  (if (or (null? items) (null? (cdr items)))
+      items
+      (let* ((half (floor (/ (length items) 2)))
+             (left (bsfrg-elf64-sort-labels (bsfrg-elf64-take items half)))
+             (right (bsfrg-elf64-sort-labels
+                      (bsfrg-elf64-list-drop items half))))
+        (bsfrg-elf64-merge-lists left right nil))))
+
+(define (bsfrg-elf64-build-label-tree sorted)
+  (if (null? sorted)
+      #f
+      (let* ((half (floor (/ (length sorted) 2)))
+             (left (bsfrg-elf64-take sorted half))
+             (tail (bsfrg-elf64-list-drop sorted half))
+             (entry (car tail))
+             (right (cdr tail)))
+        (list entry
+              (bsfrg-elf64-build-label-tree left)
+              (bsfrg-elf64-build-label-tree right)))))
+
+(define (bsfrg-elf64-label-tree-find tree name)
+  (if (not tree)
+      #f
+      (let ((entry (car tree)))
+        (let ((cmp (bsfrg-elf64-string-compare name (nth 0 entry))))
+          (cond
+            ((= cmp 0) entry)
+            ((< cmp 0) (bsfrg-elf64-label-tree-find (nth 1 tree) name))
+            (else (bsfrg-elf64-label-tree-find (nth 2 tree) name)))))))
+
+(define (bsfrg-elf64-label-vaddr tree layout name)
+  (let ((entry (bsfrg-elf64-label-tree-find tree name)))
+    (if (not entry)
+        (bsfrg-elf64-fail (string-append "undefined label: " name))
+        (+ bsfrg-elf64-base-address
+           (bsfrg-elf64-section-offset layout (nth 1 entry))
+           (nth 2 entry)))))
+
+; Fixups are emitted by x86_asm in ascending section-offset order, so patch
+; records can be accumulated by cons and reversed once instead of sorted with
+; a recursive insertion sort (which also hit interpreter recursion limits).
+
+; Collect patch records for one section, sorted by patch offset.
+(define (bsfrg-elf64-collect-patches fixups section layout tree acc)
+  (if (null? fixups)
+      acc
+      (let ((fixup (car fixups)))
+        (if (equal? section (nth 1 fixup))
+            (let* ((kind (nth 0 fixup))
+                   (patch-offset (nth 2 fixup))
+                   (next-offset (nth 3 fixup))
+                   (label (nth 4 fixup))
+                   (addend (nth 5 fixup))
+                   (target (bsfrg-elf64-label-vaddr tree layout label))
+                   (pc (+ bsfrg-elf64-base-address
+                          (bsfrg-elf64-section-offset layout section)
+                          patch-offset))
+                   (bytes
+                     (cond
+                       ((equal? kind "abs64")
+                        (bsfrg-asm-le-bytes (+ target addend) 8))
+                       ((equal? kind "rv_auipc_hi")
+                        (let* ((delta (- target pc))
+                               (hi20 (bit-and (floor (/ (+ delta 2048) 4096))
+                                              1048575))
+                               (rd (bit-and addend 31))
+                               (word (bit-or (bit-shl hi20 12)
+                                       (bit-or (bit-shl rd 7) 23))))
+                          (bsfrg-asm-le-bytes word 4)))
+                       ((equal? kind "rv_addi_lo")
+                        (let* ((base-pc (- pc 4))
+                               (delta (- target base-pc))
+                               (lo12 (bit-and delta 4095))
+                               (rd (bit-and addend 31))
+                               (rs1 (bit-and (floor (/ addend 32)) 31))
+                               (word (bit-or (bit-shl lo12 20)
+                                       (bit-or (bit-shl rs1 15)
+                                         (bit-or (bit-shl rd 7) 19)))))
+                          (bsfrg-asm-le-bytes word 4)))
+                       ((equal? kind "rv_jalr_lo")
+                        (let* ((base-pc (- pc 4))
+                               (delta (- target base-pc))
+                               (lo12 (bit-and delta 4095))
+                               (rd (bit-and addend 31))
+                               (rs1 (bit-and (floor (/ addend 32)) 31))
+                               (word (bit-or (bit-shl lo12 20)
+                                       (bit-or (bit-shl rs1 15)
+                                         (bit-or (bit-shl rd 7) 103)))))
+                          (bsfrg-asm-le-bytes word 4)))
+                       ((equal? kind "a64_adrp")
+                        (let* ((delta-pages
+                                 (- (floor (/ target 4096))
+                                    (floor (/ pc 4096))))
+                               (imm21 (bit-and delta-pages 2097151))
+                               (immlo (bit-and imm21 3))
+                               (immhi (bit-and (bit-shr imm21 2) 524287))
+                               (word (bit-or 2415919104 ; 0x90000000
+                                       (bit-or (bit-shl immlo 29)
+                                         (bit-or (bit-shl immhi 5)
+                                           (bit-and addend 31))))))
+                          (bsfrg-asm-le-bytes word 4)))
+                       ((equal? kind "a64_add_lo12")
+                        (let* ((imm12 (bit-and target 4095))
+                               (rd (bit-and addend 31))
+                               (word (bit-or 2432696320 ; 0x91000000
+                                       (bit-or (bit-shl imm12 10)
+                                         (bit-or (bit-shl rd 5) rd)))))
+                          (bsfrg-asm-le-bytes word 4)))
+                       ((equal? kind "a64_b")
+                        (let* ((delta (floor (/ (- target pc) 4)))
+                               (imm26 (bit-and delta 67108863))
+                               (word (bit-or 335544320 ; 0x14000000
+                                       imm26)))
+                          (bsfrg-asm-le-bytes word 4)))
+                       ((equal? kind "a64_bl")
+                        (let* ((delta (floor (/ (- target pc) 4)))
+                               (imm26 (bit-and delta 67108863))
+                               (word (bit-or 2483027968 ; 0x94000000
+                                       imm26)))
+                          (bsfrg-asm-le-bytes word 4)))
+                       ((equal? kind "a64_bcond")
+                        (let* ((delta (floor (/ (- target pc) 4)))
+                               (imm19 (bit-and delta 524287))
+                               (word (bit-or 1409286144 ; 0x54000000
+                                       (bit-or (bit-shl imm19 5)
+                                         (bit-and addend 15)))))
+                          (bsfrg-asm-le-bytes word 4)))
+                       ((equal? kind "a64_cbz")
+                        (let* ((delta (floor (/ (- target pc) 4)))
+                               (imm19 (bit-and delta 524287))
+                               (word (bit-or 3019898880 ; 0xB4000000 CBZ x
+                                       (bit-or (bit-shl imm19 5)
+                                         (bit-and addend 31)))))
+                          (bsfrg-asm-le-bytes word 4)))
+                       ((equal? kind "a64_cbnz")
+                        (let* ((delta (floor (/ (- target pc) 4)))
+                               (imm19 (bit-and delta 524287))
+                               (word (bit-or 3036676096 ; 0xB5000000 CBNZ x
+                                       (bit-or (bit-shl imm19 5)
+                                         (bit-and addend 31)))))
+                          (bsfrg-asm-le-bytes word 4)))
+                       (else
+                        (let* ((next (+ bsfrg-elf64-base-address
+                                        (bsfrg-elf64-section-offset layout section)
+                                        next-offset))
+                               (disp (- (+ target addend) next)))
+                          (bsfrg-asm-le-bytes disp 4)))))
+                   (record (cons patch-offset bytes)))
+              (bsfrg-elf64-collect-patches
+                (cdr fixups) section layout tree
+                (cons record acc)))
+            (bsfrg-elf64-collect-patches
+              (cdr fixups) section layout tree acc)))))
+
+(define (bsfrg-elf64-prepend-bytes bytes acc)
+  (if (null? bytes)
+      acc
+      (bsfrg-elf64-prepend-bytes (cdr bytes) (cons (car bytes) acc))))
+
+(define (bsfrg-elf64-build-patched bytes index patches acc)
+  (cond
+    ((null? bytes) (reverse acc))
+    ((not (null? patches))
+     (let ((patch (car patches)))
+       (if (= index (nth 0 patch))
+           (let ((patch-bytes (cdr patch)))
+             (bsfrg-elf64-build-patched
+               (bsfrg-elf64-list-drop bytes (length patch-bytes))
+               (+ index (length patch-bytes))
+               (cdr patches)
+               (bsfrg-elf64-prepend-bytes patch-bytes acc)))
+           (bsfrg-elf64-build-patched
+             (cdr bytes) (+ index 1) patches
+             (cons (car bytes) acc)))))
+    (else
+     (append (reverse acc) bytes))))
+
+(define (bsfrg-elf64-patch-section section layout tree fixups)
+  (let* ((name (nth 0 section))
+         (bytes (nth 1 section))
+         (length (nth 2 section))
+         (patches (reverse
+                    (bsfrg-elf64-collect-patches
+                      fixups name layout tree nil)))
+         (patched (bsfrg-elf64-build-patched bytes 0 patches nil)))
+    (list name patched length)))
+
+(define (bsfrg-elf64-patch-sections sections layout tree fixups)
+  (if (null? sections)
+      nil
+      (cons (bsfrg-elf64-patch-section
+              (car sections) layout tree fixups)
+            (bsfrg-elf64-patch-sections
+              (cdr sections) layout tree fixups))))
+
+(define (bsfrg-elf64-find-section sections name)
+  (cond
+    ((null? sections) #f)
+    ((equal? name (nth 0 (car sections))) (car sections))
+    (else (bsfrg-elf64-find-section (cdr sections) name))))
+
+(define (bsfrg-elf64-bss-length sections)
+  (let ((section (bsfrg-elf64-find-section sections "bss")))
+    (if section (nth 2 section) 0)))
+
+(define (bsfrg-elf64-header-for-machine entry file-size mem-size machine)
+  (let ((flags (if (= machine bsfrg-elf64-machine-riscv64) 4 0)))
+  (append
+    (list 127 69 76 70 2 1 1 0 0 0 0 0 0 0 0 0)
+    (bsfrg-elf64-u16 2)
+    (bsfrg-elf64-u16 machine)
+    (bsfrg-elf64-u32 1)
+    (bsfrg-elf64-u64 entry)
+    (bsfrg-elf64-u64 64)
+    (bsfrg-elf64-u64 0)
+    (bsfrg-elf64-u32 flags)
+    (bsfrg-elf64-u16 64)
+    (bsfrg-elf64-u16 56)
+    (bsfrg-elf64-u16 1)
+    (bsfrg-elf64-u16 0)
+    (bsfrg-elf64-u16 0)
+    (bsfrg-elf64-u16 0)
+    (bsfrg-elf64-u32 1)
+    (bsfrg-elf64-u32 7)
+    (bsfrg-elf64-u64 0)
+    (bsfrg-elf64-u64 bsfrg-elf64-base-address)
+    (bsfrg-elf64-u64 bsfrg-elf64-base-address)
+    (bsfrg-elf64-u64 file-size)
+    (bsfrg-elf64-u64 mem-size)
+    (bsfrg-elf64-u64 4096))))
+
+(define (bsfrg-elf64-header entry file-size mem-size)
+  (bsfrg-elf64-header-for-machine entry file-size mem-size
+    bsfrg-elf64-machine-x86_64))
+
+(define (bsfrg-elf64-build-file patched-sections layout current-offset acc)
+  (if (null? patched-sections)
+      acc
+      (let* ((section (car patched-sections))
+             (name (nth 0 section))
+             (bytes (nth 1 section)))
+        (if (equal? name "bss")
+            (bsfrg-elf64-build-file
+              (cdr patched-sections) layout current-offset acc)
+            (let* ((offset (bsfrg-elf64-section-offset layout name))
+                   (pad (- offset current-offset)))
+              (if (< pad 0)
+                  (bsfrg-elf64-fail "overlapping ELF sections")
+                  (let ((next-acc
+                          (append acc
+                                  (bsfrg-asm-zero-list pad)
+                                  bytes)))
+                    (bsfrg-elf64-build-file
+                      (cdr patched-sections) layout
+                      (+ offset (length bytes))
+                      next-acc))))))))
+
+(define (bsfrg-elf64-emit-image-for-machine image machine)
+  (let* ((sections (nth 0 image))
+         (labels (nth 1 image))
+         (fixups (nth 2 image))
+         (tree (bsfrg-elf64-build-label-tree
+                 (bsfrg-elf64-sort-labels labels)))
+         (layout-result (bsfrg-elf64-layout sections))
+         (file-end (nth 0 layout-result))
+         (bss-offset (nth 1 layout-result))
+         (layout (nth 2 layout-result))
+         (patched (bsfrg-elf64-patch-sections
+                    sections layout tree fixups))
+         (entry (bsfrg-elf64-label-vaddr tree layout "_start"))
+         (file-size file-end)
+         (mem-size (+ bss-offset (bsfrg-elf64-bss-length sections)))
+         (header (bsfrg-elf64-header-for-machine
+                   entry file-size mem-size machine)))
+    (bsfrg-elf64-build-file patched layout 120 header)))
+
+(define (bsfrg-elf64-emit-image image)
+  (bsfrg-elf64-emit-image-for-machine image bsfrg-elf64-machine-x86_64))
+
+(define (bsfrg-elf64-emit-image-result-for-machine image machine)
+  (let ((caught
+          (catch-result 'bsfrg-elf-error
+            (lambda ()
+              (bsfrg-elf64-emit-image-for-machine image machine)))))
+    (if (nth 0 caught)
+        (list #t (nth 1 caught))
+        (let ((info (nth 1 caught)))
+          (list #f (nth 0 info) "elf" "" 0 0 0)))))
+
+(define (bsfrg-elf64-emit-image-result image)
+  (bsfrg-elf64-emit-image-result-for-machine
+    image bsfrg-elf64-machine-x86_64))
+
+(define (bsfrg-elf64-emit-image-or-error image)
+  (let ((result (bsfrg-elf64-emit-image-result image)))
+    (if (nth 0 result)
+        (nth 1 result)
+        (error (nth 1 result)))))
+
+(define (bsfrg-x86-compile-elf-result irs file)
+  (let ((asm-result (bsfrg-x86-compile-program-result irs file)))
+    (if (nth 0 asm-result)
+        (let ((image-result
+                (bsfrg-asm-assemble-result (nth 1 asm-result) file)))
+          (if (nth 0 image-result)
+              (bsfrg-elf64-emit-image-result (nth 1 image-result))
+              image-result))
+        asm-result)))
+
+(define (bsfrg-x86-compile-elf irs file)
+  (let ((result (bsfrg-x86-compile-elf-result irs file)))
+    (if (nth 0 result)
+        (nth 1 result)
+        (error (nth 1 result)))))
+
+(define (bsfrg-elf64-byte->hex byte)
+  (let* ((digits "0123456789abcdef")
+         (high (floor (/ byte 16)))
+         (low (bsfrg-asm-mod byte 16)))
+    (string-append
+      (string-byte-slice digits high (+ high 1))
+      (string-byte-slice digits low (+ low 1)))))
+
+(define (bsfrg-elf64-bytes->hex-loop bytes acc)
+  (if (null? bytes)
+      acc
+      (bsfrg-elf64-bytes->hex-loop
+        (cdr bytes)
+        (string-append acc (bsfrg-elf64-byte->hex (car bytes))))))
+
+(define (bsfrg-elf64-bytes->hex bytes)
+  (bsfrg-elf64-bytes->hex-loop bytes ""))
+
+; Write ELF bytes directly through the platform file I/O primitive.
+(define (bsfrg-elf64-write-file path bytes)
+  (file-write-bytes path bytes))

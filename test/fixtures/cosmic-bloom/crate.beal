@@ -1,0 +1,48 @@
+("cosmic-bloom-v1"
+  (name "crate")
+  (kind object)
+  (meta
+    (author "BlueFountainEngine")
+    (source "hand-authored fixture"))
+  (materials
+    ("wood"
+      (color 0.62 0.42 0.24 1.0)
+      (metallic 0.0)
+      (roughness 0.85)
+      (texture "assets/wood.png"))
+    ("trim"
+      (color 0.22 0.22 0.25 1.0)
+      (metallic 0.8)
+      (roughness 0.35)))
+  (objects
+    ("body"
+      (transform
+        (pos 0 0 0)
+        (rot 0 0 0)
+        (scale 1 1 1))
+      (mesh
+        (verts
+          ((-0.5 -0.5 0.5) (0.5 -0.5 0.5) (0.5 0.5 0.5) (-0.5 0.5 0.5)
+           (0.5 -0.5 -0.5) (-0.5 -0.5 -0.5) (-0.5 0.5 -0.5) (0.5 0.5 -0.5)))
+        (faces
+          ((0 1 2 3) (4 5 6 7) (1 4 7 2) (5 0 3 6) (3 2 7 6) (5 4 1 0)))
+        (face-materials (0 0 0 0 0 1))
+        (face-shading (#f #f #f #f #f #f))
+        (face-uvs
+          (((0 1) (1 1) (1 0) (0 0))
+           ((0 1) (1 1) (1 0) (0 0))
+           ((0 1) (1 1) (1 0) (0 0))
+           ((0 1) (1 1) (1 0) (0 0))
+           ((0 1) (1 1) (1 0) (0 0))
+           ((0 1) (1 1) (1 0) (0 0))))
+        (colors
+          ((1 1 1 1) (1 1 1 1) (1 1 1 1) (1 1 1 1)
+           (1 1 1 1) (1 1 1 1) (1 1 1 1) (1 1 1 1)))
+        (creases
+          (((0 1) 0.5) ((1 2) 0.25))))
+      (groups
+        ("lid" (faces (4)))
+        ("seam" (verts (2 3)) (edges ((2 3)))))
+      (modifiers
+        (bevel (width 0.02) (segments 2))
+        (subdiv (levels 1))))))

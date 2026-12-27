@@ -1,0 +1,872 @@
+; BEAL compiler bsfrg syntax-rules macro expansion.
+;
+; Operates on datum trees extracted from spanned syntax nodes. Expander wraps
+; the resulting datum back into syntax nodes at the macro call site.
+; Supports flat ellipsis patterns/templates, literals, multiple rules and
+; basic hygiene by fresh renaming of template-introduced lambda/let binders.
+
+(define (bsfrg-macro-fail message source file)
+  (throw 'bsfrg-expand-error
+         (list message
+               (bsfrg-node-line source)
+               (bsfrg-node-column source)
+               (bsfrg-node-start source)
+               file)))
+
+(define (bsfrg-macro-take items count)
+  (if (or (<= count 0) (null? items))
+      nil
+      (cons (car items) (bsfrg-macro-take (cdr items) (- count 1)))))
+
+(define (bsfrg-macro-drop items count)
+  (if (or (<= count 0) (null? items))
+      items
+      (bsfrg-macro-drop (cdr items) (- count 1))))
+
+(define (bsfrg-macro-length items)
+  (if (null? items) 0 (+ 1 (bsfrg-macro-length (cdr items)))))
+
+(define (bsfrg-macro-proper-list? value)
+  (cond
+    ((null? value) #t)
+    ((pair? value) (bsfrg-macro-proper-list? (cdr value)))
+    (else #f)))
+
+(define (bsfrg-macro-member? item items)
+  (cond
+    ((null? items) #f)
+    ((equal? item (car items)) #t)
+    (else (bsfrg-macro-member? item (cdr items)))))
+
+(define (bsfrg-macro-unique-append left right)
+  (cond
+    ((null? left) right)
+    ((bsfrg-macro-member? (car left) right)
+     (bsfrg-macro-unique-append (cdr left) right))
+    (else
+     (cons (car left) (bsfrg-macro-unique-append (cdr left) right)))))
+
+(define (bsfrg-macro-literal? symbol literals)
+  (bsfrg-macro-member? symbol literals))
+
+; ---------------------------------------------------------- macro collection
+
+(define (bsfrg-macro-node-list-items node file)
+  (if (not (bsfrg-node-list? node))
+      (bsfrg-macro-fail "syntax-rules form must be a list" node file)
+      (let ((data (bsfrg-node-data node)))
+        (if (null? (cdr data))
+            (car data)
+            (bsfrg-macro-fail "syntax-rules form must be a proper list" node file)))))
+
+(define (bsfrg-macro-symbol-items items file)
+  (cond
+    ((null? items) nil)
+    ((not (and (bsfrg-node-atom? (car items))
+               (symbol? (bsfrg-node-data (car items)))))
+     (bsfrg-macro-fail "syntax-rules literal must be a symbol" (car items) file))
+    (else
+     (cons (bsfrg-node-data (car items))
+           (bsfrg-macro-symbol-items (cdr items) file)))))
+
+(define (bsfrg-macro-parse-rules rule-nodes file)
+  (if (null? rule-nodes)
+      nil
+      (let ((rule-node (car rule-nodes)))
+        (let ((items (bsfrg-macro-node-list-items rule-node file)))
+          (if (not (= (length items) 2))
+              (bsfrg-macro-fail "syntax-rules rule must be (pattern template)"
+                             rule-node file)
+              (cons (list (bsfrg->datum (car items))
+                          (bsfrg->datum (nth 1 items)))
+                    (bsfrg-macro-parse-rules (cdr rule-nodes) file)))))))
+
+(define bsfrg-macro-reserved-symbols
+  (list 'quote 'quasiquote 'unquote 'unquote-splicing
+        'lambda 'if 'begin 'define 'define-persistent
+        'define-macro 'defmacro 'define-syntax 'define-module
+        'set! 'let 'let* 'letrec 'letrec* 'cond 'and 'or
+        'when 'unless 'else 'do 'case
+        'let-values 'let-destructure 'assert 'assert-equal
+        'guard 'restart-case 'syntax-rules
+        '... '_))
+
+(define bsfrg-macro-known-names nil)
+
+(define (bsfrg-macro-reserved-symbol? symbol reserved)
+  (or (bsfrg-macro-member? symbol bsfrg-macro-reserved-symbols)
+      (bsfrg-macro-member? symbol reserved)))
+
+(define (bsfrg-macro-param-list-names params)
+  (cond
+    ((null? params) nil)
+    ((symbol? params)
+     (if (or (equal? params '&rest) (equal? params '&optional)
+             (equal? params '...))
+         nil
+         (list params)))
+    ((pair? params)
+     (let ((head (car params)))
+       (cond
+         ((symbol? head)
+          (if (or (equal? head '&rest) (equal? head '&optional)
+                  (equal? head '...))
+              (bsfrg-macro-param-list-names (cdr params))
+              (cons head (bsfrg-macro-param-list-names (cdr params)))))
+         ((pair? head)
+          (append (bsfrg-macro-param-list-names head)
+                  (bsfrg-macro-param-list-names (cdr params))))
+         (else (bsfrg-macro-param-list-names (cdr params))))))
+    (else nil)))
+
+(define (bsfrg-macro-template-free-list forms vars literals bound reserved acc)
+  (cond
+    ((null? forms) acc)
+    ((pair? forms)
+     (bsfrg-macro-template-free-list
+       (cdr forms) vars literals bound reserved
+       (bsfrg-macro-template-free
+         (car forms) vars literals bound reserved acc)))
+    (else
+     (bsfrg-macro-template-free
+       forms vars literals bound reserved acc))))
+
+(define (bsfrg-macro-binding-names bindings)
+  (cond
+    ((null? bindings) nil)
+    ((not (pair? bindings)) nil)
+    (else
+     (let ((binding (car bindings)))
+       (if (and (pair? binding) (symbol? (car binding)))
+           (cons (car binding) (bsfrg-macro-binding-names (cdr bindings)))
+           (bsfrg-macro-binding-names (cdr bindings)))))))
+
+(define (bsfrg-macro-let-inits-free bindings bound vars literals reserved acc)
+  (cond
+    ((null? bindings) acc)
+    ((not (pair? bindings)) acc)
+    (else
+     (let ((binding (car bindings)))
+       (let ((acc2
+               (if (and (pair? binding) (pair? (cdr binding)))
+                   (bsfrg-macro-template-free
+                     (nth 1 binding) vars literals bound reserved acc)
+                   acc)))
+         (bsfrg-macro-let-inits-free
+           (cdr bindings) bound vars literals reserved acc2))))))
+
+(define (bsfrg-macro-let*-free bindings vars literals bound reserved acc)
+  (if (or (null? bindings) (not (pair? bindings)))
+      (list acc bound)
+      (let ((binding (car bindings)))
+        (if (and (pair? binding) (pair? (cdr binding)))
+            (let* ((acc2
+                     (bsfrg-macro-template-free
+                       (nth 1 binding) vars literals bound reserved acc))
+                   (bound2
+                     (if (symbol? (car binding))
+                         (cons (car binding) bound)
+                         bound)))
+              (bsfrg-macro-let*-free
+                (cdr bindings) vars literals bound2 reserved acc2))
+            (bsfrg-macro-let*-free
+              (cdr bindings) vars literals bound reserved acc)))))
+
+(define (bsfrg-macro-template-free form vars literals bound reserved acc)
+  (cond
+    ((symbol? form)
+     (if (or (bsfrg-macro-member? form vars)
+             (bsfrg-macro-member? form literals)
+             (bsfrg-macro-member? form bound)
+             (bsfrg-macro-reserved-symbol? form reserved)
+             (equal? form '...)
+             (equal? form '_))
+         acc
+         (if (bsfrg-macro-member? form acc) acc (cons form acc))))
+    ((not (pair? form)) acc)
+    (else
+     (let ((head (car form)))
+       (cond
+         ((and (symbol? head)
+               (or (equal? head 'quote) (equal? head 'quasiquote)))
+          acc)
+         ((and (symbol? head) (equal? head 'lambda)
+               (pair? (cdr form)))
+          (let* ((params (nth 1 form))
+                 (body (cdr (cdr form)))
+                 (bound2 (append (bsfrg-macro-param-list-names params) bound)))
+            (bsfrg-macro-template-free-list
+              body vars literals bound2 reserved acc)))
+         ((and (symbol? head)
+               (or (equal? head 'let) (equal? head 'let*)
+                   (equal? head 'letrec) (equal? head 'letrec*))
+               (pair? (cdr form)))
+          (let ((bindings (nth 1 form))
+                (body (cdr (cdr form))))
+            (cond
+              ((equal? head 'letrec)
+               (let ((names (bsfrg-macro-binding-names bindings)))
+                 (let ((bound2 (append names bound)))
+                   (let ((acc2
+                           (bsfrg-macro-let-inits-free
+                             bindings bound2 vars literals reserved acc)))
+                     (bsfrg-macro-template-free-list
+                       body vars literals bound2 reserved acc2)))))
+              ((equal? head 'let*)
+               (let ((result
+                       (bsfrg-macro-let*-free
+                         bindings vars literals bound reserved acc)))
+                 (bsfrg-macro-template-free-list
+                   body vars literals (nth 1 result) reserved (nth 0 result))))
+              (else
+               (let ((acc2
+                       (bsfrg-macro-let-inits-free
+                         bindings bound vars literals reserved acc)))
+                 (let ((bound2
+                         (append (bsfrg-macro-binding-names bindings) bound)))
+                   (bsfrg-macro-template-free-list
+                     body vars literals bound2 reserved acc2)))))))
+         ((and (symbol? head) (equal? head 'define)
+               (pair? (cdr form)))
+          (let ((target (nth 1 form)))
+            (if (pair? target)
+                (let ((bound2
+                        (cons (car target)
+                          (append (bsfrg-macro-param-list-names (cdr target))
+                                  bound))))
+                  (bsfrg-macro-template-free-list
+                    (cdr (cdr form)) vars literals bound2 reserved acc))
+                (if (pair? (cdr (cdr form)))
+                    (bsfrg-macro-template-free-list
+                      (cdr (cdr form)) vars literals bound reserved acc)
+                    acc))))
+         (else
+          (bsfrg-macro-template-free-list
+            form vars literals bound reserved acc)))))))
+
+(define (bsfrg-macro-collect-rule-free-loop rules literals name reserved acc)
+  (if (null? rules)
+      acc
+      (let* ((rule (car rules))
+             (pattern (nth 0 rule))
+             (template (nth 1 rule))
+             (vars (bsfrg-macro-formals pattern literals))
+             (reserved2 (cons name reserved)))
+        (bsfrg-macro-collect-rule-free-loop
+          (cdr rules) literals name reserved
+          (bsfrg-macro-template-free
+            template vars literals nil reserved2 acc)))))
+
+(define (bsfrg-macro-build-hygiene-loop frees kept)
+  (if (null? frees)
+      (reverse kept)
+      (let* ((symbol (car frees))
+             (alias (gensym "bsfrg_hyg_")))
+        (bsfrg-macro-build-hygiene-loop
+          (cdr frees) (cons (list symbol alias) kept)))))
+
+(define (bsfrg-macro-build-hygiene frees)
+  (bsfrg-macro-build-hygiene-loop frees nil))
+
+(define (bsfrg-macro-parse-definition node items file reserved-names)
+  (if (not (= (length items) 3))
+      (bsfrg-macro-fail "define-syntax expects name and syntax-rules form"
+                     node file)
+      (if (not (and (bsfrg-node-atom? (nth 1 items))
+                    (symbol? (bsfrg-node-data (nth 1 items)))))
+          (bsfrg-macro-fail "define-syntax name must be a symbol" node file)
+          (let* ((name (bsfrg-node-data (nth 1 items)))
+                 (spec-node (nth 2 items))
+                 (spec-items (bsfrg-macro-node-list-items spec-node file)))
+            (if (null? spec-items)
+                (bsfrg-macro-fail "syntax-rules form is empty" spec-node file)
+                (if (not (and (bsfrg-node-atom? (car spec-items))
+                              (symbol? (bsfrg-node-data (car spec-items)))
+                              (equal? (bsfrg-node-data (car spec-items))
+                                      'syntax-rules)))
+                    (bsfrg-macro-fail
+                      "define-syntax currently supports syntax-rules only"
+                      spec-node file)
+                    (if (< (length spec-items) 2)
+                        (bsfrg-macro-fail
+                          "syntax-rules expects a literal list" spec-node file)
+                        (let* ((literals-node (nth 1 spec-items))
+                               (literals (bsfrg-macro-symbol-items
+                                           (bsfrg-macro-node-list-items
+                                             literals-node file)
+                                           file))
+                               (rules (bsfrg-macro-parse-rules
+                                        (cdr (cdr spec-items)) file)))
+                          (if (null? rules)
+                              (bsfrg-macro-fail
+                                "syntax-rules requires at least one rule"
+                                spec-node file)
+                              (let* ((free-symbols
+                                       (bsfrg-macro-collect-rule-free-loop
+                                         rules literals name reserved-names nil))
+                                     (hygiene
+                                       (bsfrg-macro-build-hygiene free-symbols)))
+                                (list 'syntax name literals rules hygiene)))))))))))
+
+(define (bsfrg-macro-top-macro-name node file)
+  (if (bsfrg-node-list? node)
+      (let ((items (bsfrg-macro-node-list-items node file)))
+        (if (and (pair? items)
+                 (pair? (cdr items))
+                 (bsfrg-node-atom? (car items))
+                 (bsfrg-node-atom? (nth 1 items))
+                 (symbol? (bsfrg-node-data (car items)))
+                 (symbol? (bsfrg-node-data (nth 1 items)))
+                 (let ((head (bsfrg-node-data (car items))))
+                   (or (equal? head 'define-syntax)
+                       (equal? head 'define-macro)
+                       (equal? head 'defmacro))))
+            (bsfrg-node-data (nth 1 items))
+            #f))
+      #f))
+
+(define (bsfrg-macro-collect-top-names-loop nodes file names)
+  (if (null? nodes)
+      names
+      (let ((name (bsfrg-macro-top-macro-name (car nodes) file)))
+        (if (and name (not (bsfrg-macro-member? name names)))
+            (bsfrg-macro-collect-top-names-loop
+              (cdr nodes) file (cons name names))
+            (bsfrg-macro-collect-top-names-loop
+              (cdr nodes) file names)))))
+
+(define (bsfrg-macro-collect-top-names nodes file)
+  (bsfrg-macro-collect-top-names-loop nodes file nil))
+
+(define (bsfrg-macro-source-atom datum source)
+  (bsfrg-node 'atom datum
+    (bsfrg-node-start source) (bsfrg-node-end source)
+    (bsfrg-node-line source) (bsfrg-node-column source)
+    (bsfrg-node-end-line source) (bsfrg-node-end-column source)))
+
+(define (bsfrg-macro-source-list items source)
+  (bsfrg-node 'list (cons items nil)
+    (bsfrg-node-start source) (bsfrg-node-end source)
+    (bsfrg-node-line source) (bsfrg-node-column source)
+    (bsfrg-node-end-line source) (bsfrg-node-end-column source)))
+
+(define (bsfrg-macro-alias-definition-node alias original source)
+  (bsfrg-macro-source-list
+    (list (bsfrg-macro-source-atom 'define source)
+          (bsfrg-macro-source-atom alias source)
+          (bsfrg-macro-source-atom original source))
+    source))
+
+(define (bsfrg-macro-hygiene-definition-nodes hygiene source)
+  (if (null? hygiene)
+      nil
+      (cons (bsfrg-macro-alias-definition-node
+              (nth 1 (car hygiene)) (nth 0 (car hygiene)) source)
+            (bsfrg-macro-hygiene-definition-nodes (cdr hygiene) source))))
+
+(define (bsfrg-macro-prepend-forms forms kept-reversed)
+  (if (null? forms)
+      kept-reversed
+      (bsfrg-macro-prepend-forms
+        (cdr forms) (cons (car forms) kept-reversed))))
+
+(define (bsfrg-macro-collect-top-loop nodes file macros kept-reversed reserved-names)
+  (if (null? nodes)
+      (list macros (reverse kept-reversed))
+      (let ((node (car nodes)))
+        (if (and (bsfrg-node-list? node)
+                 (let ((items (bsfrg-macro-node-list-items node file)))
+                   (and (pair? items)
+                        (bsfrg-node-atom? (car items))
+                        (symbol? (bsfrg-node-data (car items)))
+                        (equal? (bsfrg-node-data (car items)) 'define-syntax))))
+            (let* ((items (bsfrg-macro-node-list-items node file))
+                   (definition (bsfrg-macro-parse-definition
+                                 node items file reserved-names))
+                   (name (nth 1 definition))
+                   (hygiene (nth 4 definition))
+                   (alias-nodes
+                     (bsfrg-macro-hygiene-definition-nodes hygiene node)))
+              (if (not (null? (bsfrg-macro-find name macros)))
+                  (bsfrg-macro-fail
+                    (string-append "duplicate macro: "
+                                   (write-to-string name))
+                    node file)
+                  (bsfrg-macro-collect-top-loop
+                    (cdr nodes) file
+                    (append macros (list definition))
+                    (bsfrg-macro-prepend-forms alias-nodes kept-reversed)
+                    reserved-names)))
+            (bsfrg-macro-collect-top-loop
+              (cdr nodes) file macros (cons node kept-reversed)
+              reserved-names)))))
+
+(define (bsfrg-macro-collect-top nodes file)
+  (let ((reserved (bsfrg-macro-collect-top-names nodes file)))
+    (set! bsfrg-macro-known-names reserved)
+    (bsfrg-macro-collect-top-loop nodes file nil nil reserved)))
+
+(define (bsfrg-macro-find name macros)
+  (cond
+    ((null? macros) nil)
+    ((and (equal? (nth 0 (car macros)) 'syntax)
+          (equal? (nth 1 (car macros)) name))
+     (car macros))
+    (else (bsfrg-macro-find name (cdr macros)))))
+
+; ---------------------------------------------------------- pattern matching
+
+(define (bsfrg-macro-formals pattern literals)
+  (cond
+    ((symbol? pattern)
+     (if (or (equal? pattern '_) (equal? pattern '...)
+             (bsfrg-macro-literal? pattern literals))
+         nil
+         (list pattern)))
+    ((pair? pattern)
+     (bsfrg-macro-unique-append
+       (bsfrg-macro-formals (car pattern) literals)
+       (bsfrg-macro-formals (cdr pattern) literals)))
+    (else nil)))
+
+(define (bsfrg-macro-binding-find name bindings)
+  (cond
+    ((null? bindings) nil)
+    ((equal? name (nth 0 (car bindings))) (car bindings))
+    (else (bsfrg-macro-binding-find name (cdr bindings)))))
+
+(define (bsfrg-macro-bind-var name value bindings)
+  (let ((existing (bsfrg-macro-binding-find name bindings)))
+    (if (null? existing)
+        (list (cons (list name value #f) bindings))
+        (if (and (not (nth 2 existing))
+                 (equal? (nth 1 existing) value))
+            (list bindings)
+            #f))))
+
+(define (bsfrg-macro-ellipsis-index items index)
+  (cond
+    ((not (pair? items)) #f)
+    ((and (symbol? (car items)) (equal? (car items) '...))
+     (if (= index 0) #f index))
+    (else (bsfrg-macro-ellipsis-index (cdr items) (+ index 1)))))
+
+(define (bsfrg-macro-match-fixed patterns forms literals bindings)
+  (cond
+    ((null? patterns)
+     (if (null? forms) (list bindings) #f))
+    ((null? forms) #f)
+    (else
+     (let ((matched (bsfrg-macro-match (car patterns) (car forms)
+                                    literals bindings)))
+       (if (not matched)
+           #f
+           (bsfrg-macro-match-fixed (cdr patterns) (cdr forms)
+                                 literals (nth 0 matched)))))))
+
+(define (bsfrg-macro-add-repeat-bindings vars bindings)
+  (cond
+    ((null? vars) bindings)
+    ((not (null? (bsfrg-macro-binding-find (car vars) bindings))) #f)
+    (else
+     (bsfrg-macro-add-repeat-bindings
+       (cdr vars) (cons (list (car vars) nil #t) bindings)))))
+
+(define (bsfrg-macro-update-repeat-binding var value bindings)
+  (cond
+    ((null? bindings) #f)
+    ((equal? var (nth 0 (car bindings)))
+     (cons (list var
+                 (append (nth 1 (car bindings)) (list value))
+                 #t)
+           (cdr bindings)))
+    (else
+     (let ((rest (bsfrg-macro-update-repeat-binding
+                   var value (cdr bindings))))
+       (if (not rest)
+           #f
+           (cons (car bindings) rest))))))
+
+(define (bsfrg-macro-match-repeated pattern forms literals vars bindings)
+  (cond
+    ((null? forms) (list bindings))
+    (else
+     (let ((matched (bsfrg-macro-match pattern (car forms) literals nil)))
+       (if (not matched)
+           #f
+           (let ((local (nth 0 matched)))
+             (let ((updated
+                     (bsfrg-macro-append-repeat-values vars local bindings)))
+               (if (not updated)
+                   #f
+                   (bsfrg-macro-match-repeated
+                     pattern (cdr forms) literals vars updated)))))))))
+
+(define (bsfrg-macro-append-repeat-values vars local bindings)
+  (cond
+    ((null? vars) bindings)
+    (else
+     (let ((local-entry (bsfrg-macro-binding-find (car vars) local)))
+       (if (null? local-entry)
+           #f
+           (let ((updated
+                   (bsfrg-macro-update-repeat-binding
+                     (car vars) (nth 1 local-entry) bindings)))
+             (if (not updated)
+                 #f
+                 (bsfrg-macro-append-repeat-values
+                   (cdr vars) local updated))))))))
+
+(define (bsfrg-macro-match-ellipsis pattern form literals bindings ellipsis)
+  (if (not (bsfrg-macro-proper-list? form))
+      #f
+      (let* ((prefix-count (- ellipsis 1))
+             (prefix-pattern (bsfrg-macro-take pattern prefix-count))
+             (repeated-pattern (nth prefix-count pattern))
+             (suffix-pattern (bsfrg-macro-drop pattern (+ ellipsis 1)))
+             (suffix-count (bsfrg-macro-length suffix-pattern))
+             (form-length (bsfrg-macro-length form)))
+        (if (< form-length (+ prefix-count suffix-count))
+            #f
+            (let* ((prefix-form (bsfrg-macro-take form prefix-count))
+                   (suffix-form (bsfrg-macro-drop form (- form-length suffix-count)))
+                   (repeated-count (- form-length prefix-count suffix-count))
+                   (repeated-form (bsfrg-macro-take
+                                    (bsfrg-macro-drop form prefix-count)
+                                    repeated-count))
+                   (prefix-matched
+                     (bsfrg-macro-match-fixed prefix-pattern prefix-form
+                                           literals bindings)))
+              (if (not prefix-matched)
+                  #f
+                  (let* ((vars (bsfrg-macro-formals repeated-pattern literals))
+                         (with-empty
+                           (bsfrg-macro-add-repeat-bindings
+                             vars (nth 0 prefix-matched))))
+                    (if (not with-empty)
+                        #f
+                        (let ((repeat-matched
+                                (bsfrg-macro-match-repeated
+                                  repeated-pattern repeated-form
+                                  literals vars with-empty)))
+                          (if (not repeat-matched)
+                              #f
+                              (bsfrg-macro-match-fixed
+                                suffix-pattern suffix-form literals
+                                (nth 0 repeat-matched))))))))))))
+
+(define (bsfrg-macro-match pattern form literals bindings)
+  (cond
+    ((symbol? pattern)
+     (cond
+       ((equal? pattern '_) (list bindings))
+       ((equal? pattern '...) #f)
+       ((bsfrg-macro-literal? pattern literals)
+        (if (and (symbol? form) (equal? pattern form))
+            (list bindings)
+            #f))
+       (else (bsfrg-macro-bind-var pattern form bindings))))
+    ((null? pattern)
+     (if (null? form) (list bindings) #f))
+    ((pair? pattern)
+     (if (bsfrg-macro-proper-list? pattern)
+         (let ((ellipsis (bsfrg-macro-ellipsis-index pattern 0)))
+           (if ellipsis
+               (bsfrg-macro-match-ellipsis pattern form literals bindings ellipsis)
+               (bsfrg-macro-match-fixed pattern form literals bindings)))
+         (if (not (pair? form))
+             #f
+             (let ((matched (bsfrg-macro-match (car pattern) (car form)
+                                            literals bindings)))
+               (if (not matched)
+                   #f
+                   (bsfrg-macro-match (cdr pattern) (cdr form)
+                                   literals (nth 0 matched)))))))
+    (else
+     (if (equal? pattern form) (list bindings) #f))))
+
+; ----------------------------------------------------------- template expansion
+
+(define (bsfrg-macro-rename-find name renames)
+  (cond
+    ((null? renames) nil)
+    ((equal? name (nth 0 (car renames))) (nth 1 (car renames)))
+    (else (bsfrg-macro-rename-find name (cdr renames)))))
+
+(define (bsfrg-macro-repeat-vars-in template bindings acc)
+  (cond
+    ((symbol? template)
+     (let ((entry (bsfrg-macro-binding-find template bindings)))
+       (if (and (not (null? entry))
+                (nth 2 entry)
+                (not (bsfrg-macro-member? template acc)))
+           (cons template acc)
+           acc)))
+    ((pair? template)
+     (bsfrg-macro-repeat-vars-in
+       (cdr template) bindings
+       (bsfrg-macro-repeat-vars-in (car template) bindings acc)))
+    (else acc)))
+
+(define (bsfrg-macro-check-repeat-lengths vars bindings expected source file)
+  (cond
+    ((null? vars) #t)
+    (else
+     (let ((entry (bsfrg-macro-binding-find (car vars) bindings)))
+       (if (or (null? entry)
+               (not (nth 2 entry))
+               (not (= (length (nth 1 entry)) expected)))
+           (bsfrg-macro-fail
+             "syntax-rules repeated variables have different lengths"
+             source file)
+           (bsfrg-macro-check-repeat-lengths
+             (cdr vars) bindings expected source file))))))
+
+(define (bsfrg-macro-iteration-bindings bindings vars index)
+  (cond
+    ((null? bindings) nil)
+    (else
+     (let ((entry (car bindings)))
+       (if (and (nth 2 entry)
+                (bsfrg-macro-member? (nth 0 entry) vars))
+           (cons (list (nth 0 entry)
+                       (nth index (nth 1 entry))
+                       #f)
+                 (bsfrg-macro-iteration-bindings
+                   (cdr bindings) vars index))
+           (cons entry
+                 (bsfrg-macro-iteration-bindings
+                   (cdr bindings) vars index)))))))
+
+(define (bsfrg-macro-rename-binder name bindings renames source file)
+  (if (not (symbol? name))
+      (bsfrg-macro-fail "template binder must be a symbol" source file)
+      (let ((entry (bsfrg-macro-binding-find name bindings)))
+        (if (not (null? entry))
+            (if (nth 2 entry)
+                (bsfrg-macro-fail
+                  "repeated pattern variable in binder position" source file)
+                (list (nth 1 entry) renames))
+            (let ((fresh (gensym "bsfrg_macro_")))
+              (list fresh (cons (list name fresh) renames)))))))
+
+(define (bsfrg-macro-instantiate-lambda template bindings renames source file)
+  (let ((params-template (nth 1 template))
+        (body (cdr (cdr template))))
+    (if (symbol? params-template)
+        (let ((params (bsfrg-macro-instantiate
+                        params-template bindings renames source file)))
+          (if (not (bsfrg-macro-proper-list? params))
+              (bsfrg-macro-fail "template lambda parameters must be a list"
+                             source file)
+              (cons 'lambda
+                    (cons params
+                          (bsfrg-macro-instantiate-list-items
+                            body bindings renames source file)))))
+        (if (not (bsfrg-macro-proper-list? params-template))
+            (bsfrg-macro-fail "template lambda parameters must be a list"
+                           source file)
+            (let ((renamed (bsfrg-macro-rename-params
+                             params-template bindings renames source file)))
+              (cons 'lambda
+                    (cons (nth 0 renamed)
+                          (bsfrg-macro-instantiate-list-items
+                            body bindings (nth 1 renamed) source file))))))))
+
+(define (bsfrg-macro-rename-params params bindings renames source file)
+  (bsfrg-macro-rename-params-loop params bindings renames nil source file))
+
+(define (bsfrg-macro-rename-params-loop params bindings renames acc source file)
+  (if (null? params)
+      (list (reverse acc) renames)
+      (let ((renamed (bsfrg-macro-rename-binder
+                       (car params) bindings renames source file)))
+        (bsfrg-macro-rename-params-loop
+          (cdr params) bindings (nth 1 renamed)
+          (cons (nth 0 renamed) acc) source file))))
+
+(define (bsfrg-macro-check-let-binding binding source file)
+  (if (not (bsfrg-macro-proper-list? binding))
+      (bsfrg-macro-fail "template let binding must be a list" source file)
+      (if (not (= (length binding) 2))
+          (bsfrg-macro-fail "template let binding must be (name value)" source file)
+          binding)))
+
+(define (bsfrg-macro-instantiate-let-bindings-loop
+         bindings env-bindings renames outer-renames acc source file kind)
+  (if (null? bindings)
+      (list (reverse acc) renames)
+      (let* ((binding (bsfrg-macro-check-let-binding (car bindings) source file))
+             (name-template (car binding))
+             (value-template (nth 1 binding))
+             (value-renames (if (equal? kind 'let*) renames outer-renames))
+             (value (bsfrg-macro-instantiate
+                      value-template env-bindings value-renames source file))
+             (renamed (bsfrg-macro-rename-binder
+                        name-template env-bindings renames source file)))
+        (bsfrg-macro-instantiate-let-bindings-loop
+          (cdr bindings) env-bindings (nth 1 renamed) outer-renames
+          (cons (list (nth 0 renamed) value) acc) source file kind))))
+
+(define (bsfrg-macro-instantiate-let template bindings renames source file kind)
+  (let ((binding-templates (nth 1 template))
+        (body (cdr (cdr template))))
+    (if (not (bsfrg-macro-proper-list? binding-templates))
+        (bsfrg-macro-fail "template let bindings must be a list" source file)
+        (let ((built
+                (bsfrg-macro-instantiate-let-bindings-loop
+                  binding-templates bindings renames renames nil source file kind)))
+          (cons kind
+                (cons (nth 0 built)
+                      (bsfrg-macro-instantiate-list-items
+                        body bindings (nth 1 built) source file)))))))
+
+(define (bsfrg-macro-letrec-names-loop bindings env-bindings renames acc source file)
+  (if (null? bindings)
+      (list (reverse acc) renames)
+      (let* ((binding (bsfrg-macro-check-let-binding (car bindings) source file))
+             (name-template (car binding))
+             (renamed (bsfrg-macro-rename-binder
+                        name-template env-bindings renames source file)))
+        (bsfrg-macro-letrec-names-loop
+          (cdr bindings) env-bindings (nth 1 renamed)
+          (cons (nth 0 renamed) acc) source file))))
+
+(define (bsfrg-macro-letrec-inits-loop bindings names env-bindings inner-renames
+                                    source file acc)
+  (if (null? bindings)
+      (reverse acc)
+      (let ((binding (bsfrg-macro-check-let-binding (car bindings) source file))
+            (name (car names)))
+        (bsfrg-macro-letrec-inits-loop
+          (cdr bindings) (cdr names) env-bindings inner-renames source file
+          (cons (list name
+                      (bsfrg-macro-instantiate
+                        (nth 1 binding) env-bindings inner-renames source file))
+                acc)))))
+
+(define (bsfrg-macro-instantiate-letrec template bindings renames source file)
+  (let ((binding-templates (nth 1 template))
+        (body (cdr (cdr template))))
+    (if (not (bsfrg-macro-proper-list? binding-templates))
+        (bsfrg-macro-fail "template letrec bindings must be a list" source file)
+        (let* ((named (bsfrg-macro-letrec-names-loop
+                        binding-templates bindings renames nil source file))
+               (inner-renames (nth 1 named))
+               (new-bindings (bsfrg-macro-letrec-inits-loop
+                               binding-templates (nth 0 named)
+                               bindings inner-renames source file nil)))
+          (cons 'letrec
+                (cons new-bindings
+                      (bsfrg-macro-instantiate-list-items
+                        body bindings inner-renames source file)))))))
+
+(define (bsfrg-macro-instantiate template bindings renames source file)
+  (cond
+    ((symbol? template)
+     (let ((entry (bsfrg-macro-binding-find template bindings)))
+       (if (not (null? entry))
+           (if (nth 2 entry)
+               (bsfrg-macro-fail
+                 "syntax-rules repeated variable outside ellipsis"
+                 source file)
+               (nth 1 entry))
+           (let ((renamed (bsfrg-macro-rename-find template renames)))
+             (if (not (null? renamed)) renamed template)))))
+    ((pair? template)
+     (if (bsfrg-macro-proper-list? template)
+         (let ((head (car template)))
+           (cond
+             ((and (symbol? head) (equal? head 'lambda)
+                   (>= (length template) 3))
+              (bsfrg-macro-instantiate-lambda
+                template bindings renames source file))
+             ((and (symbol? head)
+                   (or (equal? head 'let) (equal? head 'let*))
+                   (>= (length template) 3))
+              (bsfrg-macro-instantiate-let
+                template bindings renames source file head))
+             ((and (symbol? head) (equal? head 'letrec)
+                   (>= (length template) 3))
+              (bsfrg-macro-instantiate-letrec
+                template bindings renames source file))
+             (else
+              (bsfrg-macro-instantiate-list-items
+                template bindings renames source file))))
+         (cons (bsfrg-macro-instantiate (car template) bindings renames source file)
+               (bsfrg-macro-instantiate (cdr template) bindings renames source file))))
+    (else template)))
+
+(define (bsfrg-macro-instantiate-repeat-loop
+         item bindings vars renames count index source file)
+  (if (>= index count)
+      nil
+      (let ((b2 (bsfrg-macro-iteration-bindings bindings vars index)))
+        (cons (bsfrg-macro-instantiate item b2 renames source file)
+              (bsfrg-macro-instantiate-repeat-loop
+                item bindings vars renames count (+ index 1) source file)))))
+
+(define (bsfrg-macro-instantiate-list-items items bindings renames source file)
+  (cond
+    ((null? items) nil)
+    ((and (pair? (cdr items))
+          (symbol? (nth 1 items))
+          (equal? (nth 1 items) '...))
+     (let* ((item (car items))
+            (rest (cdr (cdr items)))
+            (vars (bsfrg-macro-repeat-vars-in item bindings nil)))
+       (if (null? vars)
+           (bsfrg-macro-fail
+             "syntax-rules ellipsis template has no repeated variable"
+             source file)
+           (let* ((entry (bsfrg-macro-binding-find (car vars) bindings))
+                  (count (length (nth 1 entry))))
+             (bsfrg-macro-check-repeat-lengths
+               (cdr vars) bindings count source file)
+             (append
+               (bsfrg-macro-instantiate-repeat-loop
+                 item bindings vars renames count 0 source file)
+               (bsfrg-macro-instantiate-list-items
+                 rest bindings renames source file))))))
+    (else
+     (cons (bsfrg-macro-instantiate (car items) bindings renames source file)
+           (bsfrg-macro-instantiate-list-items
+             (cdr items) bindings renames source file)))))
+
+; ------------------------------------------------------------------ entry
+
+(define (bsfrg-macro-expand-datum name node items file)
+  (let ((macro (bsfrg-macro-find name bsfrg-expand-macros)))
+    (if (null? macro)
+        (bsfrg-macro-fail (string-append "unknown macro: "
+                                      (write-to-string name))
+                       node file)
+        (let ((literals (nth 2 macro))
+              (rules (nth 3 macro))
+              (hygiene (nth 4 macro))
+              (input (bsfrg->datum node)))
+          (let ((args (if (pair? input) (cdr input) nil)))
+            (bsfrg-macro-try-rules
+              name rules literals hygiene args node file))))))
+
+(define (bsfrg-macro-try-rules name rules literals hygiene args node file)
+  (if (null? rules)
+      (bsfrg-macro-fail
+        (string-append "no syntax-rules pattern matched "
+                       (write-to-string name))
+        node file)
+      (let* ((rule (car rules))
+             (pattern (nth 0 rule))
+             (template (nth 1 rule))
+             (pattern-args
+               (if (bsfrg-macro-proper-list? pattern) (cdr pattern) #f)))
+        (if (not pattern-args)
+            (bsfrg-macro-try-rules
+              name (cdr rules) literals hygiene args node file)
+            (let ((matched (bsfrg-macro-match
+                             pattern-args args literals nil)))
+              (if (not matched)
+                  (bsfrg-macro-try-rules
+                    name (cdr rules) literals hygiene args node file)
+                  (bsfrg-macro-instantiate
+                    template (nth 0 matched) hygiene node file)))))))

@@ -1,0 +1,87 @@
+; Minimal 2D camera for platformer/level-editor use.
+; A camera is an entity with x/y (top-left world position), zoom, viewport
+; size, and world bounds. Rendering code only needs world-to-screen helpers.
+
+(define (camera2d-max a b) (if (> a b) a b))
+
+(define (camera2d-clamp-range value low high)
+  (if (< value low) low (if (> value high) high value)))
+
+(define (camera2d-create view-w view-h world-w world-h)
+  (let ((cam (entity-create "camera2d")))
+    (entity-set cam "x" 0)
+    (entity-set cam "y" 0)
+    (entity-set cam "zoom" 1)
+    (entity-set cam "view-w" view-w)
+    (entity-set cam "view-h" view-h)
+    (entity-set cam "world-w" world-w)
+    (entity-set cam "world-h" world-h)
+    cam))
+
+(define (camera2d-clamp cam)
+  (let ((zoom (entity-get cam "zoom"))
+        (view-w (/ (entity-get cam "view-w") (entity-get cam "zoom")))
+        (view-h (/ (entity-get cam "view-h") (entity-get cam "zoom"))))
+    (let ((max-x (camera2d-max 0 (- (entity-get cam "world-w") view-w)))
+          (max-y (camera2d-max 0 (- (entity-get cam "world-h") view-h))))
+      (entity-set cam "x"
+        (camera2d-clamp-range (entity-get cam "x") 0 max-x))
+      (entity-set cam "y"
+        (camera2d-clamp-range (entity-get cam "y") 0 max-y))))
+  cam)
+
+(define (camera2d-set-world cam world-w world-h)
+  (entity-set cam "world-w" world-w)
+  (entity-set cam "world-h" world-h)
+  (camera2d-clamp cam))
+
+(define (camera2d-center-on cam cx cy)
+  (let ((view-w (/ (entity-get cam "view-w") (entity-get cam "zoom")))
+        (view-h (/ (entity-get cam "view-h") (entity-get cam "zoom"))))
+    (entity-set cam "x" (- cx (/ view-w 2)))
+    (entity-set cam "y" (- cy (/ view-h 2)))
+    (camera2d-clamp cam)
+    cam))
+
+(define (camera2d-follow cam cx cy dt smoothing)
+  (let ((factor (camera2d-clamp-range (* smoothing dt) 0 1))
+        (view-w (/ (entity-get cam "view-w") (entity-get cam "zoom")))
+        (view-h (/ (entity-get cam "view-h") (entity-get cam "zoom"))))
+    (let ((target-x (- cx (/ view-w 2)))
+          (target-y (- cy (/ view-h 2))))
+      (entity-set cam "x"
+        (+ (entity-get cam "x") (* (- target-x (entity-get cam "x")) factor)))
+      (entity-set cam "y"
+        (+ (entity-get cam "y") (* (- target-y (entity-get cam "y")) factor)))
+      (camera2d-clamp cam)
+      cam)))
+
+(define (camera2d-pan cam dx dy)
+  (entity-set cam "x" (+ (entity-get cam "x") dx))
+  (entity-set cam "y" (+ (entity-get cam "y") dy))
+  (camera2d-clamp cam)
+  cam)
+
+(define (camera2d-world-to-screen cam wx wy)
+  (list (* (- wx (entity-get cam "x")) (entity-get cam "zoom"))
+        (* (- wy (entity-get cam "y")) (entity-get cam "zoom"))))
+
+(define (camera2d-screen-to-world cam sx sy)
+  (list (+ (entity-get cam "x") (/ sx (entity-get cam "zoom")))
+        (+ (entity-get cam "y") (/ sy (entity-get cam "zoom")))))
+
+(define (camera2d-world-rect cam wx wy ww wh)
+  (let ((p (camera2d-world-to-screen cam wx wy)))
+    (list (nth 0 p) (nth 1 p)
+          (* ww (entity-get cam "zoom"))
+          (* wh (entity-get cam "zoom")))))
+
+(define (camera2d-zoom-at cam sx sy new-zoom)
+  (let ((old-zoom (entity-get cam "zoom"))
+        (world (camera2d-screen-to-world cam sx sy)))
+    (let ((zoom (camera2d-clamp-range new-zoom 0.25 4)))
+      (entity-set cam "zoom" zoom)
+      (entity-set cam "x" (- (nth 0 world) (/ sx zoom)))
+      (entity-set cam "y" (- (nth 1 world) (/ sy zoom)))
+      (camera2d-clamp cam)
+      cam)))

@@ -1,0 +1,1413 @@
+; BEAL compiler bsfrg x86-64 machine-code assembler.
+;
+; Assembles the regular subset of GNU as Intel-syntax text emitted by
+; compiler/bluestoneforge/x86_64.beal into section byte lists, labels and fixups.  This is
+; an internal assembler for our generated output, not a general gas clone:
+;   - .intel_syntax noprefix, .text, .data, .section .rodata/.bss
+;   - .globl, .align, .quad, .byte, .skip
+;   - labels (standalone or with inline directive)
+;   - the x86-64 instruction forms used by the bsfrg backend and runtime helpers
+;   - RIP-relative label fixups and rel32 call/jmp/jcc fixups
+;   - full signed/unsigned 64-bit integer literals via high/low 32-bit limbs
+;     (beyond the host/native string->number 2^60-1 fixnum range)
+;   - optional Windows PE mode: `syscall` emits a rel32 call to
+;     `bsfrg_win_syscall` so the same runtime body targets the Win64 shim
+; All instruction encodings use fixed choices (e.g. mod=10 disp32 memory,
+; movabs for 64-bit immediates) so label addresses resolve with fixed widths.
+;
+; Assembler result image shape:
+;   (sections labels fixups)
+; sections: list of (name bytes length) for text/data/rodata/bss (bss bytes nil)
+; labels:   list of (name section offset)
+; fixups:   list of (kind section patch-offset next-offset label addend)
+
+(define (bsfrg-asm-fail message line)
+  (throw 'bsfrg-asm-error (list message line)))
+
+(define bsfrg-asm-current-line 0)
+(define bsfrg-asm-section "text")
+; Section bytes are accumulated as reverse-order byte lists (newest byte at
+; the head) and reversed once in bsfrg-asm-build-image.  This avoids per-byte hex
+; string allocation/conversion on the assembler hot path.
+(define bsfrg-asm-text-bytes nil)
+(define bsfrg-asm-text-len 0)
+(define bsfrg-asm-data-bytes nil)
+(define bsfrg-asm-data-len 0)
+(define bsfrg-asm-rodata-bytes nil)
+(define bsfrg-asm-rodata-len 0)
+(define bsfrg-asm-bss-len 0)
+(define bsfrg-asm-labels nil)
+(define bsfrg-asm-fixups nil)
+(define bsfrg-asm-windows-mode #f)
+
+(define (bsfrg-asm-reset)
+  (set! bsfrg-asm-current-line 0)
+  (set! bsfrg-asm-section "text")
+  (set! bsfrg-asm-text-bytes nil)
+  (set! bsfrg-asm-text-len 0)
+  (set! bsfrg-asm-data-bytes nil)
+  (set! bsfrg-asm-data-len 0)
+  (set! bsfrg-asm-rodata-bytes nil)
+  (set! bsfrg-asm-rodata-len 0)
+  (set! bsfrg-asm-bss-len 0)
+  (set! bsfrg-asm-labels nil)
+  (set! bsfrg-asm-fixups nil))
+
+(define (bsfrg-asm-next-line!)
+  (set! bsfrg-asm-current-line (+ bsfrg-asm-current-line 1)))
+
+; ----------------------------------------------------------------- strings
+
+(define (bsfrg-asm-whitespace-byte? code)
+  (or (= code 32) (= code 9) (= code 10) (= code 13)))
+
+(define (bsfrg-asm-trim-start text start end)
+  (if (and (< start end)
+           (bsfrg-asm-whitespace-byte? (string-byte-code text start)))
+      (bsfrg-asm-trim-start text (+ start 1) end)
+      start))
+
+(define (bsfrg-asm-trim-end text start end)
+  (if (and (< start end)
+           (bsfrg-asm-whitespace-byte? (string-byte-code text (- end 1))))
+      (bsfrg-asm-trim-end text start (- end 1))
+      end))
+
+(define (bsfrg-asm-trim text)
+  (let* ((length (string-byte-length text))
+         (start (bsfrg-asm-trim-start text 0 length))
+         (end (bsfrg-asm-trim-end text start length)))
+    (if (and (= start 0) (= end length))
+        text
+        (string-byte-slice text start end))))
+
+(define (bsfrg-asm-find-byte text code start end)
+  (if (>= start end)
+      #f
+      (if (= (string-byte-code text start) code)
+          start
+          (bsfrg-asm-find-byte text code (+ start 1) end))))
+
+(define (bsfrg-asm-split-whitespace-loop text index end current-start acc)
+  (cond
+    ((>= index end)
+     (let ((last (string-byte-slice text current-start end)))
+       (if (= current-start end) (reverse acc) (reverse (cons last acc)))))
+    ((bsfrg-asm-whitespace-byte? (string-byte-code text index))
+     (if (= current-start index)
+         (bsfrg-asm-split-whitespace-loop text (+ index 1) end (+ index 1) acc)
+         (bsfrg-asm-split-whitespace-loop
+           text (+ index 1) end (+ index 1)
+           (cons (string-byte-slice text current-start index) acc))))
+    (else
+     (bsfrg-asm-split-whitespace-loop text (+ index 1) end current-start acc))))
+
+(define (bsfrg-asm-split-whitespace text)
+  (bsfrg-asm-split-whitespace-loop text 0 (string-byte-length text) 0 nil))
+
+; Split on commas at bracket depth 0.
+(define (bsfrg-asm-split-operands-loop text index end depth current-start acc)
+  (cond
+    ((>= index end)
+     (reverse (cons (bsfrg-asm-trim (string-byte-slice text current-start end)) acc)))
+    (else
+     (let ((code (string-byte-code text index)))
+       (cond
+         ((= code 91)
+          (bsfrg-asm-split-operands-loop text (+ index 1) end (+ depth 1) current-start acc))
+         ((= code 93)
+          (if (> depth 0)
+              (bsfrg-asm-split-operands-loop text (+ index 1) end (- depth 1) current-start acc)
+              (bsfrg-asm-fail "unmatched ] in operand" bsfrg-asm-current-line)))
+         ((and (= code 44) (= depth 0))
+          (bsfrg-asm-split-operands-loop
+            text (+ index 1) end depth (+ index 1)
+            (cons (bsfrg-asm-trim (string-byte-slice text current-start index)) acc)))
+         (else
+          (bsfrg-asm-split-operands-loop text (+ index 1) end depth current-start acc)))))))
+
+(define (bsfrg-asm-split-operands text)
+  (bsfrg-asm-split-operands-loop text 0 (string-byte-length text) 0 0 nil))
+
+(define (bsfrg-asm-split-commas text)
+  (bsfrg-asm-split-commas-loop text 0 (string-byte-length text) 0 nil))
+
+(define (bsfrg-asm-split-commas-loop text index end start acc)
+  (if (>= index end)
+      (reverse (cons (bsfrg-asm-trim (string-byte-slice text start end)) acc))
+      (if (= (string-byte-code text index) 44)
+          (bsfrg-asm-split-commas-loop
+            text (+ index 1) end (+ index 1)
+            (cons (bsfrg-asm-trim (string-byte-slice text start index)) acc))
+          (bsfrg-asm-split-commas-loop text (+ index 1) end start acc))))
+
+(define (bsfrg-asm-prefix? text prefix)
+  (let ((plen (string-byte-length prefix)))
+    (and (>= (string-byte-length text) plen)
+         (equal? (string-byte-slice text 0 plen) prefix))))
+
+(define (bsfrg-asm-strip-prefix text prefix)
+  (if (bsfrg-asm-prefix? text prefix)
+      (string-byte-slice text (string-byte-length prefix) (string-byte-length text))
+      text))
+
+; ------------------------------------------------------------- byte helpers
+
+; Floor division/modulo written so it works both on the host (where / yields a
+; float and floor produces an integer) and natively (where / truncates toward
+; zero and floor is fixnum identity).  d is always positive here.
+(define (bsfrg-asm-floor-div n d)
+  (if (< n 0)
+      (- 0 (floor (/ (+ (- 0 n) d -1) d)))
+      (floor (/ n d))))
+
+(define (bsfrg-asm-mod n d)
+  (- n (* d (bsfrg-asm-floor-div n d))))
+
+(define (bsfrg-asm-le-bytes-loop n count acc)
+  (if (= count 0)
+      (reverse acc)
+      (let ((byte (bsfrg-asm-mod n 256)))
+        (bsfrg-asm-le-bytes-loop
+          (bsfrg-asm-floor-div n 256) (- count 1)
+          (cons byte acc)))))
+
+(define (bsfrg-asm-le-bytes n count)
+  (bsfrg-asm-le-bytes-loop n count nil))
+
+; 64-bit integer literal representation.  Tokens with <=15 bytes use host
+; string->number (exact in both interpreter doubles and native fixnums); longer
+; decimal literals are parsed into high/low 32-bit limbs so the assembler can
+; encode full signed/unsigned 64-bit immediates beyond the 2^60-1 fixnum limit
+; without overflowing on either the host or native runtime.
+(define (bsfrg-asm-wide-int? value)
+  (and (pair? value) (equal? (car value) 'bsfrg-asm-i64)))
+
+(define (bsfrg-asm-parse-int text)
+  (if (<= (string-byte-length text) 15)
+      (string->number text)
+      (bsfrg-asm-parse-int-wide text)))
+
+(define (bsfrg-asm-parse-int-wide text)
+  (let ((len (string-byte-length text)))
+    (let ((c0 (string-byte-code text 0)))
+      (cond
+        ((and (= c0 45) (> len 1))
+         (bsfrg-asm-parse-int-digits text 1 len #t 0 0))
+        ((and (= c0 43) (> len 1))
+         (bsfrg-asm-parse-int-digits text 1 len #f 0 0))
+        ((and (>= c0 48) (<= c0 57))
+         (bsfrg-asm-parse-int-digits text 0 len #f 0 0))
+        (else #f)))))
+
+(define (bsfrg-asm-parse-int-digits text index end negative? high low)
+  (if (>= index end)
+      (bsfrg-asm-finish-int high low negative?)
+      (let ((code (string-byte-code text index)))
+        (if (and (>= code 48) (<= code 57))
+            (let* ((digit (- code 48))
+                   (low-full (+ (* low 10) digit))
+                   (carry (floor (/ low-full 4294967296)))
+                   (new-low (- low-full (* carry 4294967296)))
+                   (new-high (+ (* high 10) carry)))
+              (if (>= new-high 4294967296)
+                  (bsfrg-asm-fail "integer literal out of range"
+                               bsfrg-asm-current-line)
+                  (bsfrg-asm-parse-int-digits
+                    text (+ index 1) end negative? new-high new-low)))
+            #f))))
+
+(define (bsfrg-asm-finish-int high low negative?)
+  (if negative?
+      (if (or (> high 2147483648)
+              (and (= high 2147483648) (> low 0)))
+          (bsfrg-asm-fail "integer literal out of range" bsfrg-asm-current-line)
+          (if (and (= high 0) (= low 0))
+              0
+              (if (= low 0)
+                  (list 'bsfrg-asm-i64 (- 4294967296 high) 0)
+                  (list 'bsfrg-asm-i64 (- 4294967295 high)
+                        (- 4294967296 low)))))
+      (if (= high 0)
+          low
+          (list 'bsfrg-asm-i64 high low))))
+
+(define (bsfrg-asm-int-bytes64 value)
+  (if (bsfrg-asm-wide-int? value)
+      (append (bsfrg-asm-le-bytes (nth 2 value) 4)
+              (bsfrg-asm-le-bytes (nth 1 value) 4))
+      (bsfrg-asm-le-bytes value 8)))
+
+(define (bsfrg-asm-zero-list count)
+  (if (<= count 0)
+      nil
+      (cons 0 (bsfrg-asm-zero-list (- count 1)))))
+
+(define (bsfrg-asm-check-imm-range value low high message)
+  (if (bsfrg-asm-wide-int? value)
+      (bsfrg-asm-fail message bsfrg-asm-current-line)
+      (if (or (< value low) (> value high))
+          (bsfrg-asm-fail message bsfrg-asm-current-line))))
+
+(define (bsfrg-asm-low3 code)
+  (if (>= code 8) (- code 8) code))
+
+(define (bsfrg-asm-ext code)
+  (>= code 8))
+
+; ---------------------------------------------------------- section state
+
+(define (bsfrg-asm-current-length)
+  (cond
+    ((equal? bsfrg-asm-section "text") bsfrg-asm-text-len)
+    ((equal? bsfrg-asm-section "data") bsfrg-asm-data-len)
+    ((equal? bsfrg-asm-section "rodata") bsfrg-asm-rodata-len)
+    ((equal? bsfrg-asm-section "bss") bsfrg-asm-bss-len)
+    (else (bsfrg-asm-fail "unknown assembler section" bsfrg-asm-current-line))))
+
+(define (bsfrg-asm-rev-append-bytes bytes acc)
+  (if (null? bytes)
+      acc
+      (bsfrg-asm-rev-append-bytes (cdr bytes) (cons (car bytes) acc))))
+
+(define (bsfrg-asm-emit-bytes bytes)
+  (let ((count (length bytes)))
+    (cond
+      ((equal? bsfrg-asm-section "text")
+       (set! bsfrg-asm-text-bytes
+             (bsfrg-asm-rev-append-bytes bytes bsfrg-asm-text-bytes))
+       (set! bsfrg-asm-text-len (+ bsfrg-asm-text-len count)))
+      ((equal? bsfrg-asm-section "data")
+       (set! bsfrg-asm-data-bytes
+             (bsfrg-asm-rev-append-bytes bytes bsfrg-asm-data-bytes))
+       (set! bsfrg-asm-data-len (+ bsfrg-asm-data-len count)))
+      ((equal? bsfrg-asm-section "rodata")
+       (set! bsfrg-asm-rodata-bytes
+             (bsfrg-asm-rev-append-bytes bytes bsfrg-asm-rodata-bytes))
+       (set! bsfrg-asm-rodata-len (+ bsfrg-asm-rodata-len count)))
+      ((equal? bsfrg-asm-section "bss")
+       (bsfrg-asm-fail "cannot emit bytes into bss" bsfrg-asm-current-line))
+      (else (bsfrg-asm-fail "unknown assembler section" bsfrg-asm-current-line)))))
+
+(define (bsfrg-asm-emit-u8 value)
+  (if (bsfrg-asm-wide-int? value)
+      (bsfrg-asm-fail "byte value out of range" bsfrg-asm-current-line)
+      (bsfrg-asm-emit-bytes (list (bsfrg-asm-mod value 256)))))
+
+(define (bsfrg-asm-emit-u32 value)
+  (if (bsfrg-asm-wide-int? value)
+      (bsfrg-asm-fail "imm32 value out of range" bsfrg-asm-current-line)
+      (bsfrg-asm-emit-bytes (bsfrg-asm-le-bytes value 4))))
+
+(define (bsfrg-asm-emit-u64 value)
+  (bsfrg-asm-emit-bytes (bsfrg-asm-int-bytes64 value)))
+
+(define (bsfrg-asm-add-label name)
+  (set! bsfrg-asm-labels
+        (cons (list name bsfrg-asm-section (bsfrg-asm-current-length))
+              bsfrg-asm-labels)))
+
+(define (bsfrg-asm-label-find name)
+  (bsfrg-asm-label-find-loop name bsfrg-asm-labels))
+
+(define (bsfrg-asm-label-find-loop name labels)
+  (cond
+    ((null? labels) nil)
+    ((equal? name (nth 0 (car labels))) (car labels))
+    (else (bsfrg-asm-label-find-loop name (cdr labels)))))
+
+(define (bsfrg-asm-add-fixup kind section patch next label addend)
+  (set! bsfrg-asm-fixups
+        (cons (list kind section patch next label addend)
+              bsfrg-asm-fixups)))
+
+(define (bsfrg-asm-finish-rip-fixup mem)
+  (if (bsfrg-asm-mem-rip? mem)
+      (if (not (null? bsfrg-asm-fixups))
+          (let ((fixup (car bsfrg-asm-fixups)))
+            (if (equal? (nth 0 fixup) "rip32")
+                (set! bsfrg-asm-fixups
+                      (cons (list (nth 0 fixup) (nth 1 fixup) (nth 2 fixup)
+                                  (bsfrg-asm-current-length)
+                                  (nth 4 fixup) (nth 5 fixup))
+                            (cdr bsfrg-asm-fixups))))))))
+
+(define (bsfrg-asm-emit-rel32 label)
+  (let* ((section bsfrg-asm-section)
+         (patch (bsfrg-asm-current-length)))
+    (bsfrg-asm-emit-bytes (list 0 0 0 0))
+    (bsfrg-asm-add-fixup "rel32" section patch (+ patch 4) label 0)))
+
+(define (bsfrg-asm-emit-rip32 label addend)
+  (let* ((section bsfrg-asm-section)
+         (patch (bsfrg-asm-current-length)))
+    (bsfrg-asm-emit-bytes (list 0 0 0 0))
+    (bsfrg-asm-add-fixup "rip32" section patch (+ patch 4) label addend)))
+
+; Absolute 64-bit data pointer relocation used by .quad <label>.
+(define (bsfrg-asm-emit-abs64 label addend)
+  (let* ((section bsfrg-asm-section)
+         (patch (bsfrg-asm-current-length)))
+    (bsfrg-asm-emit-bytes (bsfrg-asm-int-bytes64 0))
+    (bsfrg-asm-add-fixup "abs64" section patch (+ patch 8) label addend)))
+
+(define (bsfrg-asm-align amount)
+  (let* ((offset (bsfrg-asm-current-length))
+         (remainder (bsfrg-asm-mod offset amount))
+         (pad (if (= remainder 0) 0 (- amount remainder))))
+    (if (> pad 0)
+        (if (equal? bsfrg-asm-section "bss")
+            (set! bsfrg-asm-bss-len (+ bsfrg-asm-bss-len pad))
+            (bsfrg-asm-emit-bytes (bsfrg-asm-zero-list pad))))))
+
+(define (bsfrg-asm-skip amount)
+  (if (equal? bsfrg-asm-section "bss")
+      (set! bsfrg-asm-bss-len (+ bsfrg-asm-bss-len amount))
+      (bsfrg-asm-emit-bytes (bsfrg-asm-zero-list amount))))
+
+; ------------------------------------------------------------- registers
+
+(define bsfrg-asm-register-table
+  (list
+    (list "rax" 64 0) (list "rcx" 64 1) (list "rdx" 64 2) (list "rbx" 64 3)
+    (list "rsp" 64 4) (list "rbp" 64 5) (list "rsi" 64 6) (list "rdi" 64 7)
+    (list "r8" 64 8) (list "r9" 64 9) (list "r10" 64 10) (list "r11" 64 11)
+    (list "r12" 64 12) (list "r13" 64 13) (list "r14" 64 14) (list "r15" 64 15)
+    (list "eax" 32 0) (list "ecx" 32 1) (list "edx" 32 2) (list "ebx" 32 3)
+    (list "esp" 32 4) (list "ebp" 32 5) (list "esi" 32 6) (list "edi" 32 7)
+    (list "r8d" 32 8) (list "r9d" 32 9) (list "r10d" 32 10) (list "r11d" 32 11)
+    (list "r12d" 32 12) (list "r13d" 32 13) (list "r14d" 32 14) (list "r15d" 32 15)
+    (list "al" 8 0) (list "cl" 8 1) (list "dl" 8 2) (list "bl" 8 3)
+    (list "spl" 8 4) (list "bpl" 8 5) (list "sil" 8 6) (list "dil" 8 7)
+    (list "r8b" 8 8) (list "r9b" 8 9) (list "r10b" 8 10) (list "r11b" 8 11)
+    (list "r12b" 8 12) (list "r13b" 8 13) (list "r14b" 8 14) (list "r15b" 8 15)))
+
+(define (bsfrg-asm-reg-value ctx code width name)
+  (list 'reg width code name))
+
+; Register names are decoded directly from length/first-byte patterns instead
+; of scanning the 64-entry register table per operand.  This is a hot path in
+; the stage-1 assembler image (tens of thousands of operands).
+(define (bsfrg-asm-register-lookup name)
+  (let ((len (string-byte-length name)))
+    (cond
+      ((= len 0) #f)
+      ((= (string-byte-code name 0) 114) ; r...
+       (cond
+         ((= len 2)
+          (let ((c1 (string-byte-code name 1)))
+            (cond ((= c1 56) (bsfrg-asm-reg-value 'r 8 64 name)) ; r8
+                  ((= c1 57) (bsfrg-asm-reg-value 'r 9 64 name)) ; r9
+                  (else #f))))
+         ((= len 3)
+          (let ((c1 (string-byte-code name 1))
+                (c2 (string-byte-code name 2)))
+            (cond
+              ((and (= c1 97) (= c2 120)) (bsfrg-asm-reg-value 'r 0 64 name)) ; rax
+              ((and (= c1 99) (= c2 120)) (bsfrg-asm-reg-value 'r 1 64 name)) ; rcx
+              ((and (= c1 100) (= c2 120)) (bsfrg-asm-reg-value 'r 2 64 name)) ; rdx
+              ((and (= c1 98) (= c2 120)) (bsfrg-asm-reg-value 'r 3 64 name)) ; rbx
+              ((and (= c1 115) (= c2 112)) (bsfrg-asm-reg-value 'r 4 64 name)) ; rsp
+              ((and (= c1 98) (= c2 112)) (bsfrg-asm-reg-value 'r 5 64 name)) ; rbp
+              ((and (= c1 115) (= c2 105)) (bsfrg-asm-reg-value 'r 6 64 name)) ; rsi
+              ((and (= c1 100) (= c2 105)) (bsfrg-asm-reg-value 'r 7 64 name)) ; rdi
+              ((and (= c1 49) (>= c2 48) (<= c2 53))
+               (bsfrg-asm-reg-value 'r (+ 10 (- c2 48)) 64 name)) ; r10..r15
+              ((and (= c1 56) (= c2 100)) (bsfrg-asm-reg-value 'r 8 32 name)) ; r8d
+              ((and (= c1 57) (= c2 100)) (bsfrg-asm-reg-value 'r 9 32 name)) ; r9d
+              ((and (= c1 56) (= c2 98)) (bsfrg-asm-reg-value 'r 8 8 name)) ; r8b
+              ((and (= c1 57) (= c2 98)) (bsfrg-asm-reg-value 'r 9 8 name)) ; r9b
+              (else #f))))
+         ((= len 4)
+          (let ((c1 (string-byte-code name 1))
+                (c2 (string-byte-code name 2))
+                (c3 (string-byte-code name 3)))
+            (if (and (= c1 49) (>= c2 48) (<= c2 53))
+                (let ((code (+ 10 (- c2 48))))
+                  (cond ((= c3 100) (bsfrg-asm-reg-value 'r code 32 name))
+                        ((= c3 98) (bsfrg-asm-reg-value 'r code 8 name))
+                        (else #f)))
+                #f)))
+         (else #f)))
+      ((= (string-byte-code name 0) 101) ; e...
+       (if (not (= len 3))
+           #f
+           (let ((c1 (string-byte-code name 1))
+                 (c2 (string-byte-code name 2)))
+             (cond
+               ((= c2 120) ; ...x: eax/ecx/edx/ebx
+                (cond ((= c1 97) (bsfrg-asm-reg-value 'e 0 32 name))
+                      ((= c1 99) (bsfrg-asm-reg-value 'e 1 32 name))
+                      ((= c1 100) (bsfrg-asm-reg-value 'e 2 32 name))
+                      ((= c1 98) (bsfrg-asm-reg-value 'e 3 32 name))
+                      (else #f)))
+               ((= c2 112) ; ...p: esp/ebp
+                (cond ((= c1 115) (bsfrg-asm-reg-value 'e 4 32 name))
+                      ((= c1 98) (bsfrg-asm-reg-value 'e 5 32 name))
+                      (else #f)))
+               ((= c2 105) ; ...i: esi/edi
+                (cond ((= c1 115) (bsfrg-asm-reg-value 'e 6 32 name))
+                      ((= c1 100) (bsfrg-asm-reg-value 'e 7 32 name))
+                      (else #f)))
+               (else #f)))))
+      ((= (string-byte-code name 0) 97) ; a...
+       (if (and (= len 2) (= (string-byte-code name 1) 108))
+           (bsfrg-asm-reg-value 'a 0 8 name) ; al
+           #f))
+      ((= (string-byte-code name 0) 98) ; b...
+       (cond
+         ((and (= len 2) (= (string-byte-code name 1) 108))
+          (bsfrg-asm-reg-value 'b 3 8 name)) ; bl
+         ((and (= len 3) (= (string-byte-code name 1) 112)
+               (= (string-byte-code name 2) 108))
+          (bsfrg-asm-reg-value 'b 5 8 name)) ; bpl
+         (else #f)))
+      ((= (string-byte-code name 0) 99) ; c...
+       (if (and (= len 2) (= (string-byte-code name 1) 108))
+           (bsfrg-asm-reg-value 'c 1 8 name) ; cl
+           #f))
+      ((= (string-byte-code name 0) 100) ; d...
+       (cond
+         ((and (= len 2) (= (string-byte-code name 1) 108))
+          (bsfrg-asm-reg-value 'd 2 8 name)) ; dl
+         ((and (= len 3) (= (string-byte-code name 1) 105)
+               (= (string-byte-code name 2) 108))
+          (bsfrg-asm-reg-value 'd 7 8 name)) ; dil
+         (else #f)))
+      ((= (string-byte-code name 0) 115) ; s...
+       (cond
+         ((and (= len 3) (= (string-byte-code name 1) 112)
+               (= (string-byte-code name 2) 108))
+          (bsfrg-asm-reg-value 's 4 8 name)) ; spl
+         ((and (= len 3) (= (string-byte-code name 1) 105)
+               (= (string-byte-code name 2) 108))
+          (bsfrg-asm-reg-value 's 6 8 name)) ; sil
+         (else #f)))
+      ((= (string-byte-code name 0) 120) ; xmm0..xmm15
+       (if (and (>= len 4)
+                (= (string-byte-code name 1) 109)
+                (= (string-byte-code name 2) 109))
+           (if (= len 4)
+               (let ((c3 (string-byte-code name 3)))
+                 (if (and (>= c3 48) (<= c3 57))
+                     (bsfrg-asm-reg-value 'xmm (- c3 48) 128 name)
+                     #f))
+               (if (and (= len 5) (= (string-byte-code name 3) 49))
+                   (let ((c4 (string-byte-code name 4)))
+                     (if (and (>= c4 48) (<= c4 53))
+                         (bsfrg-asm-reg-value 'xmm (+ 10 (- c4 48)) 128 name)
+                         #f))
+                   #f))
+           #f))
+      (else #f))))
+
+(define (bsfrg-asm-numeric-start? text)
+  (let ((len (string-byte-length text)))
+    (and (> len 0)
+         (let ((code (string-byte-code text 0)))
+           (or (and (>= code 48) (<= code 57))
+               (= code 45)
+               (= code 43))))))
+
+; ------------------------------------------------------------- operands
+
+(define (bsfrg-asm-operand-kind operand) (car operand))
+
+(define (bsfrg-asm-parse-operand text)
+  (let ((s (bsfrg-asm-trim text)))
+    (let ((len (string-byte-length s)))
+      (cond
+        ((and (> len 0) (= (string-byte-code s 0) 98)
+              (bsfrg-asm-prefix? s "byte ptr "))
+         (bsfrg-asm-parse-memory-operand
+           (bsfrg-asm-trim (string-byte-slice s 9 len)) "byte"))
+        ((and (> len 0) (= (string-byte-code s 0) 113)
+              (bsfrg-asm-prefix? s "qword ptr "))
+         (bsfrg-asm-parse-memory-operand
+           (bsfrg-asm-trim (string-byte-slice s 10 len)) "qword"))
+        ((and (> len 1)
+              (= (string-byte-code s 0) 91)
+              (= (string-byte-code s (- len 1)) 93))
+         (bsfrg-asm-parse-memory-operand s #f))
+        (else
+         (let ((reg (bsfrg-asm-register-lookup s)))
+           (if reg
+               reg
+               (if (bsfrg-asm-numeric-start? s)
+                   (let ((number (bsfrg-asm-parse-int s)))
+                     (if number
+                         (list 'imm number)
+                         (list 'label s)))
+                   (list 'label s)))))))))
+
+(define (bsfrg-asm-parse-memory-operand bracket-text size)
+  (if (or (= (string-byte-length bracket-text) 0)
+          (not (= (string-byte-code bracket-text 0) 91))
+          (not (= (string-byte-code bracket-text
+                                     (- (string-byte-length bracket-text) 1))
+                  93)))
+      (bsfrg-asm-fail
+        (string-append "malformed memory operand: " bracket-text)
+        bsfrg-asm-current-line)
+      (let ((interior
+              (bsfrg-asm-trim
+                (string-byte-slice
+                  bracket-text 1 (- (string-byte-length bracket-text) 1)))))
+        (bsfrg-asm-parse-memory-terms
+          (bsfrg-asm-split-whitespace interior)
+          size #f #f 1 0 #f #f))))
+
+(define (bsfrg-asm-parse-memory-terms tokens size base index scale disp rip label)
+  (if (null? tokens)
+      (list 'mem size base index scale disp rip label)
+      (let ((token (car tokens))
+            (rest (cdr tokens)))
+        (cond
+          ((equal? token "+")
+           (bsfrg-asm-parse-memory-terms rest size base index scale disp rip label))
+          ((equal? token "-")
+           (if (null? rest)
+               (bsfrg-asm-fail "dangling - in memory operand" bsfrg-asm-current-line)
+               (let ((arg (car rest)))
+                 (if (bsfrg-asm-numeric-start? arg)
+                     (let ((number (bsfrg-asm-parse-int arg)))
+                       (if (and number (not (bsfrg-asm-wide-int? number)))
+                           (bsfrg-asm-parse-memory-terms
+                             (cdr rest) size base index scale
+                             (- disp number) rip label)
+                           (bsfrg-asm-fail "unsupported negative memory term"
+                                        bsfrg-asm-current-line)))
+                     (bsfrg-asm-fail "unsupported negative memory term"
+                                  bsfrg-asm-current-line)))))
+          (else
+           (let* ((star (bsfrg-asm-find-byte token 42 0 (string-byte-length token))))
+             (if star
+                 (let* ((left (bsfrg-asm-trim (string-byte-slice token 0 star)))
+                        (right (bsfrg-asm-trim
+                                 (string-byte-slice token (+ star 1)
+                                                    (string-byte-length token))))
+                        (reg (bsfrg-asm-register-lookup left))
+                        (scale-value
+                          (if (bsfrg-asm-numeric-start? right)
+                              (bsfrg-asm-parse-int right)
+                              #f)))
+                   (if (or (not reg) (not scale-value)
+                           (bsfrg-asm-wide-int? scale-value) index)
+                       (bsfrg-asm-fail
+                         (string-append "bad scaled index: " token)
+                         bsfrg-asm-current-line)
+                       (bsfrg-asm-parse-memory-terms
+                         rest size base (nth 2 reg) scale-value disp rip label)))
+                 (let ((reg (bsfrg-asm-register-lookup token)))
+                   (cond
+                     (reg
+                      (if (not (= (nth 1 reg) 64))
+                          (bsfrg-asm-fail "memory base/index must be 64-bit register"
+                                       bsfrg-asm-current-line)
+                          (if (not base)
+                              (bsfrg-asm-parse-memory-terms
+                                rest size (nth 2 reg) index scale disp rip label)
+                              (if (not index)
+                                  (bsfrg-asm-parse-memory-terms
+                                    rest size base (nth 2 reg) 1 disp rip label)
+                                  (bsfrg-asm-fail "too many registers in memory operand"
+                                               bsfrg-asm-current-line)))))
+                     ((equal? token "rip")
+                      (if rip
+                          (bsfrg-asm-fail "duplicate rip in memory operand"
+                                       bsfrg-asm-current-line)
+                          (bsfrg-asm-parse-memory-terms
+                            rest size base index scale disp #t label)))
+                     (else
+                      (if (bsfrg-asm-numeric-start? token)
+                         (let ((number (bsfrg-asm-parse-int token)))
+                           (if number
+                               (if (bsfrg-asm-wide-int? number)
+                                   (bsfrg-asm-fail "memory displacement out of range"
+                                                bsfrg-asm-current-line)
+                                   (bsfrg-asm-parse-memory-terms
+                                     rest size base index scale
+                                     (+ disp number) rip label))
+                               (if label
+                                   (bsfrg-asm-fail "multiple labels in memory operand"
+                                                bsfrg-asm-current-line)
+                                   (bsfrg-asm-parse-memory-terms
+                                     rest size base index scale disp rip token))))
+                         (if label
+                             (bsfrg-asm-fail "multiple labels in memory operand"
+                                          bsfrg-asm-current-line)
+                             (bsfrg-asm-parse-memory-terms
+                               rest size base index scale disp rip token)))))))))))))
+
+; ------------------------------------------------------- instruction emit
+
+(define (bsfrg-asm-byte-reg-special? size regfield rm)
+  (and (= size 8)
+       (or (and (>= regfield 4) (< regfield 8))
+           (and (>= rm 4) (< rm 8)))))
+
+(define (bsfrg-asm-emit-rex w r x b force)
+  (let ((bits (+ (if w 8 0) (if r 4 0) (if x 2 0) (if b 1 0))))
+    (if (or (> bits 0) force)
+        (bsfrg-asm-emit-u8 (+ 64 bits)))))
+
+(define (bsfrg-asm-emit-modrm-reg regfield rm)
+  (+ 192 (* 8 (bsfrg-asm-low3 regfield)) (bsfrg-asm-low3 rm)))
+
+(define (bsfrg-asm-scale-bits scale)
+  (cond
+    ((= scale 1) 0)
+    ((= scale 2) 1)
+    ((= scale 4) 2)
+    ((= scale 8) 3)
+    (else (bsfrg-asm-fail "invalid memory scale" bsfrg-asm-current-line))))
+
+(define (bsfrg-asm-mem-base mem) (nth 2 mem))
+(define (bsfrg-asm-mem-index mem) (nth 3 mem))
+(define (bsfrg-asm-mem-scale mem) (nth 4 mem))
+(define (bsfrg-asm-mem-disp mem) (nth 5 mem))
+(define (bsfrg-asm-mem-rip? mem) (nth 6 mem))
+(define (bsfrg-asm-mem-label mem) (nth 7 mem))
+(define (bsfrg-asm-mem-size mem) (nth 1 mem))
+
+(define (bsfrg-asm-mem-b-bit mem)
+  (let ((base (bsfrg-asm-mem-base mem)))
+    (if base (bsfrg-asm-ext base) #f)))
+
+(define (bsfrg-asm-mem-x-bit mem)
+  (let ((index (bsfrg-asm-mem-index mem)))
+    (if index (bsfrg-asm-ext index) #f)))
+
+; Emits ModRM/SIB/disp after the opcode.  Caller must have emitted REX.
+(define (bsfrg-asm-emit-memory mem regfield)
+  (if (bsfrg-asm-mem-rip? mem)
+      (let ((label (bsfrg-asm-mem-label mem)))
+        (if (not label)
+            (bsfrg-asm-fail "rip-relative operand needs label" bsfrg-asm-current-line)
+            (begin
+              (bsfrg-asm-emit-u8
+                (+ (* 8 (bsfrg-asm-low3 regfield)) 5))
+              (bsfrg-asm-emit-rip32 label (bsfrg-asm-mem-disp mem)))))
+      (let* ((base (bsfrg-asm-mem-base mem))
+             (index (bsfrg-asm-mem-index mem))
+             (disp (bsfrg-asm-mem-disp mem)))
+        (if (not base)
+            (bsfrg-asm-fail "memory operand needs base or rip" bsfrg-asm-current-line)
+            (let* ((base-low (bsfrg-asm-low3 base))
+                   (need-sib (or index (= base-low 4)))
+                   (rm (if need-sib 4 base-low)))
+              (bsfrg-asm-emit-u8
+                (+ 128 (* 8 (bsfrg-asm-low3 regfield)) rm))
+              (if need-sib
+                  (let* ((index-low (if index (bsfrg-asm-low3 index) 4))
+                         (scale-bits (if index
+                                         (bsfrg-asm-scale-bits
+                                           (bsfrg-asm-mem-scale mem))
+                                         0)))
+                    (bsfrg-asm-emit-u8
+                      (+ (* scale-bits 64) (* index-low 8) base-low))))
+              (bsfrg-asm-emit-u32 disp))))))
+
+(define (bsfrg-asm-emit-mem-instr opcodes size regfield mem)
+  (bsfrg-asm-emit-rex (= size 64) (bsfrg-asm-ext regfield)
+                   (bsfrg-asm-mem-x-bit mem) (bsfrg-asm-mem-b-bit mem) #f)
+  (bsfrg-asm-emit-bytes opcodes)
+  (bsfrg-asm-emit-memory mem regfield))
+
+(define (bsfrg-asm-emit-reg-reg-instr opcodes size regfield rm)
+  (bsfrg-asm-emit-rex (= size 64) (bsfrg-asm-ext regfield) #f (bsfrg-asm-ext rm)
+                   (bsfrg-asm-byte-reg-special? size regfield rm))
+  (bsfrg-asm-emit-bytes opcodes)
+  (bsfrg-asm-emit-u8 (bsfrg-asm-emit-modrm-reg regfield rm)))
+
+(define (bsfrg-asm-emit-reg-imm-instr opcodes size regfield rm imm-bytes)
+  (bsfrg-asm-emit-rex (= size 64) #f #f (bsfrg-asm-ext rm)
+                   (and (= size 8) (>= rm 4) (< rm 8)))
+  (bsfrg-asm-emit-bytes opcodes)
+  (bsfrg-asm-emit-u8 (+ 192 (* 8 regfield) (bsfrg-asm-low3 rm)))
+  (bsfrg-asm-emit-bytes imm-bytes))
+
+(define (bsfrg-asm-imm-bytes value size)
+  (cond
+    ((= size 8) (list (bsfrg-asm-mod value 256)))
+    ((= size 32) (bsfrg-asm-le-bytes value 4))
+    ((= size 64) (bsfrg-asm-int-bytes64 value))
+    (else (bsfrg-asm-le-bytes value 4))))
+
+; --------------------------------------------------------------- parsing
+
+; Returns #f at end of line, a nonnegative whitespace index, or -(colon+1).
+(define (bsfrg-asm-scan-line-head text index end)
+  (if (>= index end)
+      #f
+      (let ((code (string-byte-code text index)))
+        (cond
+          ((= code 58) (- 0 (+ index 1)))
+          ((bsfrg-asm-whitespace-byte? code) index)
+          (else (bsfrg-asm-scan-line-head text (+ index 1) end))))))
+
+(define (bsfrg-asm-process-lines lines)
+  (if (null? lines)
+      #t
+      (begin
+        (bsfrg-asm-next-line!)
+        (let ((line (bsfrg-asm-trim (car lines))))
+          (if (> (string-byte-length line) 0)
+              (bsfrg-asm-process-line line)))
+        (bsfrg-asm-process-lines (cdr lines)))))
+
+(define (bsfrg-asm-process-line line)
+  (let* ((length (string-byte-length line))
+         (stop (bsfrg-asm-scan-line-head line 0 length)))
+    (cond
+      ((not stop)
+       (if (= (string-byte-code line 0) 46)
+           (bsfrg-asm-process-directive line "")
+           (bsfrg-asm-process-instruction line "")))
+      ((< stop 0)
+       (let* ((colon (- (- 0 stop) 1))
+              (name (bsfrg-asm-trim (string-byte-slice line 0 colon)))
+              (rest (bsfrg-asm-trim
+                      (string-byte-slice line (+ colon 1) length))))
+         (if (= (string-byte-length name) 0)
+             (bsfrg-asm-fail "empty label name" bsfrg-asm-current-line)
+             (bsfrg-asm-add-label name))
+         (if (> (string-byte-length rest) 0)
+             (bsfrg-asm-process-line rest))))
+      (else
+       (let* ((head (string-byte-slice line 0 stop))
+              (operand-text
+                (bsfrg-asm-trim (string-byte-slice line stop length))))
+         (if (= (string-byte-length head) 0)
+             #t
+             (if (= (string-byte-code head 0) 46)
+                 (bsfrg-asm-process-directive head operand-text)
+                 (bsfrg-asm-process-instruction head operand-text))))))))
+
+(define (bsfrg-asm-process-directive head text)
+  (cond
+    ((equal? head ".intel_syntax") #t)
+    ((equal? head ".globl") #t)
+    ((equal? head ".text") (set! bsfrg-asm-section "text"))
+    ((equal? head ".data") (set! bsfrg-asm-section "data"))
+    ((equal? head ".section")
+     (cond
+       ((equal? text ".rodata") (set! bsfrg-asm-section "rodata"))
+       ((equal? text ".bss") (set! bsfrg-asm-section "bss"))
+       ((equal? text ".text") (set! bsfrg-asm-section "text"))
+       ((equal? text ".data") (set! bsfrg-asm-section "data"))
+       (else (bsfrg-asm-fail
+               (string-append "unknown section: " text)
+               bsfrg-asm-current-line))))
+    ((equal? head ".align")
+     (let ((value (bsfrg-asm-parse-int (bsfrg-asm-trim text))))
+       (if (or (not value) (bsfrg-asm-wide-int? value))
+           (bsfrg-asm-fail "bad .align value" bsfrg-asm-current-line)
+           (bsfrg-asm-align value))))
+    ((equal? head ".skip")
+     (let ((value (bsfrg-asm-parse-int (bsfrg-asm-trim text))))
+       (if (or (not value) (bsfrg-asm-wide-int? value))
+           (bsfrg-asm-fail "bad .skip value" bsfrg-asm-current-line)
+           (bsfrg-asm-skip value))))
+    ((equal? head ".quad")
+     (let* ((operand (bsfrg-asm-trim text))
+            (value (bsfrg-asm-parse-int operand)))
+       (cond
+         (value (bsfrg-asm-emit-u64 value))
+         ((or (= (string-byte-length operand) 0)
+              (bsfrg-asm-numeric-start? operand))
+          (bsfrg-asm-fail "bad .quad value" bsfrg-asm-current-line))
+         (else (bsfrg-asm-emit-abs64 operand 0)))))
+    ((equal? head ".byte")
+     (bsfrg-asm-emit-byte-list (bsfrg-asm-split-commas text)))
+    (else
+     (bsfrg-asm-fail (string-append "unknown directive: " head)
+                  bsfrg-asm-current-line))))
+
+(define (bsfrg-asm-emit-byte-list tokens)
+  (if (null? tokens)
+      #t
+      (let ((value (bsfrg-asm-parse-int (car tokens))))
+        (if (or (not value) (bsfrg-asm-wide-int? value))
+            (bsfrg-asm-fail
+              (string-append "bad .byte value: " (car tokens))
+              bsfrg-asm-current-line)
+            (begin
+              (bsfrg-asm-emit-u8 value)
+              (bsfrg-asm-emit-byte-list (cdr tokens)))))))
+
+; ------------------------------------------------------------- instructions
+
+(define (bsfrg-asm-process-instruction mnemonic operand-text)
+  (let ((tokens (if (> (string-byte-length operand-text) 0)
+                    (bsfrg-asm-split-operands operand-text)
+                    nil)))
+    (let ((operands (bsfrg-asm-parse-operands tokens)))
+      (bsfrg-asm-encode-instruction mnemonic operands))))
+
+(define (bsfrg-asm-parse-operands tokens)
+  (if (null? tokens)
+      nil
+      (cons (bsfrg-asm-parse-operand (car tokens))
+            (bsfrg-asm-parse-operands (cdr tokens)))))
+
+(define (bsfrg-asm-op-reg? op) (equal? (car op) 'reg))
+(define (bsfrg-asm-op-mem? op) (equal? (car op) 'mem))
+(define (bsfrg-asm-op-imm? op) (equal? (car op) 'imm))
+(define (bsfrg-asm-op-label? op) (equal? (car op) 'label))
+
+(define (bsfrg-asm-op-size op)
+  (cond
+    ((bsfrg-asm-op-reg? op) (nth 1 op))
+    ((bsfrg-asm-op-mem? op)
+     (let ((size (bsfrg-asm-mem-size op)))
+       (cond ((equal? size "qword") 64)
+             ((equal? size "byte") 8)
+             (else #f))))
+    (else #f)))
+
+(define (bsfrg-asm-op-code op)
+  (if (bsfrg-asm-op-reg? op) (nth 2 op) #f))
+
+(define (bsfrg-asm-require-count operands count mnemonic)
+  (if (not (= (length operands) count))
+      (bsfrg-asm-fail
+        (string-append "instruction arity mismatch: " mnemonic)
+        bsfrg-asm-current-line)))
+
+(define (bsfrg-asm-require-reg op mnemonic)
+  (if (not (bsfrg-asm-op-reg? op))
+      (bsfrg-asm-fail (string-append "expected register for " mnemonic)
+                   bsfrg-asm-current-line)))
+
+(define (bsfrg-asm-encode-instruction mnemonic operands)
+  (cond
+    ((equal? mnemonic "ret") (bsfrg-asm-emit-u8 195))
+    ((equal? mnemonic "leave") (bsfrg-asm-emit-u8 201))
+    ((equal? mnemonic "cqo")
+     (bsfrg-asm-emit-bytes (list 72 153)))
+    ((equal? mnemonic "syscall")
+     (if bsfrg-asm-windows-mode
+         (begin
+           ; Windows PE target: replace Linux syscall with a call to the
+           ; Win32 syscall translation shim emitted by the Windows runtime.
+           (bsfrg-asm-emit-u8 232)
+           (bsfrg-asm-emit-rel32 "bsfrg_win_syscall"))
+         (bsfrg-asm-emit-bytes (list 15 5))))
+    ((equal? mnemonic "push") (bsfrg-asm-encode-push operands))
+    ((equal? mnemonic "pop") (bsfrg-asm-encode-pop operands))
+    ((equal? mnemonic "mov") (bsfrg-asm-encode-mov operands))
+    ((equal? mnemonic "movq") (bsfrg-asm-encode-movq operands))
+    ((equal? mnemonic "movsd") (bsfrg-asm-encode-movsd operands))
+    ((equal? mnemonic "addsd") (bsfrg-asm-encode-xmm-bin operands 242 88))
+    ((equal? mnemonic "subsd") (bsfrg-asm-encode-xmm-bin operands 242 92))
+    ((equal? mnemonic "mulsd") (bsfrg-asm-encode-xmm-bin operands 242 89))
+    ((equal? mnemonic "divsd") (bsfrg-asm-encode-xmm-bin operands 242 94))
+    ((equal? mnemonic "sqrtsd") (bsfrg-asm-encode-xmm-bin operands 242 81))
+    ((equal? mnemonic "ucomisd") (bsfrg-asm-encode-xmm-bin operands 102 46))
+    ((equal? mnemonic "cvtsi2sd") (bsfrg-asm-encode-cvtsi2sd operands))
+    ((equal? mnemonic "cvttsd2si") (bsfrg-asm-encode-cvttsd2si operands))
+    ((equal? mnemonic "movzx") (bsfrg-asm-encode-movzx operands))
+    ((equal? mnemonic "lea") (bsfrg-asm-encode-lea operands))
+    ((equal? mnemonic "add") (bsfrg-asm-encode-arith operands 0))
+    ((equal? mnemonic "or") (bsfrg-asm-encode-arith operands 1))
+    ((equal? mnemonic "sub") (bsfrg-asm-encode-arith operands 5))
+    ((equal? mnemonic "and") (bsfrg-asm-encode-arith operands 4))
+    ((equal? mnemonic "xor") (bsfrg-asm-encode-arith operands 6))
+    ((equal? mnemonic "cmp") (bsfrg-asm-encode-arith operands 7))
+    ((equal? mnemonic "test") (bsfrg-asm-encode-test operands))
+    ((equal? mnemonic "sar") (bsfrg-asm-encode-shift operands 7))
+    ((equal? mnemonic "shl") (bsfrg-asm-encode-shift operands 4))
+    ((equal? mnemonic "shr") (bsfrg-asm-encode-shift operands 5))
+    ((equal? mnemonic "imul") (bsfrg-asm-encode-imul operands))
+    ((equal? mnemonic "idiv") (bsfrg-asm-encode-div operands 7))
+    ((equal? mnemonic "div") (bsfrg-asm-encode-div operands 6))
+    ((equal? mnemonic "not") (bsfrg-asm-encode-unary operands 247 2))
+    ((equal? mnemonic "neg") (bsfrg-asm-encode-unary operands 247 3))
+    ((equal? mnemonic "inc") (bsfrg-asm-encode-unary operands 255 0))
+    ((equal? mnemonic "dec") (bsfrg-asm-encode-unary operands 255 1))
+    ((equal? mnemonic "call") (bsfrg-asm-encode-jump-call operands 2))
+    ((equal? mnemonic "jmp") (bsfrg-asm-encode-jump-call operands 4))
+    ((equal? mnemonic "je") (bsfrg-asm-encode-jcc operands 132))
+    ((equal? mnemonic "jne") (bsfrg-asm-encode-jcc operands 133))
+    ((equal? mnemonic "jb") (bsfrg-asm-encode-jcc operands 130))
+    ((equal? mnemonic "jae") (bsfrg-asm-encode-jcc operands 131))
+    ((equal? mnemonic "jbe") (bsfrg-asm-encode-jcc operands 134))
+    ((equal? mnemonic "ja") (bsfrg-asm-encode-jcc operands 135))
+    ((equal? mnemonic "jp") (bsfrg-asm-encode-jcc operands 138))
+    ((equal? mnemonic "js") (bsfrg-asm-encode-jcc operands 136))
+    ((equal? mnemonic "jl") (bsfrg-asm-encode-jcc operands 140))
+    ((equal? mnemonic "jge") (bsfrg-asm-encode-jcc operands 141))
+    ((equal? mnemonic "jle") (bsfrg-asm-encode-jcc operands 142))
+    ((equal? mnemonic "jg") (bsfrg-asm-encode-jcc operands 143))
+    (else
+     (bsfrg-asm-fail (string-append "unsupported instruction: " mnemonic)
+                  bsfrg-asm-current-line))))
+
+(define (bsfrg-asm-encode-push operands)
+  (bsfrg-asm-require-count operands 1 "push")
+  (bsfrg-asm-require-reg (car operands) "push")
+  (let ((code (bsfrg-asm-op-code (car operands))))
+    (bsfrg-asm-emit-rex #f #f #f (bsfrg-asm-ext code) #f)
+    (bsfrg-asm-emit-u8 (+ 80 (bsfrg-asm-low3 code)))))
+
+(define (bsfrg-asm-encode-pop operands)
+  (bsfrg-asm-require-count operands 1 "pop")
+  (bsfrg-asm-require-reg (car operands) "pop")
+  (let ((code (bsfrg-asm-op-code (car operands))))
+    (bsfrg-asm-emit-rex #f #f #f (bsfrg-asm-ext code) #f)
+    (bsfrg-asm-emit-u8 (+ 88 (bsfrg-asm-low3 code)))))
+
+(define (bsfrg-asm-encode-mov operands)
+  (bsfrg-asm-require-count operands 2 "mov")
+  (let ((a (car operands)) (b (nth 1 operands)))
+    (cond
+      ((and (bsfrg-asm-op-reg? a) (bsfrg-asm-op-imm? b))
+       (let* ((size (bsfrg-asm-op-size a))
+              (code (bsfrg-asm-op-code a))
+              (value (nth 1 b)))
+         (cond
+           ((= size 64)
+            (bsfrg-asm-emit-rex #t #f #f (bsfrg-asm-ext code) #f)
+            (bsfrg-asm-emit-u8 (+ 184 (bsfrg-asm-low3 code)))
+            (bsfrg-asm-emit-bytes (bsfrg-asm-int-bytes64 value)))
+           ((= size 32)
+            (bsfrg-asm-check-imm-range
+              value -2147483648 4294967295 "mov imm32 out of range")
+            (bsfrg-asm-emit-rex #f #f #f (bsfrg-asm-ext code) #f)
+            (bsfrg-asm-emit-u8 (+ 184 (bsfrg-asm-low3 code)))
+            (bsfrg-asm-emit-bytes (bsfrg-asm-le-bytes value 4)))
+           (else
+            (bsfrg-asm-check-imm-range
+              value -128 255 "mov imm8 out of range")
+            (bsfrg-asm-emit-rex #f #f #f (bsfrg-asm-ext code)
+                             (and (>= code 4) (< code 8)))
+            (bsfrg-asm-emit-u8 (+ 176 (bsfrg-asm-low3 code)))
+            (bsfrg-asm-emit-u8 value)))))
+      ((and (bsfrg-asm-op-reg? a) (bsfrg-asm-op-reg? b))
+       (let ((size (bsfrg-asm-op-size a)))
+         (bsfrg-asm-emit-reg-reg-instr
+           (if (= size 8) (list 136) (list 137))
+           size (bsfrg-asm-op-code b) (bsfrg-asm-op-code a))))
+      ((and (bsfrg-asm-op-reg? a) (bsfrg-asm-op-mem? b))
+       (let ((size (bsfrg-asm-op-size a)))
+         (bsfrg-asm-emit-mem-instr
+           (if (= size 8) (list 138) (list 139))
+           size (bsfrg-asm-op-code a) b)))
+      ((and (bsfrg-asm-op-mem? a) (bsfrg-asm-op-reg? b))
+       (let ((size (bsfrg-asm-op-size b)))
+         (bsfrg-asm-emit-mem-instr
+           (if (= size 8) (list 136) (list 137))
+           size (bsfrg-asm-op-code b) a)))
+      ((and (bsfrg-asm-op-mem? a) (bsfrg-asm-op-imm? b))
+       (let ((size (bsfrg-asm-op-size a))
+             (value (nth 1 b)))
+         (if (not size)
+             (bsfrg-asm-fail "mov memory immediate requires size prefix"
+                          bsfrg-asm-current-line)
+             (if (= size 8)
+                 (begin
+                   (bsfrg-asm-check-imm-range
+                     value -128 255 "mov memory imm8 out of range")
+                   (bsfrg-asm-emit-mem-instr (list 198) 8 0 a)
+                   (bsfrg-asm-emit-u8 value)
+                   (bsfrg-asm-finish-rip-fixup a))
+                 (begin
+                   (bsfrg-asm-check-imm-range
+                     value -2147483648 2147483647
+                     "mov memory imm32 out of range")
+                   (bsfrg-asm-emit-mem-instr (list 199) 64 0 a)
+                   (bsfrg-asm-emit-u32 value)
+                   (bsfrg-asm-finish-rip-fixup a))))))
+      (else
+       (bsfrg-asm-fail "unsupported mov operand combination"
+                    bsfrg-asm-current-line)))))
+
+(define (bsfrg-asm-encode-movzx operands)
+  (bsfrg-asm-require-count operands 2 "movzx")
+  (let ((dst (car operands)) (src (nth 1 operands)))
+    (if (not (bsfrg-asm-op-reg? dst))
+        (bsfrg-asm-fail "movzx destination must be register" bsfrg-asm-current-line)
+        (let ((size (bsfrg-asm-op-size dst))
+              (code (bsfrg-asm-op-code dst)))
+          (cond
+            ((bsfrg-asm-op-mem? src)
+             (bsfrg-asm-emit-mem-instr
+               (list 15 182) size code src))
+            ((bsfrg-asm-op-reg? src)
+             (bsfrg-asm-emit-reg-reg-instr
+               (list 15 182) size code (bsfrg-asm-op-code src)))
+            (else
+             (bsfrg-asm-fail "unsupported movzx source" bsfrg-asm-current-line)))))))
+
+(define (bsfrg-asm-encode-lea operands)
+  (bsfrg-asm-require-count operands 2 "lea")
+  (let ((dst (car operands)) (src (nth 1 operands)))
+    (if (not (and (bsfrg-asm-op-reg? dst) (bsfrg-asm-op-mem? src)))
+        (bsfrg-asm-fail "lea expects register, memory" bsfrg-asm-current-line)
+        (bsfrg-asm-emit-mem-instr
+          (list 141) (bsfrg-asm-op-size dst) (bsfrg-asm-op-code dst) src))))
+
+; Explicit opcode selection for add/sub/and/xor/cmp.
+(define (bsfrg-asm-arith-rr-opcode ext size)
+  (cond
+    ((= size 8)
+     (cond ((= ext 0) 0)   ; add
+           ((= ext 1) 8)   ; or
+           ((= ext 4) 32)  ; and
+           ((= ext 5) 40)  ; sub
+           ((= ext 6) 48)  ; xor
+           ((= ext 7) 56)  ; cmp
+           (else (bsfrg-asm-fail "bad arithmetic opcode" bsfrg-asm-current-line))))
+    (else
+     (cond ((= ext 0) 1)   ; add
+           ((= ext 1) 9)   ; or
+           ((= ext 4) 33)  ; and
+           ((= ext 5) 41)  ; sub
+           ((= ext 6) 49)  ; xor
+           ((= ext 7) 57)  ; cmp
+           (else (bsfrg-asm-fail "bad arithmetic opcode" bsfrg-asm-current-line))))))
+
+(define (bsfrg-asm-arith-reg-mem-opcode ext size)
+  (cond
+    ((= size 8)
+     (cond ((= ext 0) 2)   ; add
+           ((= ext 1) 10)  ; or
+           ((= ext 4) 34)  ; and
+           ((= ext 5) 42)  ; sub
+           ((= ext 6) 50)  ; xor
+           ((= ext 7) 58)  ; cmp
+           (else (bsfrg-asm-fail "bad arithmetic opcode" bsfrg-asm-current-line))))
+    (else
+     (cond ((= ext 0) 3)   ; add
+           ((= ext 1) 11)  ; or
+           ((= ext 4) 35)  ; and
+           ((= ext 5) 43)  ; sub
+           ((= ext 6) 51)  ; xor
+           ((= ext 7) 59)  ; cmp
+           (else (bsfrg-asm-fail "bad arithmetic opcode" bsfrg-asm-current-line))))))
+
+(define (bsfrg-asm-encode-arith operands ext)
+  (bsfrg-asm-require-count operands 2 "arithmetic")
+  (let ((a (car operands)) (b (nth 1 operands)))
+    (cond
+      ((and (bsfrg-asm-op-reg? a) (bsfrg-asm-op-reg? b))
+       (let ((size (bsfrg-asm-op-size a)))
+         (bsfrg-asm-emit-reg-reg-instr
+           (list (bsfrg-asm-arith-rr-opcode ext size))
+           size (bsfrg-asm-op-code b) (bsfrg-asm-op-code a))))
+      ((and (bsfrg-asm-op-reg? a) (bsfrg-asm-op-imm? b))
+       (let* ((size (bsfrg-asm-op-size a))
+              (code (bsfrg-asm-op-code a))
+              (value (nth 1 b)))
+         (if (bsfrg-asm-wide-int? value)
+             (bsfrg-asm-fail "arithmetic immediate out of range"
+                          bsfrg-asm-current-line)
+             (if (= size 8)
+                 (bsfrg-asm-emit-reg-imm-instr
+                   (list 128) 8 ext code (list (bsfrg-asm-mod value 256)))
+                 (bsfrg-asm-emit-reg-imm-instr
+                   (list 129) size ext code (bsfrg-asm-le-bytes value 4))))))
+      ((and (bsfrg-asm-op-reg? a) (bsfrg-asm-op-mem? b))
+       (let ((size (bsfrg-asm-op-size a)))
+         (bsfrg-asm-emit-mem-instr
+           (list (bsfrg-asm-arith-reg-mem-opcode ext size))
+           size (bsfrg-asm-op-code a) b)))
+      ((and (bsfrg-asm-op-mem? a) (bsfrg-asm-op-reg? b))
+       (let ((size (bsfrg-asm-op-size b)))
+         (bsfrg-asm-emit-mem-instr
+           (list (bsfrg-asm-arith-rr-opcode ext size))
+           size (bsfrg-asm-op-code b) a)))
+      ((and (bsfrg-asm-op-mem? a) (bsfrg-asm-op-imm? b))
+       (let ((size (bsfrg-asm-op-size a))
+             (value (nth 1 b)))
+         (if (not size)
+             (bsfrg-asm-fail "memory arithmetic immediate requires size prefix"
+                          bsfrg-asm-current-line)
+             (if (bsfrg-asm-wide-int? value)
+                 (bsfrg-asm-fail "arithmetic immediate out of range"
+                              bsfrg-asm-current-line)
+                 (if (= size 8)
+                     (begin
+                       (bsfrg-asm-emit-mem-instr (list 128) 8 ext a)
+                       (bsfrg-asm-emit-u8 value)
+                       (bsfrg-asm-finish-rip-fixup a))
+                     (begin
+                       (bsfrg-asm-emit-mem-instr (list 129) 64 ext a)
+                       (bsfrg-asm-emit-u32 value)
+                       (bsfrg-asm-finish-rip-fixup a)))))))
+      (else
+       (bsfrg-asm-fail "unsupported arithmetic operand combination"
+                    bsfrg-asm-current-line)))))
+
+(define (bsfrg-asm-encode-test operands)
+  (bsfrg-asm-require-count operands 2 "test")
+  (let ((a (car operands)) (b (nth 1 operands)))
+    (cond
+      ((and (bsfrg-asm-op-reg? a) (bsfrg-asm-op-reg? b))
+       (let ((size (bsfrg-asm-op-size a)))
+         (bsfrg-asm-emit-reg-reg-instr
+           (if (= size 8) (list 132) (list 133))
+           size (bsfrg-asm-op-code b) (bsfrg-asm-op-code a))))
+      ((and (bsfrg-asm-op-reg? a) (bsfrg-asm-op-imm? b))
+       (let ((size (bsfrg-asm-op-size a))
+             (code (bsfrg-asm-op-code a))
+             (value (nth 1 b)))
+         (if (bsfrg-asm-wide-int? value)
+             (bsfrg-asm-fail "test immediate out of range" bsfrg-asm-current-line)
+             (begin
+               (bsfrg-asm-emit-rex (= size 64) #f #f (bsfrg-asm-ext code)
+                                (and (= size 8) (>= code 4) (< code 8)))
+               (bsfrg-asm-emit-u8 (if (= size 8) 246 247))
+               (bsfrg-asm-emit-u8 (+ 192 (* 8 0) (bsfrg-asm-low3 code)))
+               (if (= size 8)
+                   (bsfrg-asm-emit-u8 value)
+                   (bsfrg-asm-emit-u32 value))))))
+      ((and (bsfrg-asm-op-reg? a) (bsfrg-asm-op-mem? b))
+       (let ((size (bsfrg-asm-op-size a)))
+         (bsfrg-asm-emit-mem-instr
+           (if (= size 8) (list 132) (list 133))
+           size (bsfrg-asm-op-code a) b)))
+      ((and (bsfrg-asm-op-mem? a) (bsfrg-asm-op-reg? b))
+       (let ((size (bsfrg-asm-op-size b)))
+         (bsfrg-asm-emit-mem-instr
+           (if (= size 8) (list 132) (list 133))
+           size (bsfrg-asm-op-code b) a)))
+      ((and (bsfrg-asm-op-mem? a) (bsfrg-asm-op-imm? b))
+       (let ((size (bsfrg-asm-op-size a))
+             (value (nth 1 b)))
+         (if (not size)
+             (bsfrg-asm-fail "test memory immediate requires size prefix"
+                          bsfrg-asm-current-line)
+             (if (bsfrg-asm-wide-int? value)
+                 (bsfrg-asm-fail "test immediate out of range"
+                              bsfrg-asm-current-line)
+                 (if (= size 8)
+                     (begin
+                       (bsfrg-asm-emit-mem-instr (list 246) 8 0 a)
+                       (bsfrg-asm-emit-u8 value)
+                       (bsfrg-asm-finish-rip-fixup a))
+                     (begin
+                       (bsfrg-asm-emit-mem-instr (list 247) 64 0 a)
+                       (bsfrg-asm-emit-u32 value)
+                       (bsfrg-asm-finish-rip-fixup a)))))))
+      (else
+       (bsfrg-asm-fail "unsupported test operand combination"
+                    bsfrg-asm-current-line)))))
+
+(define (bsfrg-asm-op-xmm? op)
+  (and (bsfrg-asm-op-reg? op) (= (bsfrg-asm-op-size op) 128)))
+
+(define (bsfrg-asm-require-xmm op mnemonic)
+  (if (not (bsfrg-asm-op-xmm? op))
+      (bsfrg-asm-fail (string-append "expected xmm register for " mnemonic)
+                   bsfrg-asm-current-line)))
+
+(define (bsfrg-asm-require-gpr64 op mnemonic)
+  (if (not (and (bsfrg-asm-op-reg? op)
+                (not (bsfrg-asm-op-xmm? op))
+                (= (bsfrg-asm-op-size op) 64)))
+      (bsfrg-asm-fail (string-append "expected 64-bit register for " mnemonic)
+                   bsfrg-asm-current-line)))
+
+(define (bsfrg-asm-encode-movq operands)
+  (bsfrg-asm-require-count operands 2 "movq")
+  (let ((a (car operands)) (b (nth 1 operands)))
+    (cond
+      ((and (bsfrg-asm-op-xmm? a) (bsfrg-asm-op-reg? b))
+       (bsfrg-asm-require-gpr64 b "movq")
+       (bsfrg-asm-emit-u8 102)
+       (bsfrg-asm-emit-rex #t (bsfrg-asm-ext (bsfrg-asm-op-code a)) #f
+                        (bsfrg-asm-ext (bsfrg-asm-op-code b)) #f)
+       (bsfrg-asm-emit-u8 15)
+       (bsfrg-asm-emit-u8 110)
+       (bsfrg-asm-emit-u8 (bsfrg-asm-emit-modrm-reg
+                         (bsfrg-asm-op-code a) (bsfrg-asm-op-code b))))
+      ((and (bsfrg-asm-op-reg? a) (bsfrg-asm-op-xmm? b))
+       (bsfrg-asm-require-gpr64 a "movq")
+       (bsfrg-asm-emit-u8 102)
+       (bsfrg-asm-emit-rex #t (bsfrg-asm-ext (bsfrg-asm-op-code b)) #f
+                        (bsfrg-asm-ext (bsfrg-asm-op-code a)) #f)
+       (bsfrg-asm-emit-u8 15)
+       (bsfrg-asm-emit-u8 126)
+       (bsfrg-asm-emit-u8 (bsfrg-asm-emit-modrm-reg
+                         (bsfrg-asm-op-code b) (bsfrg-asm-op-code a))))
+      (else
+       (bsfrg-asm-fail "unsupported movq operand combination"
+                    bsfrg-asm-current-line)))))
+
+(define (bsfrg-asm-encode-movsd operands)
+  (bsfrg-asm-require-count operands 2 "movsd")
+  (let ((a (car operands)) (b (nth 1 operands)))
+    (bsfrg-asm-require-xmm a "movsd")
+    (bsfrg-asm-require-xmm b "movsd")
+    (bsfrg-asm-emit-u8 242)
+    (bsfrg-asm-emit-rex #f (bsfrg-asm-ext (bsfrg-asm-op-code a)) #f
+                     (bsfrg-asm-ext (bsfrg-asm-op-code b)) #f)
+    (bsfrg-asm-emit-u8 15)
+    (bsfrg-asm-emit-u8 16)
+    (bsfrg-asm-emit-u8 (bsfrg-asm-emit-modrm-reg
+                      (bsfrg-asm-op-code a) (bsfrg-asm-op-code b)))))
+
+(define (bsfrg-asm-encode-xmm-bin operands prefix opcode2)
+  (bsfrg-asm-require-count operands 2 "SSE instruction")
+  (let ((a (car operands)) (b (nth 1 operands)))
+    (bsfrg-asm-require-xmm a "SSE instruction")
+    (bsfrg-asm-require-xmm b "SSE instruction")
+    (bsfrg-asm-emit-u8 prefix)
+    (bsfrg-asm-emit-rex #f (bsfrg-asm-ext (bsfrg-asm-op-code a)) #f
+                     (bsfrg-asm-ext (bsfrg-asm-op-code b)) #f)
+    (bsfrg-asm-emit-u8 15)
+    (bsfrg-asm-emit-u8 opcode2)
+    (bsfrg-asm-emit-u8 (bsfrg-asm-emit-modrm-reg
+                      (bsfrg-asm-op-code a) (bsfrg-asm-op-code b)))))
+
+(define (bsfrg-asm-encode-cvtsi2sd operands)
+  (bsfrg-asm-require-count operands 2 "cvtsi2sd")
+  (let ((dst (car operands)) (src (nth 1 operands)))
+    (bsfrg-asm-require-xmm dst "cvtsi2sd")
+    (bsfrg-asm-require-gpr64 src "cvtsi2sd")
+    (bsfrg-asm-emit-u8 242)
+    (bsfrg-asm-emit-rex #t (bsfrg-asm-ext (bsfrg-asm-op-code dst)) #f
+                     (bsfrg-asm-ext (bsfrg-asm-op-code src)) #f)
+    (bsfrg-asm-emit-u8 15)
+    (bsfrg-asm-emit-u8 42)
+    (bsfrg-asm-emit-u8 (bsfrg-asm-emit-modrm-reg
+                      (bsfrg-asm-op-code dst) (bsfrg-asm-op-code src)))))
+
+(define (bsfrg-asm-encode-cvttsd2si operands)
+  (bsfrg-asm-require-count operands 2 "cvttsd2si")
+  (let ((dst (car operands)) (src (nth 1 operands)))
+    (bsfrg-asm-require-gpr64 dst "cvttsd2si")
+    (bsfrg-asm-require-xmm src "cvttsd2si")
+    (bsfrg-asm-emit-u8 242)
+    (bsfrg-asm-emit-rex #t (bsfrg-asm-ext (bsfrg-asm-op-code dst)) #f
+                     (bsfrg-asm-ext (bsfrg-asm-op-code src)) #f)
+    (bsfrg-asm-emit-u8 15)
+    (bsfrg-asm-emit-u8 44)
+    (bsfrg-asm-emit-u8 (bsfrg-asm-emit-modrm-reg
+                      (bsfrg-asm-op-code dst) (bsfrg-asm-op-code src)))))
+
+(define (bsfrg-asm-encode-shift operands ext)
+  (bsfrg-asm-require-count operands 2 "shift")
+  (let ((dst (car operands)) (amount (nth 1 operands)))
+    (if (not (bsfrg-asm-op-reg? dst))
+        (bsfrg-asm-fail "shift expects register destination"
+                     bsfrg-asm-current-line)
+        (let ((size (bsfrg-asm-op-size dst))
+              (code (bsfrg-asm-op-code dst)))
+          (cond
+            ((and (bsfrg-asm-op-reg? amount)
+                  (= (bsfrg-asm-op-size amount) 8)
+                  (= (bsfrg-asm-op-code amount) 1))
+             (bsfrg-asm-emit-rex (= size 64) #f #f (bsfrg-asm-ext code) #f)
+             (bsfrg-asm-emit-u8 211)
+             (bsfrg-asm-emit-u8 (+ 192 (* 8 ext) (bsfrg-asm-low3 code))))
+            ((bsfrg-asm-op-imm? amount)
+             (let ((value (nth 1 amount)))
+               (if (bsfrg-asm-wide-int? value)
+                   (bsfrg-asm-fail "shift immediate out of range"
+                                bsfrg-asm-current-line)
+                   (begin
+                     (bsfrg-asm-emit-rex (= size 64) #f #f (bsfrg-asm-ext code) #f)
+                     (bsfrg-asm-emit-u8 193)
+                     (bsfrg-asm-emit-u8 (+ 192 (* 8 ext) (bsfrg-asm-low3 code)))
+                     (bsfrg-asm-emit-u8 value)))))
+            (else
+             (bsfrg-asm-fail "shift expects immediate or cl"
+                          bsfrg-asm-current-line)))))))
+
+(define (bsfrg-asm-encode-imul operands)
+  (bsfrg-asm-require-count operands 2 "imul")
+  (let ((dst (car operands)) (src (nth 1 operands)))
+    (if (not (and (bsfrg-asm-op-reg? dst) (bsfrg-asm-op-reg? src)))
+        (bsfrg-asm-fail "imul expects two registers" bsfrg-asm-current-line)
+        (bsfrg-asm-emit-reg-reg-instr
+          (list 15 175)
+          (bsfrg-asm-op-size dst)
+          (bsfrg-asm-op-code dst)
+          (bsfrg-asm-op-code src)))))
+
+(define (bsfrg-asm-encode-div operands ext)
+  (bsfrg-asm-require-count operands 1 "div")
+  (bsfrg-asm-require-reg (car operands) "div")
+  (let* ((op (car operands))
+         (size (bsfrg-asm-op-size op))
+         (code (bsfrg-asm-op-code op)))
+    (bsfrg-asm-emit-rex (= size 64) #f #f (bsfrg-asm-ext code) #f)
+    (bsfrg-asm-emit-u8 247)
+    (bsfrg-asm-emit-u8 (+ 192 (* 8 ext) (bsfrg-asm-low3 code)))))
+
+(define (bsfrg-asm-encode-unary operands opcode ext)
+  (bsfrg-asm-require-count operands 1 "unary")
+  (bsfrg-asm-require-reg (car operands) "unary")
+  (let* ((op (car operands))
+         (size (bsfrg-asm-op-size op))
+         (code (bsfrg-asm-op-code op)))
+    (bsfrg-asm-emit-rex (= size 64) #f #f (bsfrg-asm-ext code) #f)
+    (bsfrg-asm-emit-u8 opcode)
+    (bsfrg-asm-emit-u8 (+ 192 (* 8 ext) (bsfrg-asm-low3 code)))))
+
+(define (bsfrg-asm-encode-jump-call operands ext)
+  (bsfrg-asm-require-count operands 1 "jump/call")
+  (let ((target (car operands)))
+    (cond
+      ((bsfrg-asm-op-label? target)
+       (bsfrg-asm-emit-u8 (if (= ext 4) 233 232))
+       (bsfrg-asm-emit-rel32 (nth 1 target)))
+      ((bsfrg-asm-op-reg? target)
+       (let ((code (bsfrg-asm-op-code target)))
+         (bsfrg-asm-emit-rex #f #f #f (bsfrg-asm-ext code) #f)
+         (bsfrg-asm-emit-u8 255)
+         (bsfrg-asm-emit-u8 (+ 192 (* 8 ext) (bsfrg-asm-low3 code)))))
+      (else
+       (bsfrg-asm-fail "unsupported jump/call target" bsfrg-asm-current-line)))))
+
+(define (bsfrg-asm-encode-jcc operands opcode2)
+  (bsfrg-asm-require-count operands 1 "conditional jump")
+  (let ((target (car operands)))
+    (if (not (bsfrg-asm-op-label? target))
+        (bsfrg-asm-fail "conditional jump target must be label"
+                     bsfrg-asm-current-line)
+        (begin
+          (bsfrg-asm-emit-bytes (list 15 opcode2))
+          (bsfrg-asm-emit-rel32 (nth 1 target))))))
+
+; ------------------------------------------------------------------ public
+
+(define (bsfrg-asm-build-image)
+  (list
+    (list
+      (list "text" (reverse bsfrg-asm-text-bytes) bsfrg-asm-text-len)
+      (list "data" (reverse bsfrg-asm-data-bytes) bsfrg-asm-data-len)
+      (list "rodata" (reverse bsfrg-asm-rodata-bytes) bsfrg-asm-rodata-len)
+      (list "bss" nil bsfrg-asm-bss-len))
+    (reverse bsfrg-asm-labels)
+    (reverse bsfrg-asm-fixups)))
+
+(define (bsfrg-asm-assemble-result-mode text file windows-mode)
+  (bsfrg-asm-reset)
+  (set! bsfrg-asm-windows-mode windows-mode)
+  (let ((caught
+          (catch-result 'bsfrg-asm-error
+            (lambda ()
+              (bsfrg-asm-process-lines (string-split-lines text))
+              (bsfrg-asm-build-image)))))
+    (if (nth 0 caught)
+        (list #t (nth 1 caught))
+        (let ((info (nth 1 caught)))
+          (list #f
+                (nth 0 info)
+                "asm"
+                (if (string? file) file "")
+                (nth 1 info)
+                0
+                0)))))
+
+(define (bsfrg-asm-assemble-result text file)
+  (bsfrg-asm-assemble-result-mode text file #f))
+(define (bsfrg-asm-assemble text file)
+  (let ((result (bsfrg-asm-assemble-result text file)))
+    (if (nth 0 result)
+        (nth 1 result)
+        (error (nth 1 result)))))

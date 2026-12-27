@@ -1,0 +1,138 @@
+; BEAL tests for the pure BEAL Godot TSCN CameraAnimation + .dialogue exporter.
+(load-file "examples/lib/tscn-cutscene-export.beal")
+(load-file "test/test_tmp.beal")
+
+(define (cse-test-check condition message)
+  (if condition #t (error message)))
+
+(define (cse-test-nearly? actual expected tolerance)
+  (< (abs (- actual expected)) tolerance))
+
+(define (cse-test-events-of-type events type)
+  (filter
+    (lambda (event) (equal? (cse-field event "type") type))
+    events))
+
+(define (cse-test-do-events events func)
+  (filter
+    (lambda (event)
+      (and (equal? (cse-field event "type") "do")
+           (equal? (cse-field event "func") func)))
+    events))
+
+(define (cse-test-find-row rows actor min-time max-time min-x max-x)
+  (cond
+    ((null? rows) #f)
+    ((and (equal? (nth 0 (car rows)) actor)
+          (>= (nth 1 (car rows)) min-time)
+          (<= (nth 1 (car rows)) max-time)
+          (>= (nth 2 (car rows)) min-x)
+          (<= (nth 2 (car rows)) max-x))
+     (car rows))
+    (else (cse-test-find-row (cdr rows) actor min-time max-time min-x max-x))))
+
+(define (update dt)
+  ; Animation parsing, transition sampling and key offsets.
+  (cse-build-scene
+    (tscn-convert-file "test/fixtures/tscn/cutscene/scene.tscn"
+                       "res://scene.tscn"))
+  (let* ((anim (cse-animation-lookup "move_cam"))
+         (track (cse-track-by-key anim "Cam" "position")))
+    (cse-test-check anim "move_cam animation missing")
+    (cse-test-check track "Cam:position track missing")
+    (cse-test-check (equal? (cse-field track "transitions") (list 0.5 0 1))
+                    "transition values changed")
+    (let* ((keys (cse-field track "keys"))
+           (first (car keys))
+           (last (car (reverse keys))))
+      (cse-test-check (equal? first (list 0 (list 0 1 0)))
+                      "first key changed")
+      (cse-test-check (equal? last (list 3 (list 4 1 0)))
+                      "last key changed"))
+    (cse-test-check (cse-test-nearly? (nth 0 (cse-sample-track track 1.0)) 1.5 0.0001)
+                    "ease-out transition sample changed")
+    (cse-test-check (cse-test-nearly? (nth 0 (cse-sample-track track 2.5)) 2.0 0.0001)
+                    "hold transition sample changed")
+    (cse-test-check (cse-test-nearly? (nth 0 (cse-sample-track track 3.0)) 4.0 0.0001)
+                    "end sample changed"))
+
+  ; Dialogue labels, conditional skipping, jumps and parsed actions.
+  (let ((labels (cse-parse-dialogue "test/fixtures/tscn/cutscene/scene.dialogue" nil)))
+    (cse-test-check (> (length labels) 0) "dialogue produced no labels")
+    (let* ((start (car labels))
+           (events (nth 1 start)))
+      (cse-test-check (equal? (nth 0 start) "start") "first label changed")
+      (let ((jumps (cse-test-events-of-type events "jump")))
+        (cse-test-check (equal? (map (lambda (ev) (cse-field ev "target")) jumps)
+                                (list "next"))
+                        "conditional branch jump handling changed"))
+      (let ((moves (cse-test-do-events events "move_to_name")))
+        (cse-test-check (> (length moves) 0) "move_to_name missing")
+        (let ((move (car moves)))
+          (cse-test-check (equal? (cse-field move "target") "Marker")
+                          "move target changed")
+          (cse-test-check (equal? (cse-field move "place") "Dest")
+                          "move place changed")
+          (cse-test-check (cse-test-nearly? (cse-field move "seconds") 1.0 0.0001)
+                          "move seconds changed")))
+      (let ((turns (cse-test-do-events events "turn_to_name")))
+        (cse-test-check (> (length turns) 0) "turn_to_name missing")
+        (cse-test-check (equal? (cse-field (car turns) "rotation")
+                                (list 0 90 0))
+                        "turn rotation changed"))))
+
+  ; Export behavior: referenced clip filtering, speech sockets, label ordering.
+  (let* ((res-root "test/fixtures/tscn/cutscene")
+         (dialogue "test/fixtures/tscn/cutscene/scene.dialogue")
+         (out (bfe-test-tmp "cutscene-export.beal"))
+         (out-all (bfe-test-tmp "cutscene-export-all.beal"))
+         (info (cse-export-cutscene
+                 "test/fixtures/tscn/cutscene/scene.tscn"
+                 res-root out dialogue "Test Cutscene" #f))
+         (text (file-read out)))
+    (cse-test-check (= (cse-field info "clips") 1)
+                    "referenced clip count changed")
+    (cse-test-check (= (cse-field info "speech") 3)
+                    "speech event count changed")
+    (cse-test-check (>= (cse-find-substring text "start/move_cam" 0) 0)
+                    "clip shot label missing")
+    (cse-test-check (>= (cse-find-substring text "start/move:Marker" 0) 0)
+                    "move shot label missing")
+    (cse-test-check (>= (cse-find-substring text "start/turn:CamB" 0) 0)
+                    "turn shot label missing")
+    (cse-test-check (< (cse-find-substring text "obsolete" 0) 0)
+                    "unreferenced clip leaked into normal export")
+    (let ((hello (cse-find-substring text "Hello" 0))
+          (second (cse-find-substring text "Second line" 0))
+          (branch (cse-find-substring text "Branch line" 0)))
+      (cse-test-check (and (>= hello 0) (> second hello) (> branch second))
+                      "dialogue label ordering changed"))
+    (let* ((info-all (cse-export-cutscene
+                       "test/fixtures/tscn/cutscene/scene.tscn"
+                       res-root out-all dialogue "Test Cutscene" #t)))
+      (cse-test-check (= (cse-field info-all "clips") 2)
+                      "include-unreferenced clip count changed")
+      (cse-test-check (> (cse-field info-all "duration")
+                         (cse-field info "duration"))
+                      "unreferenced clips did not extend duration")))
+
+  ; Actor teleport/hold key behavior.
+  (let* ((out (bfe-test-tmp "teleport-export.beal"))
+         (info (cse-export-cutscene
+                 "test/fixtures/tscn/cutscene/teleport.tscn"
+                 "test/fixtures/tscn/cutscene" out
+                 "test/fixtures/tscn/cutscene/teleport.dialogue"
+                 "Teleport Cutscene" #f))
+         (data (read-data-file out))
+         (rows (nth 6 data)))
+    (cse-test-check (string? (nth 0 data)) "cutscene data output invalid")
+    (cse-test-check (cse-test-find-row rows "ActorExample" 1.998 2.000 -0.001 0.001)
+                    "hold key before actor teleport missing")
+    (cse-test-check (cse-test-find-row rows "ActorExample" 1.999 2.001 4.999 5.001)
+                    "post-teleport actor key missing")
+    (cse-test-check (= (cse-field info "clips") 2)
+                    "actor teleport clips changed"))
+
+  (print "TSCN cutscene exporter tests passed"))
+
+(define (render) nil)

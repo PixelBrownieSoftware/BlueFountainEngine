@@ -1,0 +1,32 @@
+; tools/extract_glb_nodes.beal
+; Pure BEAL GLB node extractor.
+;
+; Environment variables:
+;   BFE_GLB_INPUT   source .glb path (required)
+;   BFE_GLB_OUT_DIR output directory (required; created if needed)
+;
+; Example:
+;   BFE_GLB_INPUT=buildings.glb BFE_GLB_OUT_DIR=out/ \
+;     ./build/game --headless --ticks 1 tools/extract_glb_nodes.beal
+
+(load-file "examples/lib/glb-tool.beal")
+
+(define (glb-tool-env name)
+  (let ((value (getenv name)))
+    (if (and (string? value) (> (string-byte-length value) 0))
+        value
+        nil)))
+
+(define (update dt)
+  (let ((input (glb-tool-env "BFE_GLB_INPUT"))
+        (out-dir (glb-tool-env "BFE_GLB_OUT_DIR")))
+    (if (not input)
+        (error "extract_glb_nodes: set BFE_GLB_INPUT to a .glb path")
+        (if (not out-dir)
+            (error "extract_glb_nodes: set BFE_GLB_OUT_DIR to an output folder")
+            (begin
+              (glb-extract-all input out-dir)
+              (print "GLB node extraction complete:" out-dir)))))
+  nil)
+
+(define (render) nil)

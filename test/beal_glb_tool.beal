@@ -1,0 +1,72 @@
+; BEAL tests for JSON parsing/serialization and GLB node extraction.
+(load-file "examples/lib/meshgen.beal")
+(load-file "examples/lib/glb-tool.beal")
+(load-file "test/test_tmp.beal")
+
+(define (update dt)
+  ; JSON reader/writer.
+  (let* ((doc (json-parse
+                "{\"a\":1,\"b\":[true,false,null,\"x\\ny\"],\"c\":{\"d\":-2.5}}"))
+         (text (json-stringify doc))
+         (updated (json-object-set doc "a" 9)))
+    (assert-equal (json-get doc "a") 1)
+    (assert-equal (json-array-length (json-get doc "b")) 4)
+    (assert-equal (json-array-get (json-get doc "b") 0) #t)
+    (assert-equal (json-array-get (json-get doc "b") 1) #f)
+    (assert-equal (json-array-get (json-get doc "b") 2) 'null)
+    (assert-equal (json-get (json-get doc "c") "d") -2.5)
+    (assert-equal (json-get updated "a") 9)
+    (assert (>= (glbt-substring-index text "\"a\":1") 0))
+    (assert (>= (glbt-substring-index text "\"d\":-2.5") 0)))
+
+  ; Build a GLB, rename its node, extract it, and reload the result.
+  (let* ((root (bfe-test-tmp-dir))
+         (src (string-append root "/source.glb"))
+         (out-dir (string-append root "/extracted"))
+         (out-file (string-append out-dir "/part_a.glb"))
+         (pixels (list 255 0 0 255  0 255 0 255
+                       0 0 255 255  255 255 255 128))
+         (png (png-encode-rgba 2 2 pixels)))
+    (let ((loaded (mesh-glb-bytes (mesh-box 1 2 3) png)))
+      (file-write-bytes src loaded))
+    (let* ((loaded (glb-load-file src))
+           (doc (nth 0 loaded))
+           (bin (nth 1 loaded))
+           (nodes (json-array-set (json-get doc "nodes") 0
+                    (cons "object"
+                      (list (list "name" "Part A")
+                            (list "mesh" 0)))))
+           (named (json-object-set doc "nodes" nodes)))
+      (assert-equal (json-array-length (json-get named "nodes")) 1)
+      (glb-write-file src named
+        (glb-string-slice-bytes bin 0 (string-byte-length bin)))
+      (glb-extract-all src out-dir)
+      (assert (file-exists? out-file))
+      (let* ((result (glb-load-file out-file))
+             (out-doc (nth 0 result))
+             (out-bin (nth 1 result))
+             (node (json-array-get (json-get out-doc "nodes") 0)))
+        (assert-equal (json-get node "name") "Part A")
+        (assert-equal (json-array-length (json-get out-doc "meshes")) 1)
+        (assert-equal (json-array-length (json-get out-doc "accessors")) 4)
+        (assert-equal (json-array-length (json-get out-doc "bufferViews")) 5)
+        (assert (> (string-byte-length out-bin) 0))
+        (assert-equal (json-get (json-array-get (json-get out-doc "images") 0)
+                                "mimeType")
+                      "image/png")
+        (assert-equal (glb-slug "Part A") "part_a"))))
+
+  (print "GLB tool tests passed"))
+
+(define (glbt-substring-index text needle)
+  (glbt-substring-index-loop text needle 0))
+
+(define (glbt-substring-index-loop text needle index)
+  (let ((n (string-byte-length text))
+        (m (string-byte-length needle)))
+    (cond
+      ((> (+ index m) n) -1)
+      ((equal? (string-byte-slice text index (+ index m)) needle) index)
+      (else (glbt-substring-index-loop text needle (+ index 1))))))
+
+(define (render) nil)

@@ -1,0 +1,25 @@
+; Blue Stone Forge — BEAL compiler bsfrg native CLI program.
+;
+; This is the canonical source entry point for the standalone native compiler.
+; The CMake `bluestone` target bootstraps it into a Linux x86-64 ELF executable;
+; see README.md for the command-line modes.
+
+(load-file "compiler/bluestoneforge/reader.beal")
+(load-file "compiler/bluestoneforge/load.beal")
+(load-file "compiler/bluestoneforge/macro.beal")
+(load-file "compiler/bluestoneforge/expand.beal")
+(load-file "compiler/bluestoneforge/core.beal")
+(load-file "compiler/bluestoneforge/resolve.beal")
+(load-file "compiler/bluestoneforge/ir.beal")
+(load-file "compiler/bluestoneforge/optimize.beal")
+(load-file "compiler/bluestoneforge/closure.beal")
+(load-file "compiler/bluestoneforge/targets.beal")
+(load-file "compiler/bluestoneforge/package.beal")
+(load-file "compiler/bluestoneforge/x86_64.beal")
+(load-file "compiler/bluestoneforge/x86_asm.beal")
+(load-file "compiler/bluestoneforge/elf64.beal")
+(load-file "compiler/bluestoneforge/pe64.beal")
+(load-file "compiler/bluestoneforge/aarch64.beal")
+(load-file "compiler/bluestoneforge/riscv_asm.beal")
+(load-file "compiler/bluestoneforge/riscv64.beal")
+(load-file "compiler/bluestoneforge/cli.beal")

@@ -1,0 +1,7 @@
+(print 42)
+(print (+ 1 2 3))
+(print (* 6 7))
+(print (list 1 2 3))
+(print (equal? (list 1 2) (list 1 2)))
+(print (string-append "a" "b"))
+(define (update dt) nil)

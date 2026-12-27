@@ -1,0 +1,256 @@
+; BEAL compiler bsfrg ANF intermediate representation.
+;
+; Converts resolved core AST into A-normal form: every operator/operand/test/
+; assignment value is atomic, and non-atomic intermediates are explicitly bound
+; with let. Tail calls, if branches and lambda bodies remain in tail positions.
+;
+; IR nodes:
+;   (bsfrg-ir kind data start end start-line start-column end-line end-column)
+;
+; Atom kinds:
+;   literal / quote      data = constant datum
+;   local / global / external  data = resolved binding descriptor
+;   temp                 data = fresh temporary symbol
+;   lambda               data = (params body-ir)
+;
+; Expression/control kinds:
+;   let    data = (temp-symbol rhs-ir body-ir)
+;   if     data = (test-atom then-ir else-ir)
+;   call   data = (operator-atom . argument-atom-list)
+;   set!   data = (binding-descriptor value-atom)
+;   define / define-persistent data = (global-index name expression-ir)
+
+(load-file "compiler/bluestoneforge/core.beal")
+
+(define (bsfrg-ir? value)
+  (and (pair? value) (equal? (car value) 'bsfrg-ir)))
+
+(define (bsfrg-ir-kind ir) (nth 1 ir))
+(define (bsfrg-ir-data ir) (nth 2 ir))
+(define (bsfrg-ir-start ir) (nth 3 ir))
+(define (bsfrg-ir-end ir) (nth 4 ir))
+(define (bsfrg-ir-line ir) (nth 5 ir))
+(define (bsfrg-ir-column ir) (nth 6 ir))
+(define (bsfrg-ir-end-line ir) (nth 7 ir))
+(define (bsfrg-ir-end-column ir) (nth 8 ir))
+
+(define (bsfrg-ir-span ir)
+  (list (bsfrg-ir-start ir) (bsfrg-ir-end ir)
+        (bsfrg-ir-line ir) (bsfrg-ir-column ir)
+        (bsfrg-ir-end-line ir) (bsfrg-ir-end-column ir)))
+
+(define (bsfrg-ir kind data source)
+  (list 'bsfrg-ir kind data
+        (bsfrg-ast-start source)
+        (bsfrg-ast-end source)
+        (bsfrg-ast-line source)
+        (bsfrg-ast-column source)
+        (bsfrg-ast-end-line source)
+        (bsfrg-ast-end-column source)))
+
+(define (bsfrg-ir-atom? ir)
+  (and (bsfrg-ir? ir)
+       (let ((kind (bsfrg-ir-kind ir)))
+         (or (equal? kind 'literal) (equal? kind 'quote)
+             (equal? kind 'local) (equal? kind 'global)
+             (equal? kind 'external) (equal? kind 'temp)
+             (equal? kind 'lambda)))))
+
+(define (bsfrg-anf-fail message source file)
+  (throw 'bsfrg-anf-error
+         (list message
+               (bsfrg-ast-line source)
+               (bsfrg-ast-column source)
+               (bsfrg-ast-start source)
+               file)))
+
+(define bsfrg-anf-temp-counter 0)
+
+(define (bsfrg-anf-reset-temps)
+  (set! bsfrg-anf-temp-counter 0))
+
+(define (bsfrg-anf-fresh-temp)
+  (set! bsfrg-anf-temp-counter (+ bsfrg-anf-temp-counter 1))
+  (string->symbol
+    (string-append "bsfrg_tmp_"
+                   (write-to-string bsfrg-anf-temp-counter))))
+
+(define (bsfrg-anf-is-atomic? ast)
+  (let ((kind (bsfrg-ast-kind ast)))
+    (or (equal? kind 'literal) (equal? kind 'quote)
+        (equal? kind 'var) (equal? kind 'lambda))))
+
+; file is threaded separately by the public lowering entry point via a tiny
+; dynamic parameter to keep the recursive helpers compact.
+(define bsfrg-anf-current-file "")
+
+(define (bsfrg-anf-fail-current message source)
+  (bsfrg-anf-fail message source bsfrg-anf-current-file))
+
+(define (bsfrg-anf-atomic-expr-current ast)
+  (let ((kind (bsfrg-ast-kind ast))
+        (data (bsfrg-ast-data ast)))
+    (cond
+      ((or (equal? kind 'literal) (equal? kind 'quote))
+       (bsfrg-ir kind data ast))
+      ((equal? kind 'var)
+       (if (not (pair? data))
+           (bsfrg-anf-fail-current "malformed resolved variable" ast)
+           (bsfrg-ir (car data) data ast)))
+      ((equal? kind 'lambda)
+       (bsfrg-ir 'lambda
+              (list (nth 0 data) (bsfrg-anf-tail (nth 1 data)))
+              ast))
+      (else
+       (bsfrg-anf-fail-current "expected atomic expression" ast)))))
+
+; --------------------------------------------------------------- normalization
+
+(define (bsfrg-anf-atom ast continuation)
+  (if (bsfrg-anf-is-atomic? ast)
+      (continuation (bsfrg-anf-atomic-expr-current ast))
+      (let* ((rhs (bsfrg-anf-tail ast))
+             (tmp (bsfrg-anf-fresh-temp))
+             (atom (bsfrg-ir 'temp tmp ast)))
+        (bsfrg-ir 'let (list tmp rhs (continuation atom)) ast))))
+
+(define (bsfrg-anf-args-loop args reversed continuation)
+  (if (null? args)
+      (continuation (reverse reversed))
+      (bsfrg-anf-atom (car args)
+        (lambda (atom)
+          (bsfrg-anf-args-loop (cdr args) (cons atom reversed)
+                            continuation)))))
+
+(define (bsfrg-anf-call ast data)
+  (bsfrg-anf-atom (car data)
+    (lambda (operator-atom)
+      (bsfrg-anf-args-loop (cdr data) nil
+        (lambda (arg-atoms)
+          (bsfrg-ir 'call (cons operator-atom arg-atoms) ast))))))
+
+(define (bsfrg-anf-set! ast data)
+  (let ((binding (nth 0 data))
+        (value (nth 1 data)))
+    (bsfrg-anf-atom value
+      (lambda (value-atom)
+        (bsfrg-ir 'set! (list binding value-atom) ast)))))
+
+(define (bsfrg-anf-begin asts parent)
+  (cond
+    ((null? asts) (bsfrg-ir 'literal nil parent))
+    ((null? (cdr asts)) (bsfrg-anf-tail (car asts)))
+    (else
+     (bsfrg-anf-atom (car asts)
+       (lambda (ignored)
+         (bsfrg-anf-begin (cdr asts) parent))))))
+
+(define (bsfrg-anf-tail ast)
+  (let ((kind (bsfrg-ast-kind ast))
+        (data (bsfrg-ast-data ast)))
+    (cond
+      ((bsfrg-anf-is-atomic? ast)
+       (bsfrg-anf-atomic-expr-current ast))
+      ((equal? kind 'if)
+       (bsfrg-anf-atom (nth 0 data)
+         (lambda (test-atom)
+           (bsfrg-ir 'if
+                  (list test-atom
+                        (bsfrg-anf-tail (nth 1 data))
+                        (bsfrg-anf-tail (nth 2 data)))
+                  ast))))
+      ((equal? kind 'begin)
+       (bsfrg-anf-begin data ast))
+      ((equal? kind 'set!)
+       (bsfrg-anf-set! ast data))
+      ((equal? kind 'call)
+       (bsfrg-anf-call ast data))
+      ((or (equal? kind 'define) (equal? kind 'define-persistent))
+       (bsfrg-anf-fail-current "define is only allowed at top level" ast))
+      (else
+       (bsfrg-anf-fail-current "unknown resolved core AST kind" ast)))))
+
+(define (bsfrg-anf-lower-top ast)
+  (let ((kind (bsfrg-ast-kind ast))
+        (data (bsfrg-ast-data ast)))
+    (if (or (equal? kind 'define) (equal? kind 'define-persistent))
+        (bsfrg-ir kind
+               (list (nth 0 data)
+                     (nth 1 data)
+                     (bsfrg-anf-tail (nth 2 data)))
+               ast)
+        (bsfrg-anf-tail ast))))
+
+(define (bsfrg-anf-program-loop asts reversed)
+  (if (null? asts)
+      (reverse reversed)
+      (bsfrg-anf-program-loop
+        (cdr asts)
+        (cons (bsfrg-anf-lower-top (car asts)) reversed))))
+
+(define (bsfrg-anf-lower-program asts file)
+  (set! bsfrg-anf-current-file (if (string? file) file ""))
+  (bsfrg-anf-reset-temps)
+  (bsfrg-anf-program-loop asts nil))
+
+(define (bsfrg-anf-lower-result asts file)
+  (let ((caught
+          (catch-result 'bsfrg-anf-error
+            (lambda ()
+              (bsfrg-anf-lower-program asts file)))))
+    (if (nth 0 caught)
+        (list #t (nth 1 caught))
+        (let ((info (nth 1 caught)))
+          (list #f
+                (nth 0 info)
+                "anf"
+                (nth 4 info)
+                (nth 1 info)
+                (nth 2 info)
+                (nth 3 info))))))
+
+(define (bsfrg-anf-lower asts file)
+  (let ((result (bsfrg-anf-lower-result asts file)))
+    (if (nth 0 result)
+        (nth 1 result)
+        (error (nth 1 result)))))
+
+; ------------------------------------------------------------------ dumping
+
+(define (bsfrg-anf-dump-list items)
+  (if (null? items)
+      nil
+      (cons (bsfrg-anf-dump (car items))
+            (bsfrg-anf-dump-list (cdr items)))))
+
+(define (bsfrg-anf-dump ir)
+  (let ((kind (bsfrg-ir-kind ir))
+        (data (bsfrg-ir-data ir)))
+    (cond
+      ((or (equal? kind 'literal) (equal? kind 'quote))
+       (list kind data))
+      ((or (equal? kind 'local) (equal? kind 'global)
+           (equal? kind 'external))
+       data)
+      ((equal? kind 'temp) (list 'temp data))
+      ((equal? kind 'lambda)
+       (list 'lambda (nth 0 data) (bsfrg-anf-dump (nth 1 data))))
+      ((equal? kind 'let)
+       (list 'let (nth 0 data)
+             (bsfrg-anf-dump (nth 1 data))
+             (bsfrg-anf-dump (nth 2 data))))
+      ((equal? kind 'if)
+       (list 'if
+             (bsfrg-anf-dump (nth 0 data))
+             (bsfrg-anf-dump (nth 1 data))
+             (bsfrg-anf-dump (nth 2 data))))
+      ((equal? kind 'call)
+       (cons 'call
+             (cons (bsfrg-anf-dump (car data))
+                   (bsfrg-anf-dump-list (cdr data)))))
+      ((equal? kind 'set!)
+       (list 'set! (nth 0 data) (bsfrg-anf-dump (nth 1 data))))
+      ((or (equal? kind 'define) (equal? kind 'define-persistent))
+       (list kind (nth 0 data) (nth 1 data)
+             (bsfrg-anf-dump (nth 2 data))))
+      (else (list 'unknown kind)))))

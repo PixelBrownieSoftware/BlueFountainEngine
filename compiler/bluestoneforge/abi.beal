@@ -1,0 +1,201 @@
+; BEAL compiler bsfrg native runtime ABI.
+;
+; Portable 64-bit value and object layout shared by native backends.  This is
+; the first backend ABI (x86-64/Linux) and is intentionally small; it will be
+; extended with strings, symbols, pairs/lists, floats and GC safepoints.
+;
+; Value representation (64 bits, low 3 bits are the tag):
+;   000  fixnum       signed integer shifted left 3: value = n * 8
+;   001  #f           constant 1
+;   010  #t           constant 2
+;   011  nil          constant 3
+;   100  heap pointer raw pointer + 4 (heap objects are 16-byte aligned)
+;   101..111 reserved
+;
+; Heap object layout (raw pointer, 8-byte words):
+;   header word at offset 0 holds the object type id.
+;   closure: [0] type=1, [8] code pointer, [16] arity, [24] env count,
+;            [32 + 8*i] captured environment slots (tagged values; boxes for
+;            captured mutable locals).
+;   box:     [0] type=2, [8] tagged value.
+;   pair:    [0] type=3, [8] tagged car, [16] tagged cdr.
+;   string:  [0] type=4, [8] byte length (raw), [16 + i] UTF-8/byte data,
+;            followed by a NUL byte for host-ABI convenience.
+;   symbol:  [0] type=5, [8] byte length (raw), [16 + i] name bytes, NUL byte.
+;            Symbol objects are interned by the runtime so equal names share
+;            identity.
+;   float:   [0] type=6, [8] raw IEEE-754 binary64 bit pattern.
+;   entity:  [0] type=8, [8] tagged name string, [16] tagged property assoc
+;            list of (string-key . value) pairs.
+;
+; Function calling convention (closure entry):
+;   rdi = tagged closure value (self)
+;   rsi = pointer to array of tagged arguments (arg0 at [rsi], ...)
+;   rdx = argument count (raw integer)
+;   result in rax (tagged value)
+; Generated code uses rbp-relative stack slots for parameters/let temporaries.
+; Runtime helper convention:
+;   rsi = pointer to tagged argument array
+;   rdx = raw argument count
+;   result in rax (tagged value)
+; Generated function code keeps live values on the rbp stack frame and never
+; relies on r12-r15 being preserved across calls. Runtime helpers may use
+; r8-r15 as scratch/internal state; helpers that call another helper keep
+; state across it in r12-r15. bsfrg_rt_alloc clobbers rax/rcx (result in rax)
+; and preserves rsi/rdx/rdi/r8-r15, so internal helpers may use it while holding
+; live state in those registers. No libc ABI is assumed; syscalls are
+; leaf/internal code.
+;
+; Linux x86-64 syscall ABI used directly by the native runtime:
+;   rax = syscall number, args rdi/rsi/rdx/r10/r8/r9; result in rax (negative
+;   errno on failure).  The x86-64 backend captures raw argc/argv from the
+;   process initial stack at _start into .bss globals (bsfrg_argc/bsfrg_argv).
+;   (args) returns a list of heap strings including argv[0], capped at
+;   bsfrg-abi-max-argv entries; (arg-count) returns raw argc.  (file-read) reads
+;   at most bsfrg-abi-max-file-size bytes and returns nil on errors/missing/
+;   too-large files or insufficient heap; (file-write) returns #t/#f;
+;   (file-exists?) uses access(F_OK).  (file-write-bytes path bytes)
+;   streams a byte list 0..255 through a fixed 4096-byte .bss buffer.
+;   (string-split-lines s) always yields newline+1 line strings including
+;   empty leading/trailing segments.  (gensym)/(gensym prefix) use a monotonic
+;   counter and a 512-byte .bss buffer (prefix <= 480 bytes) to allocate a fresh
+;   uninterned symbol object; gensyms are GC-reclaimable and do not increment
+;   the intern table.  The symbol intern table holds 65536 entries and aborts
+;   cleanly when full; (symbol-count) reports current intern count (intern
+;   entries are GC roots and are not reclaimed, so this is also high-water).
+;   (project-file path) joins path with the compile-time project root discovered
+;   from an ancestor manifest.beal (or returns path unchanged without a project
+;   root); top-level (load-file (project-file "path")) is resolved by the loader.
+;   (entity-create name)/(entity-get e key)/(entity-set e key value) use type-8
+;   entity objects; (for-each fn list) invokes callables; (write-data value)/
+;   (read-data-file path) implement passive data serialization/parsing.
+;   (string-utf8-length/first-char/take/drop) operate on UTF-8 code points with
+;   invalid UTF-8 reported as a runtime type error; (random-u32) advances the
+;   deterministic seed-1 LCG state (32-bit wrapped).
+;   (floor x)
+;   accepts fixnums only and returns identity; non-numbers are type errors.
+;   (error msg) is NOT catchable by catch-result in the host semantics; native
+;   prints the string message (or generic runtime error) to stderr and exits 1.
+;   The heap is mmap-backed (bsfrg-abi-heap-size bytes) rather than static
+;   .bss, using a bounds-checked bump allocator plus free-list reuse. Explicit
+;   (gc-collect) safe points run non-moving mark-sweep over validated object
+;   starts; heap-used is the bump high-water, heap-allocated is cumulative bytes
+;   requested from the allocator, heap-live is the last collected live-byte
+;   total, and gc-count is the completed collection count.
+
+(define bsfrg-abi-tag-mask 7)
+
+(define bsfrg-abi-tag-fixnum 0)
+(define bsfrg-abi-tag-false 1)
+(define bsfrg-abi-tag-true 2)
+(define bsfrg-abi-tag-nil 3)
+(define bsfrg-abi-tag-heap 4)
+
+(define bsfrg-abi-false 1)
+(define bsfrg-abi-true 2)
+(define bsfrg-abi-nil 3)
+
+(define bsfrg-abi-fixnum-scale 8)
+
+(define bsfrg-abi-obj-closure 1)
+(define bsfrg-abi-obj-box 2)
+(define bsfrg-abi-obj-pair 3)
+(define bsfrg-abi-obj-string 4)
+(define bsfrg-abi-obj-symbol 5)
+(define bsfrg-abi-obj-float 6)
+(define bsfrg-abi-obj-entity 8)
+
+(define bsfrg-abi-closure-type-offset 0)
+(define bsfrg-abi-closure-code-offset 8)
+(define bsfrg-abi-closure-arity-offset 16)
+(define bsfrg-abi-closure-env-count-offset 24)
+(define bsfrg-abi-closure-env-base 32)
+
+(define bsfrg-abi-box-type-offset 0)
+(define bsfrg-abi-box-value-offset 8)
+
+(define bsfrg-abi-pair-type-offset 0)
+(define bsfrg-abi-pair-car-offset 8)
+(define bsfrg-abi-pair-cdr-offset 16)
+
+(define bsfrg-abi-string-type-offset 0)
+(define bsfrg-abi-string-length-offset 8)
+(define bsfrg-abi-string-bytes-offset 16)
+
+(define bsfrg-abi-symbol-type-offset 0)
+(define bsfrg-abi-symbol-length-offset 8)
+(define bsfrg-abi-symbol-bytes-offset 16)
+
+(define bsfrg-abi-float-type-offset 0)
+(define bsfrg-abi-float-value-offset 8)
+
+(define bsfrg-abi-entity-type-offset 0)
+(define bsfrg-abi-entity-name-offset 8)
+(define bsfrg-abi-entity-props-offset 16)
+
+(define (bsfrg-abi-fixnum-encode value)
+  (* value bsfrg-abi-fixnum-scale))
+
+(define (bsfrg-abi-closure-size env-count)
+  (+ bsfrg-abi-closure-env-base (* 8 env-count)))
+
+(define (bsfrg-abi-box-size) 16)
+
+(define (bsfrg-abi-pair-size) 24)
+
+(define (bsfrg-abi-string-size byte-length)
+  (+ bsfrg-abi-string-bytes-offset byte-length 1))
+
+(define (bsfrg-abi-symbol-size byte-length)
+  (+ bsfrg-abi-symbol-bytes-offset byte-length 1))
+
+(define (bsfrg-abi-float-size) 16)
+
+(define (bsfrg-abi-entity-size) 24)
+
+; Native runtime limits / Linux x86-64 syscall constants.
+(define bsfrg-abi-heap-size 2147483647) ; ~2 GiB mmap-backed GC heap
+(define bsfrg-abi-max-argv 256)
+(define bsfrg-abi-max-file-size 67108864) ; 64 MiB
+
+(define bsfrg-abi-sys-read 0)
+(define bsfrg-abi-sys-mmap 9)
+(define bsfrg-abi-sys-write 1)
+(define bsfrg-abi-sys-close 3)
+(define bsfrg-abi-sys-fstat 5)
+(define bsfrg-abi-sys-access 21)
+(define bsfrg-abi-sys-exit 60)
+(define bsfrg-abi-sys-openat 257)
+(define bsfrg-abi-prot-rw 3)
+(define bsfrg-abi-map-private 2)
+(define bsfrg-abi-map-anonymous 32)
+
+(define bsfrg-abi-at-fdcwd -100)
+(define bsfrg-abi-o-rdonly 0)
+(define bsfrg-abi-o-wronly 1)
+(define bsfrg-abi-o-creat 64)
+(define bsfrg-abi-o-trunc 512)
+(define bsfrg-abi-file-write-flags
+  (+ bsfrg-abi-o-wronly bsfrg-abi-o-creat bsfrg-abi-o-trunc))
+(define bsfrg-abi-file-mode 420) ; 0644 octal
+(define bsfrg-abi-stat-size 144)
+(define bsfrg-abi-stat-size-offset 48)
+(define bsfrg-abi-file-buffer-size 4096)
+(define bsfrg-abi-symbol-table-limit 65536)
+(define bsfrg-abi-gensym-buffer-size 512)
+(define bsfrg-abi-gensym-max-prefix 480)
+(define bsfrg-abi-handler-capacity 256)
+
+; Stable dispatch/global-cell table layout.
+; Top-level globals live in contiguous bsfrg_global_cells (one 8-byte cell each).
+; bsfrg_dispatch_entries is an array of 32-byte records:
+;   [0]  name pointer (NUL-terminated bytes in .rodata)
+;   [8]  name byte length
+;   [16] flags (bit 0 = define-persistent)
+;   [24] global cell index
+(define bsfrg-abi-dispatch-entry-name-offset 0)
+(define bsfrg-abi-dispatch-entry-length-offset 8)
+(define bsfrg-abi-dispatch-entry-flags-offset 16)
+(define bsfrg-abi-dispatch-entry-index-offset 24)
+(define bsfrg-abi-dispatch-entry-size 32)
+(define bsfrg-abi-dispatch-flag-persistent 1)

@@ -1,0 +1,2998 @@
+; BEAL compiler bsfrg Stage-1 pure-BEAL AST evaluator for the Red Energy
+; Regeneration Latch.
+;
+; Evaluates expanded BEAL forms as data in a native bsfrg ELF. Top-level
+; definitions are staged and committed atomically into the live dispatch/global
+; cells; define-persistent cells (dispatch flags bit 0) are preserved on
+; reload. Evaluator closures are heap records; fixed-arity native bridge
+; closures allow precompiled native code to call latched interpreted functions.
+;
+; Supported kernel after expand.beal: literals, quote, if, begin, define,
+; define-persistent, lambda (fixed arity), set!, calls, let/let*/letrec/cond/
+; and/or via the expander, plus a validated subset of native builtins.
+; Deferred: &optional/&rest/destructuring params, variadic lambdas, full catch
+; forms, modules, multiple values, nested quasiquote, eval/read-data/write-data,
+; TCO and closure arity metadata. Errors are returned as structured results by
+; bsfrg-eval-text-result / bsfrg-eval-file-result; no (error ...) process exit is
+; used for evaluator failures.
+
+; Reader/load/expander definitions are loaded by the caller
+; (expand.beal loads this evaluator for compile-time macro expansion).
+
+(define bsfrg-eval-closure-marker 'bsfrg-eval-closure)
+(define bsfrg-eval-globals nil)
+(define bsfrg-eval-stage nil)
+(define bsfrg-eval-transaction-active #f)
+(define bsfrg-eval-isolated #f)
+(define bsfrg-eval-detached #f)
+(define bsfrg-eval-project-root "")
+(define bsfrg-eval-macros nil)
+(define bsfrg-eval-error-kind "runtime")
+(define bsfrg-eval-error-file "")
+(define bsfrg-eval-error-line 0)
+(define bsfrg-eval-error-column 0)
+(define bsfrg-eval-current-file "")
+(define bsfrg-eval-current-line 0)
+(define bsfrg-eval-current-column 0)
+(define bsfrg-eval-location-entries nil)
+(define bsfrg-eval-load-string-active #f)
+(define bsfrg-eval-call-depth 0)
+(define bsfrg-eval-call-depth-limit 256)
+(define bsfrg-eval-user-condition-tag 'bsfrg-user-condition)
+(define bsfrg-eval-macro-value-marker 'bsfrg-eval-macro)
+(define bsfrg-eval-last-read-datum nil)
+(define bsfrg-eval-last-read-location nil)
+(define bsfrg-eval-include-dispatch-bindings #f)
+(define bsfrg-eval-gc-safe-points #f)
+(define bsfrg-eval-gc-call-counter 0)
+(define bsfrg-eval-gc-threshold 4096)
+(define bsfrg-eval-gc-headroom 67108864)
+(define bsfrg-eval-gc-last-alloc 0)
+(define bsfrg-eval-cell-cache nil)
+(define bsfrg-eval-cell-cache-limit 64)
+(define bsfrg-eval-builtin-marker (list 'bsfrg-eval-builtin))
+(define bsfrg-eval-cell-read-marker (list 'bsfrg-eval-cell-read))
+; ------------------------------------------------------------- error helpers
+
+(define (bsfrg-eval-fail-at message kind file line column)
+  (set! bsfrg-eval-error-kind kind)
+  (set! bsfrg-eval-error-file file)
+  (set! bsfrg-eval-error-line line)
+  (set! bsfrg-eval-error-column column)
+  (throw 'bsfrg-eval-error message))
+
+(define (bsfrg-eval-fail message)
+  (bsfrg-eval-fail-at message
+    (if bsfrg-eval-load-string-active "eval" "runtime")
+    bsfrg-eval-current-file
+    bsfrg-eval-current-line
+    bsfrg-eval-current-column))
+
+(define (bsfrg-eval-location-find expr entries)
+  (cond
+    ((null? entries) #f)
+    ((eq? expr (car (car entries))) (car entries))
+    (else (bsfrg-eval-location-find expr (cdr entries)))))
+
+(define (bsfrg-eval-location-update expr)
+  (if (null? bsfrg-eval-location-entries)
+      #f
+      (let ((entry (bsfrg-eval-location-find expr bsfrg-eval-location-entries)))
+        (if entry
+            (begin
+              (set! bsfrg-eval-current-file (nth 3 entry))
+              (set! bsfrg-eval-current-line (nth 1 entry))
+              (set! bsfrg-eval-current-column (nth 2 entry))
+              #t)
+            #f))))
+
+(define (bsfrg-eval-annotate-list-tail items tail)
+  (cond
+    ((null? items) tail)
+    ((null? (cdr items)) (cons (car items) tail))
+    (else (cons (car items)
+                (bsfrg-eval-annotate-list-tail (cdr items) tail)))))
+
+(define (bsfrg-eval-annotate-items nodes file entries)
+  (if (null? nodes)
+      (list nil entries)
+      (let* ((first (bsfrg-eval-annotate-node (car nodes) file entries))
+             (rest (bsfrg-eval-annotate-items
+                     (cdr nodes) file (nth 1 first))))
+        (list (cons (nth 0 first) (nth 0 rest))
+              (nth 1 rest)))))
+
+(define (bsfrg-eval-annotate-node node file entries)
+  (if (not (bsfrg-node? node))
+      (list node entries)
+      (let ((kind (bsfrg-node-kind node))
+            (data (bsfrg-node-data node)))
+        (cond
+          ((equal? kind 'atom)
+           (list data entries))
+          ((equal? kind 'list)
+           (let* ((items-res (bsfrg-eval-annotate-items (car data) file entries))
+                  (items (nth 0 items-res))
+                  (entries1 (nth 1 items-res))
+                  (tail-node (cdr data))
+                  (tail-res
+                    (if (bsfrg-node? tail-node)
+                        (bsfrg-eval-annotate-node tail-node file entries1)
+                        (list nil entries1)))
+                  (datum (bsfrg-eval-annotate-list-tail
+                           items (nth 0 tail-res)))
+                  (entries2 (nth 1 tail-res)))
+             (list datum
+                   (cons (list datum
+                               (bsfrg-node-line node)
+                               (bsfrg-node-column node)
+                               file)
+                         entries2))))
+          ((or (equal? kind 'quote) (equal? kind 'quasiquote)
+               (equal? kind 'unquote) (equal? kind 'unquote-splicing))
+           (let* ((child-res (bsfrg-eval-annotate-node data file entries))
+                  (datum (list kind (nth 0 child-res)))
+                  (entries1 (nth 1 child-res)))
+             (list datum
+                   (cons (list datum
+                               (bsfrg-node-line node)
+                               (bsfrg-node-column node)
+                               file)
+                         entries1))))
+          (else (list data entries))))))
+
+(define (bsfrg-eval-result-message result)
+  (if (pair? result)
+      (if (pair? (cdr result))
+          (if (string? (nth 1 result))
+              (if (pair? (cdr (cdr result)))
+                  (if (string? (nth 2 result))
+                      (string-append (nth 2 result) ": " (nth 1 result))
+                      (nth 1 result))
+                  (nth 1 result))
+              (write-to-string result))
+          (write-to-string result))
+      (write-to-string result)))
+
+; ------------------------------------------------------------- list helpers
+
+(define (bsfrg-eval-list-length value)
+  (cond
+    ((null? value) 0)
+    ((pair? value) (+ 1 (bsfrg-eval-list-length (cdr value))))
+    (else (bsfrg-eval-fail "proper list expected"))))
+
+(define (bsfrg-eval-list? value)
+  (cond
+    ((null? value) #t)
+    ((pair? value) (bsfrg-eval-list? (cdr value)))
+    (else #f)))
+
+(define (bsfrg-eval-nth-safe xs index)
+  (cond
+    ((< index 0) (bsfrg-eval-fail "nth index out of range"))
+    ((null? xs) (bsfrg-eval-fail "nth index out of range"))
+    ((pair? xs)
+     (if (= index 0)
+         (car xs)
+         (bsfrg-eval-nth-safe (cdr xs) (- index 1))))
+    (else (bsfrg-eval-fail "nth expects a proper list"))))
+
+(define (bsfrg-eval-append2 left right)
+  (cond
+    ((null? left) right)
+    ((pair? left) (cons (car left) (bsfrg-eval-append2 (cdr left) right)))
+    (else (bsfrg-eval-fail "append expects proper lists"))))
+
+(define (bsfrg-eval-reverse-list xs acc)
+  (cond
+    ((null? xs) acc)
+    ((pair? xs) (bsfrg-eval-reverse-list (cdr xs) (cons (car xs) acc)))
+    (else (bsfrg-eval-fail "reverse expects a proper list"))))
+
+(define (bsfrg-eval-member? item items)
+  (cond
+    ((null? items) #f)
+    ((equal? item (car items)) #t)
+    (else (bsfrg-eval-member? item (cdr items)))))
+
+(define (bsfrg-eval-filter-table table names)
+  (cond
+    ((null? table) nil)
+    ((bsfrg-eval-member? (car (car table)) names)
+     (bsfrg-eval-filter-table (cdr table) names))
+    (else
+     (cons (car table)
+           (bsfrg-eval-filter-table (cdr table) names)))))
+
+(define (bsfrg-eval-stage-names stage)
+  (if (null? stage)
+      nil
+      (cons (car (car stage)) (bsfrg-eval-stage-names (cdr stage)))))
+
+(define (bsfrg-eval-table-remove-loop entries name kept)
+  (cond
+    ((null? entries) (reverse kept))
+    ((equal? (car (car entries)) name)
+     (bsfrg-eval-table-remove-loop (cdr entries) name kept))
+    (else
+     (bsfrg-eval-table-remove-loop
+       (cdr entries) name (cons (car entries) kept)))))
+
+(define (bsfrg-eval-table-remove entries name)
+  (bsfrg-eval-table-remove-loop entries name nil))
+
+(define (bsfrg-eval-table-find entries name)
+  (cond
+    ((null? entries) #f)
+    ((equal? (car (car entries)) name) (car entries))
+    (else (bsfrg-eval-table-find (cdr entries) name))))
+
+; ------------------------------------------------------------- mutable cells
+
+; A lexical/top-level cell is one mutable native closure. Calling it with the
+; private read marker reads the value; any other argument writes the value.
+; This avoids allocating two closures and a pair per binding.
+(define (bsfrg-eval-make-cell value)
+  (let ((v value))
+    (lambda (arg)
+      (if (eq? arg bsfrg-eval-cell-read-marker)
+          v
+          (begin (set! v arg) #t)))))
+
+; Immutable parameter bindings are stored as (value . #f) pairs; mutable
+; bindings use the closure cell above. Reads of immutable bindings avoid a
+; closure call entirely.
+(define (bsfrg-eval-cell-ref cell)
+  (if (pair? cell) (car cell) (cell bsfrg-eval-cell-read-marker)))
+(define (bsfrg-eval-cell-set! cell value)
+  (if (pair? cell)
+      (bsfrg-eval-fail "cannot set! immutable binding")
+      (cell value)))
+
+; ------------------------------------------------------- dispatch/global table
+
+(define (bsfrg-eval-symbol-name name)
+  (write-to-string name))
+
+(define (bsfrg-eval-dispatch-index name)
+  (dispatch-find (bsfrg-eval-symbol-name name)))
+
+(define (bsfrg-eval-dispatch-persistent? index)
+  (not (= (dispatch-flags index) 0)))
+
+(define (bsfrg-eval-dispatch-cell index)
+  (lambda (arg)
+    (if (eq? arg bsfrg-eval-cell-read-marker)
+        (dispatch-ref index)
+        (begin (dispatch-set! index arg) #t))))
+
+(define (bsfrg-eval-globals-find name)
+  (bsfrg-eval-table-find bsfrg-eval-globals name))
+
+(define (bsfrg-eval-stage-find name)
+  (bsfrg-eval-table-find bsfrg-eval-stage name))
+
+(define (bsfrg-eval-env-frame-find frame name)
+  (cond
+    ((null? frame) #f)
+    ((equal? name (car (car frame))) (cdr (car frame)))
+    (else (bsfrg-eval-env-frame-find (cdr frame) name))))
+
+(define (bsfrg-eval-env-find env name)
+  (cond
+    ((null? env) #f)
+    (else
+     (let ((cell (bsfrg-eval-env-frame-find (car env) name)))
+       (if cell
+           cell
+           (bsfrg-eval-env-find (cdr env) name))))))
+
+(define (bsfrg-eval-cache-find entries name)
+  (cond
+    ((null? entries) #f)
+    ((equal? name (car (car entries))) (cdr (car entries)))
+    (else (bsfrg-eval-cache-find (cdr entries) name))))
+
+(define (bsfrg-eval-cache-take entries count)
+  (if (or (<= count 0) (null? entries))
+      nil
+      (cons (car entries)
+            (bsfrg-eval-cache-take (cdr entries) (- count 1)))))
+
+(define (bsfrg-eval-cache-remember name cell)
+  (if (bsfrg-eval-cache-find bsfrg-eval-cell-cache name)
+      bsfrg-eval-cell-cache
+      (begin
+        (set! bsfrg-eval-cell-cache
+              (cons (cons name cell)
+                    (bsfrg-eval-cache-take bsfrg-eval-cell-cache
+                      (- bsfrg-eval-cell-cache-limit 1))))
+        cell)))
+
+(define (bsfrg-eval-cache-invalidate!)
+  (set! bsfrg-eval-cell-cache nil)
+  #t)
+
+(define (bsfrg-eval-builtin-dispatch-override? name)
+  (or (equal? name 'engine-cache-path)
+      (equal? name 'engine-source-stamp)
+      (equal? name 'engine-run-project-test)
+      (equal? name 'input-text-mode)))
+
+(define (bsfrg-eval-lookup-cell env name)
+  (let ((cell (bsfrg-eval-env-find env name)))
+    (if cell
+        cell
+        (let ((cached (bsfrg-eval-cache-find bsfrg-eval-cell-cache name)))
+          (if cached
+              (begin
+                cached)
+              (let ((stage-entry (bsfrg-eval-stage-find name)))
+                (if stage-entry
+                    (bsfrg-eval-cache-remember name (nth 1 stage-entry))
+                    (let ((global-entry (bsfrg-eval-globals-find name)))
+                      (if global-entry
+                          (bsfrg-eval-cache-remember name (nth 1 global-entry))
+                          (let ((excluded
+                                  (or (equal? name 'bindings)
+                                      (equal? name 'read-all)
+                                      (equal? name 'value-location)
+                                      (equal? name 'syntax-alias)
+                                      (equal? name 'current-environment))))
+                            (cond
+                              ((and (bsfrg-eval-builtin? name)
+                                    (not (bsfrg-eval-builtin-dispatch-override? name)))
+                               (bsfrg-eval-cache-remember name
+                                 bsfrg-eval-builtin-marker))
+                              (bsfrg-eval-detached #f)
+                              (else
+                               (let ((index
+                                       (if excluded
+                                           nil
+                                           (bsfrg-eval-dispatch-index name))))
+                                 (if (null? index)
+                                     (let ((rvm-cell
+                                             (bsfrg-eval-rvm-global-cell name)))
+                                       (if rvm-cell
+                                           (bsfrg-eval-cache-remember
+                                             name rvm-cell)
+                                           #f))
+                                     (bsfrg-eval-cache-remember name
+                                       (bsfrg-eval-dispatch-cell index))))))))))))))))
+
+(define (bsfrg-eval-sync-dispatch! name value)
+  (if (if bsfrg-eval-isolated #t bsfrg-eval-detached)
+      #t
+      (let ((index (bsfrg-eval-dispatch-index name)))
+        (if (null? index)
+            #t
+            (begin
+              (dispatch-set! index (bsfrg-eval-externalize value))
+              #t)))))
+
+(define (bsfrg-eval-stage-put name value define-flag)
+  (if (bsfrg-eval-cache-find bsfrg-eval-cell-cache name)
+      (bsfrg-eval-cache-invalidate!)
+      #t)
+  (let ((entry (list name (bsfrg-eval-make-cell value) define-flag)))
+    (set! bsfrg-eval-stage
+          (cons entry
+                (bsfrg-eval-table-remove bsfrg-eval-stage name)))))
+
+(define (bsfrg-eval-stage-set! name value)
+  (let ((entry (bsfrg-eval-stage-find name)))
+    (if entry
+        (begin
+          (bsfrg-eval-cell-set! (nth 1 entry) value)
+          value)
+        (let ((global-entry (bsfrg-eval-globals-find name)))
+          (if global-entry
+              (begin
+                (bsfrg-eval-stage-put name value #f)
+                value)
+              (if bsfrg-eval-detached
+                  (bsfrg-eval-fail
+                    (string-append "set! of unbound variable: "
+                                   (bsfrg-eval-symbol-name name)))
+                  (let ((index (bsfrg-eval-dispatch-index name)))
+                    (if (null? index)
+                        (bsfrg-eval-fail
+                          (string-append "set! of unbound variable: "
+                                         (bsfrg-eval-symbol-name name)))
+                        (begin
+                          (bsfrg-eval-stage-put name value #f)
+                          value)))))))))
+
+(define (bsfrg-eval-global-set! name value)
+  (if bsfrg-eval-transaction-active
+      (bsfrg-eval-stage-set! name value)
+      (let ((entry (bsfrg-eval-globals-find name)))
+        (if entry
+            (begin
+              (bsfrg-eval-cell-set! (nth 1 entry) value)
+              (bsfrg-eval-sync-dispatch! name value)
+              value)
+            (if bsfrg-eval-detached
+                (bsfrg-eval-fail
+                  (string-append "set! of unbound variable: "
+                                 (bsfrg-eval-symbol-name name)))
+                (let ((index (bsfrg-eval-dispatch-index name)))
+                  (if (null? index)
+                      (bsfrg-eval-fail
+                        (string-append "set! of unbound variable: "
+                                       (bsfrg-eval-symbol-name name)))
+                      (begin
+                        (dispatch-set! index (bsfrg-eval-externalize value))
+                        value))))))))
+
+(define (bsfrg-eval-define-alias name value)
+  (if bsfrg-eval-transaction-active
+      (bsfrg-eval-stage-put name value #t)
+      (let ((entry (bsfrg-eval-globals-find name)))
+        (if entry
+            (bsfrg-eval-cell-set! (nth 1 entry) value)
+            (begin
+              (bsfrg-eval-cache-invalidate!)
+              (set! bsfrg-eval-globals
+                    (cons (list name (bsfrg-eval-make-cell value))
+                          bsfrg-eval-globals))))))
+  name)
+
+; ------------------------------------------------------------- host paths
+
+(define (bsfrg-eval-split-lines-result text start index length acc)
+  (cond
+    ((>= index length)
+     (if (> index start)
+         (reverse (cons (string-byte-slice text start index) acc))
+         (reverse acc)))
+    ((= (string-byte-code text index) 10)
+     (let ((end (if (and (> index start)
+                         (= (string-byte-code text (- index 1)) 13))
+                    (- index 1)
+                    index)))
+       (bsfrg-eval-split-lines-result text (+ index 1) (+ index 1)
+         length (cons (string-byte-slice text start end) acc))))
+    (else
+     (bsfrg-eval-split-lines-result text start (+ index 1) length acc))))
+
+(define (bsfrg-eval-path-join directory name)
+  (if (or (not (string? directory)) (= (string-byte-length directory) 0))
+      name
+      (if (or (and (> (string-byte-length name) 0)
+                   (let ((code (string-byte-code name 0)))
+                     (or (= code 47) (= code 92))))
+              (and (> (string-byte-length name) 1)
+                   (= (string-byte-code name 1) 58)))
+          name
+          (let ((last (string-byte-code directory
+                        (- (string-byte-length directory) 1))))
+            (if (or (= last 47) (= last 92))
+                (string-append directory name)
+                (string-append directory "/" name))))))
+
+(define (bsfrg-eval-project-path path)
+  (if (and (string? bsfrg-eval-project-root)
+           (> (string-byte-length bsfrg-eval-project-root) 0))
+      (bsfrg-eval-path-join bsfrg-eval-project-root path)
+      path))
+
+(define (bsfrg-eval-path-dirname path)
+  (let ((index (- (string-byte-length path) 1)))
+    (let ((found (bsfrg-eval-path-last-separator path index)))
+      (cond
+        ((< found 0) ".")
+        ((= found 0) "/")
+        (else (string-byte-slice path 0 found))))))
+
+(define (bsfrg-eval-path-last-separator path index)
+  (if (< index 0)
+      -1
+      (let ((code (string-byte-code path index)))
+        (if (or (= code 47) (= code 92))
+            index
+            (bsfrg-eval-path-last-separator path (- index 1))))))
+
+(define (bsfrg-eval-config-directory)
+  (let ((override (getenv "BFE_CONFIG_DIR")))
+    (if (and (string? override) (> (string-byte-length override) 0))
+        override
+        (let ((xdg (getenv "XDG_CONFIG_HOME")))
+          (if (and (string? xdg) (> (string-byte-length xdg) 0))
+              (bsfrg-eval-path-join xdg "BlueFountainEngine")
+              (let ((home (getenv "HOME")))
+                (if (and (string? home) (> (string-byte-length home) 0))
+                    (bsfrg-eval-path-join
+                      (bsfrg-eval-path-join home ".config")
+                      "BlueFountainEngine")
+                    ".redenfountain-config")))))))
+
+(define (bsfrg-eval-cache-key-char-ok? code)
+  (or (and (>= code 48) (<= code 57))
+      (and (>= code 65) (<= code 90))
+      (and (>= code 97) (<= code 122))
+      (= code 45) (= code 46) (= code 95)))
+
+(define (bsfrg-eval-cache-key-loop key index length acc)
+  (if (>= index length)
+      acc
+      (let* ((code (string-byte-code key index))
+             (char (if (bsfrg-eval-cache-key-char-ok? code)
+                       (string-byte-take (string-byte-drop key index) 1)
+                       "_")))
+        (bsfrg-eval-cache-key-loop key (+ index 1) length
+          (string-append acc char)))))
+
+(define (bsfrg-eval-cache-key-name key)
+  (let* ((length (string-byte-length key))
+         (limit (if (> length 180) 180 length)))
+    (bsfrg-eval-cache-key-loop key 0 limit "")))
+
+(define (bsfrg-eval-cache-directory)
+  (let ((override (getenv "BFE_CACHE_DIR")))
+    (if (and (string? override) (> (string-byte-length override) 0))
+        override
+        (let ((xdg (getenv "XDG_CACHE_HOME")))
+          (if (and (string? xdg) (> (string-byte-length xdg) 0))
+              (bsfrg-eval-path-join xdg "BlueFountainEngine")
+              (let ((home (getenv "HOME")))
+                (if (and (string? home) (> (string-byte-length home) 0))
+                    (bsfrg-eval-path-join
+                      (bsfrg-eval-path-join home ".cache")
+                      "BlueFountainEngine")
+                    ".redenfountain-cache")))))))
+
+; ---------------------------------------------------- source forms/spans
+
+(define (bsfrg-eval-source-forms nodes)
+  (if (not (pair? nodes))
+      nil
+      (cons (list (bsfrg-node-start (car nodes))
+                  (bsfrg-node-end (car nodes)))
+            (bsfrg-eval-source-forms (cdr nodes)))))
+
+(define (bsfrg-eval-node-span node depth acc)
+  (let ((start (bsfrg-node-start node))
+        (end (bsfrg-node-end node))
+        (kind (bsfrg-node-kind node))
+        (data (bsfrg-node-data node)))
+    (cond
+      ((equal? kind 'list)
+       (let* ((items (car data))
+              (tail (cdr data))
+              (next (cons (list start end depth) acc))
+              (next (bsfrg-eval-source-list-spans items (+ depth 1) next)))
+         (if (bsfrg-node? tail)
+             (bsfrg-eval-node-span tail (+ depth 1) next)
+             next)))
+      ((or (equal? kind 'quote) (equal? kind 'quasiquote)
+           (equal? kind 'unquote) (equal? kind 'unquote-splicing))
+       (bsfrg-eval-node-span data depth
+         (cons (list start end depth) acc)))
+      (else
+       (cons (list start end depth) acc)))))
+
+(define (bsfrg-eval-source-list-spans items depth acc)
+  (if (not (pair? items))
+      acc
+      (bsfrg-eval-source-list-spans (cdr items) depth
+        (bsfrg-eval-node-span (car items) depth acc))))
+
+(define (bsfrg-eval-source-spans-loop nodes acc)
+  (if (not (pair? nodes))
+      acc
+      (bsfrg-eval-source-spans-loop (cdr nodes)
+        (bsfrg-eval-node-span (car nodes) 0 acc))))
+
+(define (bsfrg-eval-span-less? a b)
+  (let ((sa (nth 0 a)) (sb (nth 0 b)))
+    (if (= sa sb)
+        (< (nth 2 a) (nth 2 b))
+        (< sa sb))))
+
+(define (bsfrg-eval-insert-span span spans)
+  (cond
+    ((not (pair? spans)) (list span))
+    ((bsfrg-eval-span-less? span (car spans)) (cons span spans))
+    (else (cons (car spans)
+                (bsfrg-eval-insert-span span (cdr spans))))))
+
+(define (bsfrg-eval-sort-spans spans sorted)
+  (if (not (pair? spans))
+      sorted
+      (bsfrg-eval-sort-spans (cdr spans)
+        (bsfrg-eval-insert-span (car spans) sorted))))
+
+(define (bsfrg-eval-source-spans nodes)
+  (bsfrg-eval-sort-spans
+    (bsfrg-eval-source-spans-loop nodes nil) nil))
+
+; ------------------------------------------------------ language metadata/helpers
+
+(define bsfrg-eval-special-forms
+  (list (list 'quote 1 1)
+        (list 'quasiquote 1 1)
+        (list 'set! 2 2)
+        (list 'if 2 3)
+        (list 'begin 0 -1)
+        (list 'define 2 -1)
+        (list 'define-persistent 2 2)
+        (list 'define-macro 2 -1)
+        (list 'defmacro 2 -1)
+        (list 'define-syntax 2 2)
+        (list 'define-module 3 -1)
+        (list 'lambda 2 -1)
+        (list 'let 2 -1)
+        (list 'let* 2 -1)
+        (list 'letrec 2 -1)
+        (list 'letrec* 2 -1)
+        (list 'cond 0 -1)
+        (list 'and 0 -1)
+        (list 'or 0 -1)))
+
+(define (bsfrg-eval-special-form-names table)
+  (if (null? table)
+      nil
+      (cons (car (car table))
+            (bsfrg-eval-special-form-names (cdr table)))))
+
+(define (bsfrg-eval-special-form-lookup name)
+  (cond
+    ((null? bsfrg-eval-special-forms) nil)
+    ((equal? name (car (car bsfrg-eval-special-forms)))
+     (car bsfrg-eval-special-forms))
+    (else (bsfrg-eval-special-form-lookup-loop name
+            (cdr bsfrg-eval-special-forms)))))
+
+(define (bsfrg-eval-special-form-lookup-loop name table)
+  (cond
+    ((null? table) nil)
+    ((equal? name (car (car table))) (car table))
+    (else (bsfrg-eval-special-form-lookup-loop name (cdr table)))))
+
+(define (bsfrg-eval-macro-value? value)
+  (and (pair? value)
+       (or (equal? (car value) 'bsfrg-local-macro)
+           (equal? (car value) bsfrg-eval-macro-value-marker))))
+
+(define (bsfrg-eval-frame-names frame acc)
+  (if (null? frame)
+      acc
+      (bsfrg-eval-frame-names (cdr frame) (cons (car (car frame)) acc))))
+
+(define (bsfrg-eval-env-names env acc)
+  (if (null? env)
+      acc
+      (bsfrg-eval-env-names
+        (cdr env) (bsfrg-eval-frame-names (car env) acc))))
+
+(define (bsfrg-eval-table-entry-names table acc)
+  (if (null? table)
+      acc
+      (bsfrg-eval-table-entry-names
+        (cdr table) (cons (car (car table)) acc))))
+
+(define (bsfrg-eval-add-unique-names names acc)
+  (cond
+    ((null? names) acc)
+    ((bsfrg-eval-member? (car names) acc)
+     (bsfrg-eval-add-unique-names (cdr names) acc))
+    (else
+     (bsfrg-eval-add-unique-names (cdr names) (cons (car names) acc)))))
+
+(define (bsfrg-eval-dispatch-binding-names index count acc)
+  (if (>= index count)
+      acc
+      (bsfrg-eval-dispatch-binding-names
+        (+ index 1) count
+        (cons (string->symbol (dispatch-name index)) acc))))
+
+(define (bsfrg-eval-bindings-list env local-only)
+  (let ((local (bsfrg-eval-env-names env nil)))
+    (if local-only
+        local
+        (bsfrg-eval-add-unique-names
+          (append local
+            (bsfrg-eval-table-entry-names bsfrg-eval-stage nil)
+            (bsfrg-eval-table-entry-names bsfrg-eval-globals nil)
+            bsfrg-eval-builtin-symbols
+            (bsfrg-eval-special-form-names bsfrg-eval-special-forms)
+            (if bsfrg-eval-include-dispatch-bindings
+                (bsfrg-eval-dispatch-binding-names
+                  0 (dispatch-count) nil)
+                nil))
+          nil))))
+
+(define (bsfrg-eval-catch-run tag thunk env)
+  (let ((saved-depth bsfrg-eval-call-depth))
+    (let ((caught
+            (catch-result bsfrg-eval-user-condition-tag
+              (lambda () (bsfrg-eval-apply-value env thunk nil)))))
+      (set! bsfrg-eval-call-depth saved-depth)
+      (if (nth 0 caught)
+          (list #t (nth 1 caught))
+          (let ((payload (nth 1 caught)))
+            (if (and (pair? payload) (equal? (car payload) tag))
+                (list #f (nth 1 payload))
+                (begin
+                  (throw bsfrg-eval-user-condition-tag payload)
+                  nil)))))))
+
+(define (bsfrg-eval-expand-form-datum form file)
+  (let* ((source (bsfrg-node 'atom nil 0 0 1 1 1 1))
+         (syntax (bsfrg-expand-datum->syntax form source file))
+         (proc (bsfrg-eval-expand-proc-node syntax file)))
+    (bsfrg->datum (bsfrg-expand-node proc file 0))))
+
+(define bsfrg-eval-rvm-dispatch #f)
+(define bsfrg-eval-rvm-global-exists? #f)
+(define bsfrg-eval-rvm-global-get #f)
+(define bsfrg-eval-rvm-global-set! #f)
+
+(define (bsfrg-eval-rvm-global-cell name)
+  (if (and bsfrg-eval-rvm-global-exists?
+           (bsfrg-eval-rvm-global-exists? name))
+      (lambda (arg)
+        (if (eq? arg bsfrg-eval-cell-read-marker)
+            (bsfrg-eval-rvm-global-get name)
+            (bsfrg-eval-rvm-global-set! name arg)))
+      #f))
+
+(define (bsfrg-eval-try-rvm-arg item env)
+  (cond
+    ((number? item) (list #t item))
+    ((string? item) (list #t item))
+    ((eq? item #t) (list #t #t))
+    ((eq? item #f) (list #t #f))
+    ((null? item) (list #t nil))
+    ((symbol? item)
+     (let ((cell (bsfrg-eval-lookup-cell env item)))
+       (if (or (not cell) (eq? cell bsfrg-eval-builtin-marker))
+           #f
+           (list #t (bsfrg-eval-cell-ref cell)))))
+    (else #f)))
+
+(define (bsfrg-eval-try-rvm-args-loop items env acc)
+  (if (null? items)
+      (list #t (reverse acc))
+      (if (pair? items)
+          (let ((v (bsfrg-eval-try-rvm-arg (car items) env)))
+            (if v
+                (bsfrg-eval-try-rvm-args-loop (cdr items) env (cons (nth 1 v) acc))
+                #f))
+          #f)))
+
+(define (bsfrg-eval-rvm-call name args)
+  (if bsfrg-eval-rvm-dispatch
+      (bsfrg-eval-rvm-dispatch name args)
+      #f))
+
+(define (bsfrg-eval-try-rvm form env)
+  (if (and bsfrg-eval-rvm-dispatch (pair? form) (symbol? (car form)))
+      (let ((args (bsfrg-eval-try-rvm-args-loop (cdr form) env nil)))
+        (if args
+            (bsfrg-eval-rvm-call (car form) (nth 1 args))
+            #f))
+      (list #f nil)))
+
+(define (bsfrg-eval-try-expr form env)
+  (let ((caught (catch-result 'bsfrg-eval-error
+                  (lambda () (bsfrg-eval-try-rvm form env)))))
+    (if (nth 0 caught)
+        (let ((rvm (nth 1 caught)))
+          (if (nth 0 rvm)
+              (list #t (nth 1 rvm) "" "" 0 0)
+              (bsfrg-eval-try-expr-normal form env)))
+        (list #f (nth 1 caught) "runtime" bsfrg-eval-current-file 0 0))))
+
+(define (bsfrg-eval-try-expr-normal form env)
+  (let ((saved-kind bsfrg-eval-error-kind)
+        (saved-file bsfrg-eval-error-file)
+        (saved-line bsfrg-eval-error-line)
+        (saved-column bsfrg-eval-error-column)
+        (saved-depth bsfrg-eval-call-depth)
+        (saved-location bsfrg-eval-location-entries)
+        (saved-current-file bsfrg-eval-current-file)
+        (saved-current-line bsfrg-eval-current-line)
+        (saved-current-column bsfrg-eval-current-column)
+        (saved-load bsfrg-eval-load-string-active))
+    (let ((condition-caught
+            (catch-result bsfrg-eval-user-condition-tag
+              (lambda ()
+                (let ((eval-caught
+                        (catch-result 'bsfrg-eval-error
+                          (lambda ()
+                            (let ((expanded
+                                    (bsfrg-eval-expand-form-datum
+                                      form bsfrg-eval-current-file)))
+                              (if (bsfrg-eval-top-define-datum? expanded)
+                                  (bsfrg-eval-top-form expanded)
+                                  (bsfrg-eval-expr expanded env)))))))
+                  (if (nth 0 eval-caught)
+                      (list 'success (nth 1 eval-caught))
+                      (list 'failure (nth 1 eval-caught)
+                            bsfrg-eval-error-kind
+                            bsfrg-eval-error-file
+                            bsfrg-eval-error-line
+                            bsfrg-eval-error-column)))))))
+      (let ((result
+              (if (nth 0 condition-caught)
+                  (let ((inner (nth 1 condition-caught)))
+                    (if (equal? (nth 0 inner) 'success)
+                        (list #t (nth 1 inner) "" "" 0 0)
+                        (list #f (nth 1 inner) (nth 2 inner)
+                              (nth 3 inner) (nth 4 inner) (nth 5 inner))))
+                  (list #f "Uncaught thrown condition" "condition" "" 0 0))))
+        (set! bsfrg-eval-error-kind saved-kind)
+        (set! bsfrg-eval-error-file saved-file)
+        (set! bsfrg-eval-error-line saved-line)
+        (set! bsfrg-eval-error-column saved-column)
+        (set! bsfrg-eval-call-depth saved-depth)
+        (set! bsfrg-eval-location-entries saved-location)
+        (set! bsfrg-eval-current-file saved-current-file)
+        (set! bsfrg-eval-current-line saved-current-line)
+        (set! bsfrg-eval-current-column saved-current-column)
+        (set! bsfrg-eval-load-string-active saved-load)
+        result))))
+
+(define (bsfrg-eval-top-define-datum? datum)
+  (and (pair? datum)
+       (symbol? (car datum))
+       (or (equal? (car datum) 'define)
+           (equal? (car datum) 'define-persistent))))
+
+(define (bsfrg-eval-load-string-forms-loop nodes env last)
+  (if (null? nodes)
+      last
+      (let ((node (car nodes)))
+        (if (bsfrg-eval-procedural-macro-def? node)
+            (begin
+              (bsfrg-eval-register-proc-macro node "<string>")
+              (bsfrg-eval-load-string-forms-loop (cdr nodes) env last))
+            (let* ((proc (bsfrg-eval-expand-proc-node node "<string>"))
+                   (expanded (bsfrg-expand-node proc "<string>" 0))
+                   (annotated (bsfrg-eval-annotate-node
+                                expanded "<string>"
+                                bsfrg-eval-location-entries))
+                   (datum (nth 0 annotated))
+                   (entries (nth 1 annotated)))
+              (set! bsfrg-eval-location-entries entries)
+              (set! bsfrg-eval-current-file "<string>")
+              (set! bsfrg-eval-current-line (bsfrg-node-line expanded))
+              (set! bsfrg-eval-current-column (bsfrg-node-column expanded))
+              (bsfrg-eval-location-update datum)
+              (let ((value
+                      (if (bsfrg-eval-top-define-datum? datum)
+                          (bsfrg-eval-top-form datum)
+                          (bsfrg-eval-expr datum env))))
+                (bsfrg-eval-load-string-forms-loop
+                  (cdr nodes) env value)))))))
+
+(define (bsfrg-eval-load-string text env)
+  (let ((read (bsfrg-r-read-all-result-named text "<string>")))
+    (if (not (nth 0 read))
+        (bsfrg-eval-fail-at
+          (nth 1 read) (nth 2 read) (nth 3 read)
+          (nth 4 read) (nth 5 read))
+        (let ((saved-location bsfrg-eval-location-entries)
+              (saved-current-file bsfrg-eval-current-file)
+              (saved-current-line bsfrg-eval-current-line)
+              (saved-current-column bsfrg-eval-current-column)
+              (saved-load bsfrg-eval-load-string-active)
+              (saved-expand-macros bsfrg-expand-macros))
+          (set! bsfrg-eval-location-entries nil)
+          (set! bsfrg-eval-load-string-active #t)
+          (let ((caught
+                  (catch-result 'bsfrg-eval-error
+                    (lambda ()
+                      (let ((collected
+                              (bsfrg-macro-collect-top
+                                (nth 1 read) "<string>")))
+                        (set! bsfrg-expand-macros (nth 0 collected))
+                        (bsfrg-eval-load-string-forms-loop
+                          (nth 1 collected) env nil))))))
+            (let ((message
+                    (if (nth 0 caught)
+                        #f
+                        (if (string? (nth 1 caught))
+                            (nth 1 caught)
+                            (bsfrg-eval-result-message (nth 1 caught)))))
+                  (kind bsfrg-eval-error-kind)
+                  (file bsfrg-eval-error-file)
+                  (line bsfrg-eval-error-line)
+                  (column bsfrg-eval-error-column))
+              (set! bsfrg-eval-location-entries saved-location)
+              (set! bsfrg-eval-current-file saved-current-file)
+              (set! bsfrg-eval-current-line saved-current-line)
+              (set! bsfrg-eval-current-column saved-current-column)
+              (set! bsfrg-eval-load-string-active saved-load)
+              (set! bsfrg-expand-macros saved-expand-macros)
+              (if (nth 0 caught)
+                  (nth 1 caught)
+                  (bsfrg-eval-fail-at message kind file line column))))))))
+
+(define (bsfrg-eval-nested-load-result path)
+  (let ((loaded (bsfrg-load-source-result path)))
+    (if (not (nth 0 loaded))
+        (list #f (bsfrg-eval-result-message loaded))
+        (let ((saved-location bsfrg-eval-location-entries)
+              (saved-current-file bsfrg-eval-current-file)
+              (saved-current-line bsfrg-eval-current-line)
+              (saved-current-column bsfrg-eval-current-column)
+              (saved-load bsfrg-eval-load-string-active)
+              (saved-expand-macros bsfrg-expand-macros))
+          (set! bsfrg-eval-location-entries nil)
+          (set! bsfrg-eval-current-file path)
+          (set! bsfrg-eval-current-line 0)
+          (set! bsfrg-eval-current-column 0)
+          (set! bsfrg-eval-load-string-active #f)
+          (let ((caught
+                  (catch-result 'bsfrg-eval-error
+                    (lambda ()
+                      (let ((collected
+                              (bsfrg-macro-collect-top (nth 1 loaded) path)))
+                        (set! bsfrg-expand-macros (nth 0 collected))
+                        (bsfrg-eval-run-forms-seq (nth 1 collected) path))))))
+            (let ((message
+                    (if (nth 0 caught)
+                        #f
+                        (if (string? (nth 1 caught))
+                            (nth 1 caught)
+                            (bsfrg-eval-result-message (nth 1 caught)))))
+                  (kind bsfrg-eval-error-kind)
+                  (file bsfrg-eval-error-file)
+                  (line bsfrg-eval-error-line)
+                  (column bsfrg-eval-error-column))
+              (set! bsfrg-eval-location-entries saved-location)
+              (set! bsfrg-eval-current-file saved-current-file)
+              (set! bsfrg-eval-current-line saved-current-line)
+              (set! bsfrg-eval-current-column saved-current-column)
+              (set! bsfrg-eval-load-string-active saved-load)
+              (set! bsfrg-expand-macros saved-expand-macros)
+              (if (nth 0 caught)
+                  (list #t (nth 1 caught))
+                  (list #f message kind file line column))))))))
+
+; ---------------------------------------------------------------- builtins
+
+(define (bsfrg-eval-expect-count args count name)
+  (cond
+    ((= count 0)
+     (if (null? args)
+         #t
+         (bsfrg-eval-fail
+           (string-append "wrong argument count for "
+                          (bsfrg-eval-symbol-name name)))))
+    ((= count 1)
+     (if (and (pair? args) (null? (cdr args)))
+         #t
+         (bsfrg-eval-fail
+           (string-append "wrong argument count for "
+                          (bsfrg-eval-symbol-name name)))))
+    ((= count 2)
+     (if (and (pair? args) (pair? (cdr args))
+              (null? (cdr (cdr args))))
+         #t
+         (bsfrg-eval-fail
+           (string-append "wrong argument count for "
+                          (bsfrg-eval-symbol-name name)))))
+    ((= count 3)
+     (if (and (pair? args) (pair? (cdr args))
+              (pair? (cdr (cdr args)))
+              (null? (cdr (cdr (cdr args)))))
+         #t
+         (bsfrg-eval-fail
+           (string-append "wrong argument count for "
+                          (bsfrg-eval-symbol-name name)))))
+    ((not (= (bsfrg-eval-list-length args) count))
+     (bsfrg-eval-fail
+       (string-append "wrong argument count for "
+                      (bsfrg-eval-symbol-name name))))
+    (else #t)))
+
+(define (bsfrg-eval-expect-number value name)
+  (if (not (number? value))
+      (bsfrg-eval-fail
+        (string-append "number expected for " (bsfrg-eval-symbol-name name))))
+  value)
+
+(define (bsfrg-eval-expect-integer value name)
+  (if (not (integer? value))
+      (bsfrg-eval-fail
+        (string-append "integer expected for " (bsfrg-eval-symbol-name name))))
+  value)
+
+(define (bsfrg-eval-expect-string value name)
+  (if (not (string? value))
+      (bsfrg-eval-fail
+        (string-append "string expected for " (bsfrg-eval-symbol-name name))))
+  value)
+
+(define (bsfrg-eval-expect-pair value name)
+  (if (not (pair? value))
+      (bsfrg-eval-fail
+        (string-append "pair expected for " (bsfrg-eval-symbol-name name))))
+  value)
+
+(define (bsfrg-eval-expect-index value name)
+  (if (not (integer? value))
+      (bsfrg-eval-fail
+        (string-append "integer expected for " (bsfrg-eval-symbol-name name))))
+  (if (< value 0)
+      (bsfrg-eval-fail
+        (string-append "nonnegative index expected for "
+                       (bsfrg-eval-symbol-name name))))
+  value)
+
+(define (bsfrg-eval-add-list args acc)
+  (cond
+    ((null? args) acc)
+    (else
+     (bsfrg-eval-add-list (cdr args)
+       (+ acc (bsfrg-eval-expect-number (car args) '+))))))
+
+(define (bsfrg-eval-mul-list args acc)
+  (cond
+    ((null? args) acc)
+    (else
+     (bsfrg-eval-mul-list (cdr args)
+       (* acc (bsfrg-eval-expect-number (car args) '*))))))
+
+(define (bsfrg-eval-sub-list args acc)
+  (cond
+    ((null? args) acc)
+    (else
+     (bsfrg-eval-sub-list (cdr args)
+       (- acc (bsfrg-eval-expect-number (car args) '-))))))
+
+(define (bsfrg-eval-div2 a b)
+  (bsfrg-eval-expect-number a '/)
+  (bsfrg-eval-expect-number b '/)
+  (if (= b 0)
+      (bsfrg-eval-fail "division by zero")
+      (/ a b)))
+
+(define (bsfrg-eval-div-list args acc)
+  (cond
+    ((null? args) acc)
+    (else
+     (bsfrg-eval-div-list (cdr args) (bsfrg-eval-div2 acc (car args))))))
+
+(define (bsfrg-eval-compare-list op args first)
+  (cond
+    ((null? args) #t)
+    (else
+     (let ((next (car args)))
+       (if (bsfrg-eval-compare op first next)
+           (bsfrg-eval-compare-list op (cdr args) next)
+           #f)))))
+
+(define (bsfrg-eval-compare op a b)
+  (bsfrg-eval-expect-number a op)
+  (bsfrg-eval-expect-number b op)
+  (cond
+    ((equal? op '<) (< a b))
+    ((equal? op '>) (> a b))
+    ((equal? op '<=) (<= a b))
+    ((equal? op '>=) (>= a b))
+    ((equal? op '=) (= a b))
+    (else (bsfrg-eval-fail "unknown comparison operator"))))
+
+(define (bsfrg-eval-equal-list args first)
+  (cond
+    ((null? args) #t)
+    (else
+     (let ((next (car args)))
+       (if (equal? first next)
+           (bsfrg-eval-equal-list (cdr args) next)
+           #f)))))
+
+(define (bsfrg-eval-string-append-list args acc)
+  (cond
+    ((null? args) acc)
+    (else
+     (bsfrg-eval-string-append-list (cdr args)
+       (string-append acc
+         (bsfrg-eval-expect-string (car args) 'string-append))))))
+
+(define (bsfrg-eval-append-list args)
+  (cond
+    ((null? args) nil)
+    ((null? (cdr args))
+     (if (bsfrg-eval-list? (car args))
+         (car args)
+         (bsfrg-eval-fail "append expects proper lists")))
+    (else
+     (let ((left (car args)))
+       (if (not (bsfrg-eval-list? left))
+           (bsfrg-eval-fail "append expects proper lists"))
+       (bsfrg-eval-append2 left (bsfrg-eval-append-list (cdr args)))))))
+
+(define (bsfrg-eval-map-list env fn xs)
+  (cond
+    ((null? xs) nil)
+    ((pair? xs)
+     (cons (bsfrg-eval-apply-value env fn (list (car xs)))
+           (bsfrg-eval-map-list env fn (cdr xs))))
+    (else (bsfrg-eval-fail "map expects a proper list"))))
+
+(define (bsfrg-eval-filter-list env fn xs acc)
+  (cond
+    ((null? xs) (bsfrg-eval-reverse-list acc nil))
+    ((pair? xs)
+     (if (bsfrg-eval-apply-value env fn (list (car xs)))
+         (bsfrg-eval-filter-list env fn (cdr xs) (cons (car xs) acc))
+         (bsfrg-eval-filter-list env fn (cdr xs) acc)))
+    (else (bsfrg-eval-fail "filter expects a proper list"))))
+
+(define (bsfrg-eval-apply-native fn args)
+  (apply fn args))
+
+(define bsfrg-eval-builtin-symbols
+  (list
+        '+ '- '* '/ '= '<
+        '> '<= '>= 'not 'cons 'list
+        'car 'cdr 'pair? 'null? 'length 'nth
+        'append 'reverse 'apply 'map 'filter 'equal?
+        'eq? 'string? 'symbol? 'number? 'integer? 'string-append
+        'string-byte-length 'string-byte-code 'string-byte-take 'string-byte-drop 'string->symbol 'string->number
+        'write-to-string 'print 'floor 'sqrt 'bit-and 'bit-or 'bit-xor 'bit-not 'bit-shl 'bit-shr 'string-utf8-length 'string-utf8-first-char
+        'string-utf8-take 'string-utf8-drop 'string-utf8-rest 'string-utf8-pop 'string-utf8-codepoints 'random-u32
+        'callable? 'entity-create 'entity-get 'entity-set 'read-data-file 'load-file
+        'file-read 'file-exists? 'string-byte-slice 'gensym 'write-data 'special-forms
+        'special-form-info 'getenv 'dir-list 'file-directory? 'file-delete 'file-write
+        'file-read-lines 'project-file 'string-split-lines 'read-data 'read-all 'try-eval
+        'engine-user-config-path 'engine-cache-path 'engine-source-stamp 'input-text-mode 'source-forms 'source-spans
+        'engine-run-project-test 'macroexpand 'eval 'eval-global 'values 'call-with-values
+        'catch 'catch-result 'throw 'bindings 'macro? 'special-form?
+        'syntax-alias 'current-environment
+        'value-location 'load-string 'load-string-global 'error))
+
+(define (bsfrg-eval-builtin? name)
+  (or (equal? name '+) (equal? name '-) (equal? name '*)
+      (equal? name '/) (equal? name '=) (equal? name '<)
+      (equal? name '>) (equal? name '<=) (equal? name '>=)
+      (equal? name 'not) (equal? name 'cons) (equal? name 'list)
+      (equal? name 'car) (equal? name 'cdr) (equal? name 'pair?)
+      (equal? name 'null?) (equal? name 'length) (equal? name 'nth)
+      (equal? name 'append) (equal? name 'reverse)
+      (equal? name 'apply) (equal? name 'map) (equal? name 'filter)
+      (equal? name 'equal?) (equal? name 'eq?)
+      (equal? name 'string?) (equal? name 'symbol?)
+      (equal? name 'number?) (equal? name 'integer?)
+      (equal? name 'string-append)
+      (equal? name 'string-byte-length)
+      (equal? name 'string-byte-code)
+      (equal? name 'string-byte-take)
+      (equal? name 'string-byte-drop)
+      (equal? name 'string->symbol) (equal? name 'string->number)
+      (equal? name 'write-to-string) (equal? name 'print)
+      (equal? name 'floor) (equal? name 'sqrt)
+      (equal? name 'bit-and) (equal? name 'bit-or)
+      (equal? name 'bit-xor) (equal? name 'bit-not)
+      (equal? name 'bit-shl) (equal? name 'bit-shr)
+      (equal? name 'string-utf8-length)
+      (equal? name 'string-utf8-first-char)
+      (equal? name 'string-utf8-take)
+      (equal? name 'string-utf8-drop)
+      (equal? name 'string-utf8-rest)
+      (equal? name 'string-utf8-pop)
+      (equal? name 'string-utf8-codepoints)
+      (equal? name 'random-u32)
+      (equal? name 'callable?)
+      (equal? name 'entity-create) (equal? name 'entity-get)
+      (equal? name 'entity-set) (equal? name 'read-data-file)
+      (equal? name 'load-file)
+      (equal? name 'file-read) (equal? name 'file-exists?)
+      (equal? name 'string-byte-slice) (equal? name 'gensym)
+      (equal? name 'write-data) (equal? name 'special-forms)
+      (equal? name 'special-form-info)
+      (equal? name 'getenv) (equal? name 'dir-list)
+      (equal? name 'file-directory?) (equal? name 'file-delete)
+      (equal? name 'file-write) (equal? name 'file-read-lines)
+      (equal? name 'project-file) (equal? name 'string-split-lines)
+      (equal? name 'read-data) (equal? name 'read-all)
+      (equal? name 'try-eval)
+      (equal? name 'engine-user-config-path)
+      (equal? name 'engine-cache-path)
+      (equal? name 'engine-source-stamp)
+      (equal? name 'input-text-mode)
+      (equal? name 'source-forms) (equal? name 'source-spans)
+      (equal? name 'engine-run-project-test)
+      (equal? name 'macroexpand) (equal? name 'eval) (equal? name 'eval-global)
+      (equal? name 'values) (equal? name 'call-with-values)
+      (equal? name 'catch) (equal? name 'catch-result) (equal? name 'throw)
+      (equal? name 'bindings) (equal? name 'macro?)
+      (equal? name 'special-form?)
+      (equal? name 'syntax-alias) (equal? name 'current-environment)
+      (equal? name 'value-location)
+      (equal? name 'load-string) (equal? name 'load-string-global)
+      (equal? name 'error)))
+
+(define (bsfrg-eval-call-builtin env name args)
+  (cond
+    ((equal? name 'entity-get)
+     (bsfrg-eval-expect-count args 2 name)
+     (entity-get (car args) (nth 1 args)))
+    ((equal? name 'entity-set)
+     (bsfrg-eval-expect-count args 3 name)
+     (entity-set (car args) (nth 1 args) (nth 2 args)))
+    ((equal? name 'nth)
+     (bsfrg-eval-expect-count args 2 name)
+     (bsfrg-eval-nth-safe (nth 1 args)
+       (bsfrg-eval-expect-index (car args) name)))
+    ((equal? name 'string-append)
+     (bsfrg-eval-string-append-list args ""))
+    ((equal? name 'string-byte-length)
+     (bsfrg-eval-expect-count args 1 name)
+     (string-byte-length (bsfrg-eval-expect-string (car args) name)))
+    ((equal? name 'string-byte-code)
+     (bsfrg-eval-expect-count args 2 name)
+     (let ((s (bsfrg-eval-expect-string (car args) name))
+           (i (bsfrg-eval-expect-index (nth 1 args) name)))
+       (if (>= i (string-byte-length s))
+           (bsfrg-eval-fail "string byte index out of range"))
+       (string-byte-code s i)))
+    ((equal? name 'string-byte-take)
+     (bsfrg-eval-expect-count args 2 name)
+     (string-byte-take (bsfrg-eval-expect-string (car args) name)
+       (bsfrg-eval-expect-index (nth 1 args) name)))
+    ((equal? name 'string-byte-drop)
+     (bsfrg-eval-expect-count args 2 name)
+     (string-byte-drop (bsfrg-eval-expect-string (car args) name)
+       (bsfrg-eval-expect-index (nth 1 args) name)))
+    ((equal? name 'floor)
+     (bsfrg-eval-expect-count args 1 name)
+     (floor (bsfrg-eval-expect-number (car args) name)))
+    ((equal? name 'bit-and)
+     (bsfrg-eval-expect-count args 2 name)
+     (bit-and (bsfrg-eval-expect-integer (car args) name)
+              (bsfrg-eval-expect-integer (nth 1 args) name)))
+    ((equal? name 'bit-or)
+     (bsfrg-eval-expect-count args 2 name)
+     (bit-or (bsfrg-eval-expect-integer (car args) name)
+             (bsfrg-eval-expect-integer (nth 1 args) name)))
+    ((equal? name 'bit-xor)
+     (bsfrg-eval-expect-count args 2 name)
+     (bit-xor (bsfrg-eval-expect-integer (car args) name)
+              (bsfrg-eval-expect-integer (nth 1 args) name)))
+    ((equal? name 'bit-not)
+     (bsfrg-eval-expect-count args 1 name)
+     (bit-not (bsfrg-eval-expect-integer (car args) name)))
+    ((equal? name 'bit-shl)
+     (bsfrg-eval-expect-count args 2 name)
+     (bit-shl (bsfrg-eval-expect-integer (car args) name)
+              (bsfrg-eval-expect-integer (nth 1 args) name)))
+    ((equal? name 'bit-shr)
+     (bsfrg-eval-expect-count args 2 name)
+     (bit-shr (bsfrg-eval-expect-integer (car args) name)
+              (bsfrg-eval-expect-integer (nth 1 args) name)))
+    ((equal? name 'write-to-string)
+     (bsfrg-eval-expect-count args 1 name)
+     (write-to-string (car args)))
+    ((equal? name 'equal?)
+     (bsfrg-eval-expect-count args 2 name)
+     (equal? (car args) (nth 1 args)))
+    ((equal? name 'length)
+     (bsfrg-eval-expect-count args 1 name)
+     (bsfrg-eval-list-length (car args)))
+    ((equal? name 'list) args)
+    ((equal? name 'cons)
+     (bsfrg-eval-expect-count args 2 name)
+     (cons (car args) (nth 1 args)))
+    ((equal? name 'car)
+     (bsfrg-eval-expect-count args 1 name)
+     (car (bsfrg-eval-expect-pair (car args) name)))
+    ((equal? name 'cdr)
+     (bsfrg-eval-expect-count args 1 name)
+     (cdr (bsfrg-eval-expect-pair (car args) name)))
+    ((equal? name 'null?)
+     (bsfrg-eval-expect-count args 1 name)
+     (null? (car args)))
+    ((equal? name 'pair?)
+     (bsfrg-eval-expect-count args 1 name)
+     (pair? (car args)))
+    ((equal? name '+)
+     (cond
+       ((null? args) 0)
+       ((null? (cdr args))
+        (bsfrg-eval-expect-number (car args) '+))
+       ((null? (cdr (cdr args)))
+        (+ (bsfrg-eval-expect-number (car args) '+)
+           (bsfrg-eval-expect-number (nth 1 args) '+)))
+       (else (bsfrg-eval-add-list args 0))))
+    ((equal? name '-)
+     (if (null? args)
+         (bsfrg-eval-fail "wrong argument count for -")
+         (if (null? (cdr args))
+             (- 0 (bsfrg-eval-expect-number (car args) '-))
+             (let ((first (bsfrg-eval-expect-number (car args) '-)))
+               (if (null? (cdr (cdr args)))
+                   (- first (bsfrg-eval-expect-number (nth 1 args) '-))
+                   (bsfrg-eval-sub-list (cdr args) first))))))
+    ((equal? name '*)
+     (cond
+       ((null? args) 1)
+       ((null? (cdr args))
+        (bsfrg-eval-expect-number (car args) '*))
+       ((null? (cdr (cdr args)))
+        (* (bsfrg-eval-expect-number (car args) '*)
+           (bsfrg-eval-expect-number (nth 1 args) '*)))
+       (else (bsfrg-eval-mul-list args 1))))
+    ((equal? name '/)
+     (if (null? args)
+         (bsfrg-eval-fail "wrong argument count for /")
+         (if (null? (cdr args))
+             (bsfrg-eval-div2 1 (car args))
+             (if (null? (cdr (cdr args)))
+                 (bsfrg-eval-div2 (car args) (nth 1 args))
+                 (bsfrg-eval-div-list (cdr args)
+                   (bsfrg-eval-expect-number (car args) '/))))))
+    ((equal? name 'print)
+     (bsfrg-eval-expect-count args 1 name)
+     (begin (print (car args)) nil))
+    ((or (equal? name '<) (equal? name '>) (equal? name '<=)
+         (equal? name '>=) (equal? name '=))
+     (if (null? args)
+         (bsfrg-eval-fail
+           (string-append "wrong argument count for " (bsfrg-eval-symbol-name name)))
+         (if (null? (cdr args))
+             (begin
+               (bsfrg-eval-expect-number (car args) name)
+               #t)
+             (if (null? (cdr (cdr args)))
+                 (let ((a (car args))
+                       (b (nth 1 args)))
+                   (cond
+                     ((equal? name '=) (equal? a b))
+                     ((equal? name '<)
+                      (< (bsfrg-eval-expect-number a '<)
+                         (bsfrg-eval-expect-number b '<)))
+                     ((equal? name '>)
+                      (> (bsfrg-eval-expect-number a '>)
+                         (bsfrg-eval-expect-number b '>)))
+                     ((equal? name '<=)
+                      (<= (bsfrg-eval-expect-number a '<=)
+                          (bsfrg-eval-expect-number b '<=)))
+                     (else
+                      (>= (bsfrg-eval-expect-number a '>=)
+                          (bsfrg-eval-expect-number b '>=)))))
+                 (if (equal? name '=)
+                     (bsfrg-eval-equal-list (cdr args) (car args))
+                     (bsfrg-eval-compare-list name (cdr args)
+                       (bsfrg-eval-expect-number (car args) name)))))))
+    ((equal? name 'not)
+     (bsfrg-eval-expect-count args 1 name)
+     (not (car args)))
+    ((equal? name 'append)
+     (bsfrg-eval-append-list args))
+    ((equal? name 'reverse)
+     (bsfrg-eval-expect-count args 1 name)
+     (if (not (bsfrg-eval-list? (car args)))
+         (bsfrg-eval-fail "reverse expects a proper list")
+         (bsfrg-eval-reverse-list (car args) nil)))
+    ((equal? name 'apply)
+     (bsfrg-eval-expect-count args 2 name)
+     (if (not (bsfrg-eval-list? (nth 1 args)))
+         (bsfrg-eval-fail "apply expects an argument list"))
+     (bsfrg-eval-apply-value env (car args) (nth 1 args)))
+    ((equal? name 'map)
+     (bsfrg-eval-expect-count args 2 name)
+     (if (not (bsfrg-eval-list? (nth 1 args)))
+         (bsfrg-eval-fail "map expects a proper list"))
+     (bsfrg-eval-map-list env (car args) (nth 1 args)))
+    ((equal? name 'filter)
+     (bsfrg-eval-expect-count args 2 name)
+     (if (not (bsfrg-eval-list? (nth 1 args)))
+         (bsfrg-eval-fail "filter expects a proper list"))
+     (bsfrg-eval-filter-list env (car args) (nth 1 args) nil))
+    ((equal? name 'eq?)
+     (bsfrg-eval-expect-count args 2 name)
+     (eq? (car args) (nth 1 args)))
+    ((equal? name 'string?)
+     (bsfrg-eval-expect-count args 1 name)
+     (string? (car args)))
+    ((equal? name 'symbol?)
+     (bsfrg-eval-expect-count args 1 name)
+     (symbol? (car args)))
+    ((equal? name 'number?)
+     (bsfrg-eval-expect-count args 1 name)
+     (number? (car args)))
+    ((equal? name 'integer?)
+     (bsfrg-eval-expect-count args 1 name)
+     (integer? (car args)))
+    ((equal? name 'string-utf8-length)
+     (bsfrg-eval-expect-count args 1 name)
+     (string-utf8-length (bsfrg-eval-expect-string (car args) name)))
+    ((equal? name 'string-utf8-first-char)
+     (bsfrg-eval-expect-count args 1 name)
+     (string-utf8-first-char (bsfrg-eval-expect-string (car args) name)))
+    ((equal? name 'string-utf8-take)
+     (bsfrg-eval-expect-count args 2 name)
+     (string-utf8-take (bsfrg-eval-expect-string (car args) name)
+       (bsfrg-eval-expect-index (nth 1 args) name)))
+    ((equal? name 'string-utf8-drop)
+     (bsfrg-eval-expect-count args 2 name)
+     (string-utf8-drop (bsfrg-eval-expect-string (car args) name)
+       (bsfrg-eval-expect-index (nth 1 args) name)))
+    ((equal? name 'string-utf8-rest)
+     (bsfrg-eval-expect-count args 1 name)
+     (string-utf8-rest (bsfrg-eval-expect-string (car args) name)))
+    ((equal? name 'string-utf8-pop)
+     (bsfrg-eval-expect-count args 1 name)
+     (string-utf8-pop (bsfrg-eval-expect-string (car args) name)))
+    ((equal? name 'string-utf8-codepoints)
+     (bsfrg-eval-expect-count args 1 name)
+     (string-utf8-codepoints (bsfrg-eval-expect-string (car args) name)))
+    ((equal? name 'random-u32)
+     (if (not (null? args))
+         (bsfrg-eval-fail "random-u32 expects no arguments")
+         (random-u32)))
+    ((equal? name 'string->symbol)
+     (bsfrg-eval-expect-count args 1 name)
+     (string->symbol (bsfrg-eval-expect-string (car args) name)))
+    ((equal? name 'string->number)
+     (bsfrg-eval-expect-count args 1 name)
+     (string->number (bsfrg-eval-expect-string (car args) name)))
+    ((equal? name 'sqrt)
+     (bsfrg-eval-expect-count args 1 name)
+     (sqrt (bsfrg-eval-expect-number (car args) name)))
+    ((equal? name 'callable?)
+     (bsfrg-eval-expect-count args 1 name)
+     (let ((value (car args)))
+       (or (bsfrg-eval-closure? value)
+           (and (pair? value)
+                (equal? (car value) 'rvm-closure)
+                (pair? (cdr value))
+                (number? (nth 1 value)))
+           (callable? value))))
+    ((equal? name 'entity-create)
+     (bsfrg-eval-expect-count args 1 name)
+     (entity-create (bsfrg-eval-expect-string (car args) name)))
+    ((equal? name 'read-data-file)
+     (bsfrg-eval-expect-count args 1 name)
+     (read-data-file (bsfrg-eval-expect-string (car args) name)))
+    ((equal? name 'load-file)
+     (bsfrg-eval-expect-count args 1 name)
+     (let* ((path (bsfrg-eval-expect-string (car args) name))
+            (loaded (if bsfrg-eval-transaction-active
+                        (bsfrg-eval-nested-load-result path)
+                        (bsfrg-eval-file-result path))))
+       (if (nth 0 loaded)
+           #t
+           (bsfrg-eval-fail (bsfrg-eval-result-message loaded)))))
+    ((equal? name 'file-read)
+     (bsfrg-eval-expect-count args 1 name)
+     (file-read (bsfrg-eval-expect-string (car args) name)))
+    ((equal? name 'file-exists?)
+     (bsfrg-eval-expect-count args 1 name)
+     (file-exists? (bsfrg-eval-expect-string (car args) name)))
+    ((equal? name 'string-byte-slice)
+     (bsfrg-eval-expect-count args 3 name)
+     (string-byte-slice (bsfrg-eval-expect-string (car args) name)
+       (bsfrg-eval-expect-index (nth 1 args) name)
+       (bsfrg-eval-expect-index (nth 2 args) name)))
+    ((equal? name 'gensym)
+     (if (null? args)
+         (gensym)
+         (if (null? (cdr args))
+             (gensym (bsfrg-eval-expect-string (car args) name))
+             (bsfrg-eval-fail "wrong argument count for gensym"))))
+    ((equal? name 'write-data)
+     (bsfrg-eval-expect-count args 1 name)
+     (write-data (car args)))
+    ((equal? name 'getenv)
+     (bsfrg-eval-expect-count args 1 name)
+     (getenv (bsfrg-eval-expect-string (car args) name)))
+    ((equal? name 'dir-list)
+     (bsfrg-eval-expect-count args 1 name)
+     (dir-list (bsfrg-eval-expect-string (car args) name)))
+    ((equal? name 'file-directory?)
+     (bsfrg-eval-expect-count args 1 name)
+     (file-directory? (bsfrg-eval-expect-string (car args) name)))
+    ((equal? name 'file-delete)
+     (bsfrg-eval-expect-count args 1 name)
+     (file-delete (bsfrg-eval-expect-string (car args) name)))
+    ((equal? name 'file-write)
+     (bsfrg-eval-expect-count args 2 name)
+     (file-write (bsfrg-eval-expect-string (car args) name)
+       (bsfrg-eval-expect-string (nth 1 args) name)))
+    ((equal? name 'file-read-lines)
+     (bsfrg-eval-expect-count args 1 name)
+     (let ((text (file-read (bsfrg-eval-expect-string (car args) name))))
+       (if (not (string? text))
+           nil
+           (bsfrg-eval-split-lines-result text 0 0 (string-byte-length text) nil))))
+    ((equal? name 'project-file)
+     (bsfrg-eval-expect-count args 1 name)
+     (bsfrg-eval-project-path
+       (bsfrg-eval-expect-string (car args) name)))
+    ((equal? name 'string-split-lines)
+     (bsfrg-eval-expect-count args 1 name)
+     (string-split-lines (bsfrg-eval-expect-string (car args) name)))
+    ((equal? name 'read-data)
+     (bsfrg-eval-expect-count args 1 name)
+     (let ((read (bsfrg-r-read-one-result
+                   (bsfrg-eval-expect-string (car args) name))))
+       (if (nth 0 read)
+           (let ((node (nth 1 read))
+                 (datum (bsfrg->datum (nth 1 read))))
+             (set! bsfrg-eval-last-read-datum datum)
+             (set! bsfrg-eval-last-read-location
+                   (list (bsfrg-node-line node) (bsfrg-node-column node)))
+             datum)
+           (bsfrg-eval-fail (bsfrg-eval-result-message read)))))
+    ((equal? name 'read-all)
+     (bsfrg-eval-expect-count args 1 name)
+     (let ((read (bsfrg-r-read-all-result
+                   (bsfrg-eval-expect-string (car args) name))))
+       (if (nth 0 read)
+           (map bsfrg->datum (nth 1 read))
+           (bsfrg-eval-fail (bsfrg-eval-result-message read)))))
+    ((equal? name 'macroexpand)
+     (bsfrg-eval-expect-count args 1 name)
+     (let ((form (car args)))
+       (if (and (pair? form) (symbol? (car form)))
+           (let ((entry (bsfrg-eval-macro-find
+                          (car form) bsfrg-eval-macros)))
+             (if entry
+                 (bsfrg-eval-apply-closure (cdr entry) (cdr form))
+                 (if (not (null? (bsfrg-macro-find (car form) bsfrg-expand-macros)))
+                     (bsfrg-eval-expand-form-datum
+                       form bsfrg-eval-current-file)
+                     form)))
+           form)))
+    ((equal? name 'eval)
+     (bsfrg-eval-expect-count args 1 name)
+     (bsfrg-eval-expr
+       (bsfrg-eval-expand-form-datum (car args) bsfrg-eval-current-file)
+       env))
+    ((equal? name 'eval-global)
+     (bsfrg-eval-expect-count args 1 name)
+     (bsfrg-eval-expr
+       (bsfrg-eval-expand-form-datum (car args) bsfrg-eval-current-file)
+       nil))
+    ((equal? name 'values)
+     (if (and (pair? args) (null? (cdr args)))
+         (car args)
+         (cons 'bsfrg-multiple-values args)))
+    ((equal? name 'call-with-values)
+     (bsfrg-eval-expect-count args 2 name)
+     (let ((produced (bsfrg-eval-apply-value env (car args) nil)))
+       (let ((consumer-args
+               (if (and (pair? produced)
+                        (equal? (car produced) 'bsfrg-multiple-values))
+                   (cdr produced)
+                   (list produced))))
+         (bsfrg-eval-apply-value env (nth 1 args) consumer-args))))
+    ((equal? name 'load-string)
+     (bsfrg-eval-expect-count args 1 name)
+     (bsfrg-eval-load-string
+       (bsfrg-eval-expect-string (car args) name) env))
+    ((equal? name 'load-string-global)
+     (bsfrg-eval-expect-count args 1 name)
+     (bsfrg-eval-load-string
+       (bsfrg-eval-expect-string (car args) name) nil))
+    ((equal? name 'catch)
+     (bsfrg-eval-expect-count args 2 name)
+     (nth 1 (bsfrg-eval-catch-run (car args) (nth 1 args) env)))
+    ((equal? name 'catch-result)
+     (bsfrg-eval-expect-count args 2 name)
+     (bsfrg-eval-catch-run (car args) (nth 1 args) env))
+    ((equal? name 'throw)
+     (bsfrg-eval-expect-count args 2 name)
+     (throw bsfrg-eval-user-condition-tag (list (car args) (nth 1 args))))
+    ((equal? name 'bindings)
+     (if (> (bsfrg-eval-list-length args) 1)
+         (bsfrg-eval-fail "bindings expects zero or one argument")
+         (bsfrg-eval-bindings-list env
+           (if (pair? args) (car args) #f))))
+    ((equal? name 'macro?)
+     (bsfrg-eval-expect-count args 1 name)
+     (bsfrg-eval-macro-value? (car args)))
+    ((equal? name 'current-environment)
+     (bsfrg-eval-expect-count args 0 name)
+     env)
+    ((equal? name 'syntax-alias)
+     (bsfrg-eval-expect-count args 2 name)
+     (let* ((environment (car args))
+            (symbol (nth 1 args)))
+       (if (or (not (pair? environment)) (not (symbol? symbol)))
+           nil
+           (let ((cell (bsfrg-eval-env-find environment symbol)))
+             (if cell
+                 (let ((alias (gensym "__hyg_")))
+                   (if (symbol? alias)
+                       (begin
+                         (bsfrg-eval-define-alias alias
+                           (bsfrg-eval-cell-ref cell))
+                         alias)
+                       nil))
+                 nil)))))
+    ((equal? name 'special-form?)
+     (bsfrg-eval-expect-count args 1 name)
+     (and (symbol? (car args))
+          (not (null? (bsfrg-eval-special-form-lookup (car args))))))
+    ((equal? name 'value-location)
+     (bsfrg-eval-expect-count args 1 name)
+     (if (and (not (null? bsfrg-eval-last-read-datum))
+              (eq? (car args) bsfrg-eval-last-read-datum))
+         bsfrg-eval-last-read-location
+         nil))
+    ((equal? name 'source-forms)
+     (bsfrg-eval-expect-count args 1 name)
+     (let ((read (bsfrg-r-read-all-result
+                   (bsfrg-eval-expect-string (car args) name))))
+       (if (nth 0 read)
+           (bsfrg-eval-source-forms (nth 1 read))
+           nil)))
+    ((equal? name 'source-spans)
+     (bsfrg-eval-expect-count args 1 name)
+     (let ((read (bsfrg-r-read-all-result
+                   (bsfrg-eval-expect-string (car args) name))))
+       (if (nth 0 read)
+           (bsfrg-eval-source-spans (nth 1 read))
+           nil)))
+    ((equal? name 'engine-run-project-test)
+     (bsfrg-eval-expect-count args 2 name)
+     (bsfrg-eval-run-project-test-result
+       (bsfrg-eval-expect-string (car args) name)
+       (bsfrg-eval-expect-string (nth 1 args) name)))
+    ((equal? name 'try-eval)
+     (bsfrg-eval-expect-count args 1 name)
+     (bsfrg-eval-try-expr (car args) env))
+    ((equal? name 'try-eval-global)
+     (bsfrg-eval-expect-count args 1 name)
+     (bsfrg-eval-try-expr (car args) nil))
+    ((equal? name 'engine-user-config-path)
+     (if (or (null? args) (> (bsfrg-eval-list-length args) 2))
+         (bsfrg-eval-fail
+           "engine-user-config-path expects (name [create])")
+         (let* ((filename (bsfrg-eval-expect-string (car args) name))
+                (create (if (null? (cdr args)) #f (nth 1 args)))
+                (directory (bsfrg-eval-config-directory)))
+           (if create (mkdir directory) #t)
+           (bsfrg-eval-path-join directory filename))))
+    ((equal? name 'engine-cache-path)
+     (bsfrg-eval-expect-count args 1 name)
+     (let* ((key (bsfrg-eval-expect-string (car args) name))
+            (directory (bsfrg-eval-cache-directory)))
+       (mkdir directory)
+       (bsfrg-eval-path-join directory
+         (string-append (bsfrg-eval-cache-key-name key) ".rvm"))))
+    ((equal? name 'engine-source-stamp)
+     (bsfrg-eval-expect-count args 1 name)
+     (write-to-string (car args)))
+    ((equal? name 'input-text-mode)
+     nil)
+    ((equal? name 'special-forms)
+     (bsfrg-eval-expect-count args 0 name)
+     (bsfrg-eval-special-form-names bsfrg-eval-special-forms))
+    ((equal? name 'special-form-info)
+     (bsfrg-eval-expect-count args 1 name)
+     (if (symbol? (car args))
+         (let ((entry (bsfrg-eval-special-form-lookup (car args))))
+           (if (null? entry)
+               nil
+               (list (nth 1 entry) (nth 2 entry))))
+         nil))
+    ((equal? name 'error)
+     (bsfrg-eval-expect-count args 1 name)
+     (if (string? (car args))
+         (bsfrg-eval-fail (car args))
+         (bsfrg-eval-fail (write-to-string (car args)))))
+    (else
+     (bsfrg-eval-fail
+       (string-append "unknown builtin: " (bsfrg-eval-symbol-name name))))))
+
+; ---------------------------------------------------- closures and calls
+
+(define (bsfrg-eval-closure? value)
+  (cond
+    ((pair? value)
+     (if (equal? (car value) bsfrg-eval-closure-marker)
+         (if (pair? (cdr value))
+             (if (pair? (cdr (cdr value)))
+                 (if (pair? (cdr (cdr (cdr value))))
+                     (if (pair? (cdr (cdr (cdr (cdr value)))))
+                         #t
+                         #f)
+                     #f)
+                 #f)
+             #f)
+         #f))
+    (else #f)))
+
+(define (bsfrg-eval-symbol-list? params)
+  (cond
+    ((null? params) #t)
+    ((pair? params)
+     (if (symbol? (car params))
+         (bsfrg-eval-symbol-list? (cdr params))
+         #f))
+    (else #f)))
+
+(define (bsfrg-eval-list-mutates? items name)
+  (cond
+    ((not (pair? items)) #f)
+    ((bsfrg-eval-form-mutates? (car items) name) #t)
+    (else (bsfrg-eval-list-mutates? (cdr items) name))))
+
+(define (bsfrg-eval-form-mutates? form name)
+  (cond
+    ((not (pair? form)) #f)
+    ((equal? (car form) 'quote) #f)
+    ((equal? (car form) 'lambda)
+     (let ((params (if (pair? (cdr form)) (nth 1 form) nil)))
+       (if (not (bsfrg-eval-symbol-list? params))
+           #t
+           (if (bsfrg-eval-member? name params)
+               #f
+               (bsfrg-eval-list-mutates? (cdr (cdr form)) name)))))
+    ((and (equal? (car form) 'set!)
+          (pair? (cdr form))
+          (equal? (nth 1 form) name))
+     #t)
+    (else (bsfrg-eval-list-mutates? form name))))
+
+(define (bsfrg-eval-mutated-params params body acc)
+  (if (null? params)
+      acc
+      (bsfrg-eval-mutated-params (cdr params) body
+        (if (bsfrg-eval-list-mutates? body (car params))
+            (cons (car params) acc)
+            acc))))
+
+(define (bsfrg-eval-mutation-info params body)
+  (if (bsfrg-eval-symbol-list? params)
+      (if (or (bsfrg-eval-member? '&rest params)
+              (bsfrg-eval-member? '&optional params))
+          #t
+          (bsfrg-eval-mutated-params params body nil))
+      #t))
+
+(define (bsfrg-eval-bind-static-params params args mutated frame)
+  (cond
+    ((null? params)
+     (if (null? args)
+         frame
+         (bsfrg-eval-fail "arity mismatch: too many arguments")))
+    ((null? args)
+     (bsfrg-eval-fail "arity mismatch: missing argument"))
+    (else
+     (let* ((name (car params))
+            (value (car args))
+            (cell (if (bsfrg-eval-member? name mutated)
+                      (bsfrg-eval-make-cell value)
+                      (cons value #f))))
+       (bsfrg-eval-bind-static-params
+         (cdr params) (cdr args) mutated
+         (cons (cons name cell) frame))))))
+
+(define (bsfrg-eval-frame-put name value frame)
+  (cons (cons name (bsfrg-eval-make-cell value)) frame))
+
+(define (bsfrg-eval-bind-pattern pattern value frame)
+  (cond
+    ((symbol? pattern)
+     (if (or (equal? pattern '&rest) (equal? pattern '&optional))
+         (bsfrg-eval-fail "invalid parameter name")
+         (bsfrg-eval-frame-put pattern value frame)))
+    ((null? pattern)
+     (if (null? value)
+         frame
+         (bsfrg-eval-fail "destructuring parameter arity mismatch")))
+    ((pair? pattern)
+     (if (not (pair? value))
+         (bsfrg-eval-fail "destructuring parameter expected a pair"))
+     (let ((next (bsfrg-eval-bind-pattern
+                   (car pattern) (car value) frame)))
+       (bsfrg-eval-bind-pattern (cdr pattern) (cdr value) next)))
+    (else (bsfrg-eval-fail "invalid parameter pattern"))))
+
+(define (bsfrg-eval-optional-binding? entry)
+  (and (pair? entry) (pair? (cdr entry))
+       (null? (cdr (cdr entry)))
+       (symbol? (car entry))))
+
+(define (bsfrg-eval-bind-optional-loop params args frame parent-env)
+  (cond
+    ((null? params) frame)
+    (else
+     (let ((entry (car params)))
+       (cond
+         ((and (symbol? entry) (equal? entry '&rest))
+          (if (not (and (pair? (cdr params))
+                        (symbol? (nth 1 params))
+                        (null? (cdr (cdr params)))))
+              (bsfrg-eval-fail "&rest expects one symbol parameter")
+              (bsfrg-eval-frame-put (nth 1 params) args frame)))
+         ((symbol? entry)
+          (if (pair? args)
+              (bsfrg-eval-bind-optional-loop
+                (cdr params) (cdr args)
+                (bsfrg-eval-frame-put entry (car args) frame)
+                parent-env)
+              (bsfrg-eval-bind-optional-loop
+                (cdr params) nil
+                (bsfrg-eval-frame-put entry nil frame)
+                parent-env)))
+         ((bsfrg-eval-optional-binding? entry)
+          (if (pair? args)
+              (bsfrg-eval-bind-optional-loop
+                (cdr params) (cdr args)
+                (bsfrg-eval-frame-put (car entry) (car args) frame)
+                parent-env)
+              (let ((default (bsfrg-eval-expr (nth 1 entry)
+                               (cons frame parent-env))))
+                (bsfrg-eval-bind-optional-loop
+                  (cdr params) nil
+                  (bsfrg-eval-frame-put (car entry) default frame)
+                  parent-env))))
+         (else (bsfrg-eval-fail "invalid &optional parameter")))))))
+
+(define (bsfrg-eval-bind-params-loop params args frame parent-env)
+  (cond
+    ((null? params)
+     (if (null? args)
+         frame
+         (bsfrg-eval-fail "arity mismatch: too many arguments")))
+    ((and (symbol? (car params)) (equal? (car params) '&optional))
+     (bsfrg-eval-bind-optional-loop (cdr params) args frame parent-env))
+    ((and (symbol? (car params)) (equal? (car params) '&rest))
+     (if (and (pair? (cdr params))
+              (symbol? (nth 1 params))
+              (null? (cdr (cdr params))))
+         (bsfrg-eval-frame-put (nth 1 params) args frame)
+         (bsfrg-eval-fail "&rest expects one symbol parameter")))
+    (else
+     (if (null? args)
+         (bsfrg-eval-fail "arity mismatch: missing argument")
+         (let ((next (bsfrg-eval-bind-pattern
+                       (car params) (car args) frame)))
+           (bsfrg-eval-bind-params-loop (cdr params) (cdr args)
+             next parent-env))))))
+
+(define (bsfrg-eval-bind-params params args parent-env)
+  (bsfrg-eval-bind-params-loop params args nil parent-env))
+
+(define (bsfrg-eval-inline-macro-def? expr)
+  (and (pair? expr)
+       (symbol? (car expr))
+       (or (equal? (car expr) 'defmacro)
+           (equal? (car expr) 'define-macro))))
+
+(define (bsfrg-eval-parse-inline-macro expr env)
+  (let ((head (car expr))
+        (first (nth 1 expr)))
+    (cond
+      ((pair? first)
+       (let ((name (car first))
+             (params (cdr first))
+             (body (cdr (cdr expr))))
+         (if (or (not (symbol? name)) (null? body))
+             (bsfrg-eval-fail "invalid local macro definition")
+             (list name
+                   (list bsfrg-eval-closure-marker params body env (bsfrg-eval-mutation-info params body))))))
+      ((and (symbol? first)
+            (pair? (cdr expr))
+            (pair? (nth 2 expr)))
+       (let ((params (nth 2 expr))
+             (body (cdr (cdr (cdr expr)))))
+         (if (null? body)
+             (bsfrg-eval-fail "invalid local macro definition")
+             (list first
+                   (list bsfrg-eval-closure-marker params body env (bsfrg-eval-mutation-info params body))))))
+      (else (bsfrg-eval-fail "invalid local macro definition")))))
+
+(define (bsfrg-eval-local-macro-value? value)
+  (and (pair? value) (equal? (car value) 'bsfrg-local-macro)))
+
+(define (bsfrg-eval-sequence exprs env)
+  (cond
+    ((null? exprs) nil)
+    ((bsfrg-eval-inline-macro-def? (car exprs))
+     (let* ((parsed (bsfrg-eval-parse-inline-macro (car exprs) env))
+            (name (nth 0 parsed))
+            (closure (nth 1 parsed))
+            (frame (list (cons name
+                          (bsfrg-eval-make-cell
+                            (list 'bsfrg-local-macro closure))))))
+       (if (null? (cdr exprs))
+           name
+           (bsfrg-eval-sequence (cdr exprs) (cons frame env)))))
+    ((null? (cdr exprs)) (bsfrg-eval-expr (car exprs) env))
+    (else
+     (begin
+       (bsfrg-eval-expr (car exprs) env)
+       (bsfrg-eval-sequence (cdr exprs) env)))))
+
+(define (bsfrg-eval-tail-call? value)
+  (and (pair? value) (equal? (car value) 'bsfrg-tail-call)))
+
+(define (bsfrg-eval-apply-closure-loop closure args)
+  (bsfrg-eval-maybe-gc)
+  (let* ((params (nth 1 closure))
+         (body (nth 2 closure))
+         (env (nth 3 closure))
+         (mutated (nth 4 closure)))
+    (let ((frame (if (equal? mutated #t)
+                     (bsfrg-eval-bind-params params args env)
+                     (bsfrg-eval-bind-static-params params args mutated nil))))
+      (let ((result (bsfrg-eval-tail-sequence body (cons frame env))))
+        (if (bsfrg-eval-tail-call? result)
+            (bsfrg-eval-apply-closure-loop
+              (nth 1 result) (nth 2 result))
+            result)))))
+
+(define (bsfrg-eval-apply-closure closure args)
+  (if (not (bsfrg-eval-closure? closure))
+      (bsfrg-eval-fail "value is not an interpreted closure"))
+  (bsfrg-eval-apply-closure-loop closure args))
+
+(define (bsfrg-eval-maybe-gc)
+  (if bsfrg-eval-gc-safe-points
+      (begin
+        (set! bsfrg-eval-gc-call-counter (+ bsfrg-eval-gc-call-counter 1))
+        (if (>= bsfrg-eval-gc-call-counter bsfrg-eval-gc-threshold)
+            (begin
+              (set! bsfrg-eval-gc-call-counter 0)
+              (let ((allocated (heap-allocated)))
+                (if (or (= bsfrg-eval-gc-last-alloc 0)
+                        (>= (- allocated bsfrg-eval-gc-last-alloc)
+                            bsfrg-eval-gc-headroom))
+                    (begin
+                      (gc-collect)
+                      (set! bsfrg-eval-gc-last-alloc allocated)
+                      #t)
+                    #t)))
+            #t))
+      #t))
+
+(define (bsfrg-eval-apply-value env value args)
+  (cond
+    ((bsfrg-eval-closure? value)
+     (set! bsfrg-eval-call-depth (+ bsfrg-eval-call-depth 1))
+     (if (> bsfrg-eval-call-depth bsfrg-eval-call-depth-limit)
+         (bsfrg-eval-fail "Recursion limit exceeded")
+         (let ((result (bsfrg-eval-apply-closure-loop value args)))
+           (set! bsfrg-eval-call-depth (- bsfrg-eval-call-depth 1))
+           result)))
+    ((symbol? value)
+     (if (bsfrg-eval-builtin? value)
+         (bsfrg-eval-call-builtin env value args)
+         (bsfrg-eval-fail
+           (string-append "unbound function: " (bsfrg-eval-symbol-name value)))))
+    ((callable? value)
+     (bsfrg-eval-apply-native value args))
+    (else
+     (bsfrg-eval-fail "value is not callable"))))
+
+; Native bridge closures for fixed arities 0..8. Compiled lambdas capture the
+; evaluator closure record as a normal tagged heap value, so the native GC marks
+; it correctly and precompiled callers can invoke swapped dispatch cells.
+(define (bsfrg-eval-make-bridge-0 fn)
+  (lambda () (bsfrg-eval-apply-closure fn nil)))
+(define (bsfrg-eval-make-bridge-1 fn)
+  (lambda (a) (bsfrg-eval-apply-closure fn (list a))))
+(define (bsfrg-eval-make-bridge-2 fn)
+  (lambda (a b) (bsfrg-eval-apply-closure fn (list a b))))
+(define (bsfrg-eval-make-bridge-3 fn)
+  (lambda (a b c) (bsfrg-eval-apply-closure fn (list a b c))))
+(define (bsfrg-eval-make-bridge-4 fn)
+  (lambda (a b c d) (bsfrg-eval-apply-closure fn (list a b c d))))
+(define (bsfrg-eval-make-bridge-5 fn)
+  (lambda (a b c d e) (bsfrg-eval-apply-closure fn (list a b c d e))))
+(define (bsfrg-eval-make-bridge-6 fn)
+  (lambda (a b c d e f)
+    (bsfrg-eval-apply-closure fn (list a b c d e f))))
+(define (bsfrg-eval-make-bridge-7 fn)
+  (lambda (a b c d e f g)
+    (bsfrg-eval-apply-closure fn (list a b c d e f g))))
+(define (bsfrg-eval-make-bridge-8 fn)
+  (lambda (a b c d e f g h)
+    (bsfrg-eval-apply-closure fn (list a b c d e f g h))))
+
+(define (bsfrg-eval-externalize value)
+  (if (not (bsfrg-eval-closure? value))
+      value
+      (let ((arity (bsfrg-eval-list-length (nth 1 value))))
+        (cond
+          ((= arity 0) (bsfrg-eval-make-bridge-0 value))
+          ((= arity 1) (bsfrg-eval-make-bridge-1 value))
+          ((= arity 2) (bsfrg-eval-make-bridge-2 value))
+          ((= arity 3) (bsfrg-eval-make-bridge-3 value))
+          ((= arity 4) (bsfrg-eval-make-bridge-4 value))
+          ((= arity 5) (bsfrg-eval-make-bridge-5 value))
+          ((= arity 6) (bsfrg-eval-make-bridge-6 value))
+          ((= arity 7) (bsfrg-eval-make-bridge-7 value))
+          ((= arity 8) (bsfrg-eval-make-bridge-8 value))
+          (else
+           (bsfrg-eval-fail
+             "lambda arity exceeds native bridge limit (8)"))))))
+
+; ------------------------------------------------------------- evaluator
+
+(define (bsfrg-eval-symbol-value name env)
+  (let ((cell (bsfrg-eval-lookup-cell env name)))
+    (cond
+      ((not cell)
+       (bsfrg-eval-fail
+         (string-append "unbound variable: "
+                        (bsfrg-eval-symbol-name name))))
+      ((eq? cell bsfrg-eval-builtin-marker) name)
+      (else (bsfrg-eval-cell-ref cell)))))
+
+(define (bsfrg-eval-eval-args exprs env)
+  (cond
+    ((null? exprs) nil)
+    (else
+     (cons (bsfrg-eval-expr (car exprs) env)
+           (bsfrg-eval-eval-args (cdr exprs) env)))))
+
+(define (bsfrg-eval-eval-call expr env)
+  (let ((op (car expr))
+        (arg-exprs (cdr expr)))
+    (if (symbol? op)
+        (let ((cell (bsfrg-eval-lookup-cell env op)))
+          (cond
+            ((not cell)
+             (let* ((args (bsfrg-eval-eval-args arg-exprs env))
+                    (rvm (bsfrg-eval-rvm-call op args)))
+               (if rvm
+                   (nth 1 rvm)
+                   (bsfrg-eval-fail
+                     (string-append "unbound function: "
+                                    (bsfrg-eval-symbol-name op))))))
+            ((eq? cell bsfrg-eval-builtin-marker)
+             (bsfrg-eval-call-builtin env op
+               (bsfrg-eval-eval-args arg-exprs env)))
+            (else
+             (let ((value (bsfrg-eval-cell-ref cell)))
+               (if (bsfrg-eval-local-macro-value? value)
+                   (let* ((closure (nth 1 value))
+                          (expanded
+                            (bsfrg-eval-apply-closure closure arg-exprs)))
+                     (bsfrg-eval-expr expanded env))
+                   (let ((args (bsfrg-eval-eval-args arg-exprs env)))
+                     (bsfrg-eval-apply-value env value args)))))))
+        (let ((fn (bsfrg-eval-expr op env))
+              (args (bsfrg-eval-eval-args arg-exprs env)))
+          (bsfrg-eval-apply-value env fn args)))))
+
+(define (bsfrg-eval-proper-param-list? params)
+  (cond
+    ((null? params) #t)
+    ((pair? params) (bsfrg-eval-proper-param-list? (cdr params)))
+    (else #f)))
+
+(define (bsfrg-eval-tail-args exprs env)
+  (if (null? exprs)
+      nil
+      (cons (bsfrg-eval-expr (car exprs) env)
+            (bsfrg-eval-tail-args (cdr exprs) env))))
+
+(define (bsfrg-eval-tail-call expr env)
+  (let ((op (car expr))
+        (arg-exprs (cdr expr)))
+    (if (symbol? op)
+        (let ((cell (bsfrg-eval-lookup-cell env op)))
+          (cond
+            ((not cell)
+             (let* ((args (bsfrg-eval-tail-args arg-exprs env))
+                    (rvm (bsfrg-eval-rvm-call op args)))
+               (if rvm
+                   (nth 1 rvm)
+                   (bsfrg-eval-fail
+                     (string-append "unbound function: "
+                                    (bsfrg-eval-symbol-name op))))))
+            ((eq? cell bsfrg-eval-builtin-marker)
+             (bsfrg-eval-call-builtin env op
+               (bsfrg-eval-tail-args arg-exprs env)))
+            (else
+             (let ((value (bsfrg-eval-cell-ref cell)))
+               (if (bsfrg-eval-local-macro-value? value)
+                   (let* ((closure (nth 1 value))
+                          (expanded
+                            (bsfrg-eval-apply-closure closure arg-exprs)))
+                     (bsfrg-eval-tail-expr expanded env))
+                   (let ((args (bsfrg-eval-tail-args arg-exprs env)))
+                     (if (bsfrg-eval-closure? value)
+                         (list 'bsfrg-tail-call value args)
+                         (bsfrg-eval-apply-value env value args))))))))
+        (let ((fn (bsfrg-eval-expr op env))
+              (args (bsfrg-eval-tail-args arg-exprs env)))
+          (if (bsfrg-eval-closure? fn)
+              (list 'bsfrg-tail-call fn args)
+              (bsfrg-eval-apply-value env fn args))))))
+
+(define (bsfrg-eval-tail-begin exprs env)
+  (cond
+    ((null? exprs) nil)
+    ((null? (cdr exprs)) (bsfrg-eval-tail-expr (car exprs) env))
+    (else
+     (bsfrg-eval-expr (car exprs) env)
+     (bsfrg-eval-tail-begin (cdr exprs) env))))
+
+(define (bsfrg-eval-tail-sequence exprs env)
+  (cond
+    ((null? exprs) nil)
+    ((bsfrg-eval-inline-macro-def? (car exprs))
+     (let* ((parsed (bsfrg-eval-parse-inline-macro (car exprs) env))
+            (name (nth 0 parsed))
+            (closure (nth 1 parsed))
+            (frame (list (cons name
+                          (bsfrg-eval-make-cell
+                            (list 'bsfrg-local-macro closure))))))
+       (if (null? (cdr exprs))
+           name
+           (bsfrg-eval-tail-sequence (cdr exprs) (cons frame env)))))
+    ((null? (cdr exprs)) (bsfrg-eval-tail-expr (car exprs) env))
+    (else
+     (bsfrg-eval-expr (car exprs) env)
+     (bsfrg-eval-tail-sequence (cdr exprs) env))))
+
+(define (bsfrg-eval-tail-expr expr env)
+  (if (and (pair? expr) (not (null? bsfrg-eval-location-entries)))
+      (bsfrg-eval-location-update expr)
+      #f)
+  (cond
+    ((not (pair? expr)) (bsfrg-eval-expr expr env))
+    ((and (symbol? (car expr)) (equal? (car expr) 'if))
+     (let* ((parts (cdr expr))
+            (test (nth 0 parts))
+            (then (nth 1 parts)))
+       (if (bsfrg-eval-expr test env)
+           (bsfrg-eval-tail-expr then env)
+           (if (pair? (cdr (cdr parts)))
+               (bsfrg-eval-tail-expr (nth 2 parts) env)
+               nil))))
+    ((and (symbol? (car expr)) (equal? (car expr) 'begin))
+     (bsfrg-eval-tail-begin (cdr expr) env))
+    ((and (symbol? (car expr))
+          (or (equal? (car expr) 'quote)
+              (equal? (car expr) 'quasiquote)
+              (equal? (car expr) 'lambda)
+              (equal? (car expr) 'set!)
+              (equal? (car expr) 'define)
+              (equal? (car expr) 'define-persistent)))
+     (bsfrg-eval-expr expr env))
+    (else (bsfrg-eval-tail-call expr env))))
+
+(define (bsfrg-eval-lambda-form expr env)
+  (let ((parts (cdr expr)))
+    (if (< (bsfrg-eval-list-length parts) 2)
+        (bsfrg-eval-fail "lambda expects parameters and body"))
+    (if (not (bsfrg-eval-proper-param-list? (car parts)))
+        (bsfrg-eval-fail "lambda parameters must be a proper list"))
+    (let* ((params (car parts))
+           (body (cdr (cdr expr))))
+      (list bsfrg-eval-closure-marker params body env
+            (bsfrg-eval-mutation-info params body)))))
+
+(define (bsfrg-eval-set-form expr env)
+  (let ((parts (cdr expr)))
+    (if (not (= (bsfrg-eval-list-length parts) 2))
+        (bsfrg-eval-fail "set! expects variable and value"))
+    (if (not (symbol? (car parts)))
+        (bsfrg-eval-fail "set! target must be a symbol"))
+    (let ((value (bsfrg-eval-expr (nth 1 parts) env)))
+      (let ((cell (bsfrg-eval-env-find env (car parts))))
+        (if cell
+            (begin
+              (bsfrg-eval-cell-set! cell value)
+              value)
+            (bsfrg-eval-global-set! (car parts) value))))))
+
+(define (bsfrg-eval-expr expr env)
+  (if (and (pair? expr) (not (null? bsfrg-eval-location-entries)))
+      (bsfrg-eval-location-update expr)
+      #f)
+  (cond
+    ((pair? expr)
+     (let ((head (car expr)))
+       (if (symbol? head)
+           (cond
+             ((equal? head 'quote)
+              (if (not (= (bsfrg-eval-list-length expr) 2))
+                  (bsfrg-eval-fail "quote expects one datum"))
+              (nth 1 expr))
+             ((equal? head 'if)
+              (let ((parts (cdr expr)))
+                (if (not (if (>= (bsfrg-eval-list-length parts) 2)
+                             (<= (bsfrg-eval-list-length parts) 3)
+                             #f))
+                    (bsfrg-eval-fail "if expects 2 or 3 arguments"))
+                (if (bsfrg-eval-expr (car parts) env)
+                    (bsfrg-eval-expr (nth 1 parts) env)
+                    (if (= (bsfrg-eval-list-length parts) 3)
+                        (bsfrg-eval-expr (nth 2 parts) env)
+                        nil))))
+             ((equal? head 'begin)
+              (bsfrg-eval-sequence (cdr expr) env))
+             ((equal? head 'lambda)
+              (bsfrg-eval-lambda-form expr env))
+             ((equal? head 'set!)
+              (bsfrg-eval-set-form expr env))
+             ((or (equal? head 'define) (equal? head 'define-persistent))
+              (bsfrg-eval-fail "define is only allowed at top level"))
+             ((equal? head 'quasiquote)
+              (bsfrg-eval-fail "unexpanded quasiquote in evaluator input"))
+             (else (bsfrg-eval-eval-call expr env)))
+           (bsfrg-eval-eval-call expr env))))
+    ((symbol? expr) (bsfrg-eval-symbol-value expr env))
+    ((number? expr) expr)
+    ((string? expr) expr)
+    ((null? expr) nil)
+    ((equal? expr #t) #t)
+    ((equal? expr #f) #f)
+    (else (bsfrg-eval-fail "unsupported literal or form in evaluator"))))
+
+; ----------------------------------------------------- top-level transaction
+
+(define (bsfrg-eval-define-skip? name persistent?)
+  (if bsfrg-eval-detached
+      (if persistent?
+          (if (bsfrg-eval-globals-find name)
+              #t
+              (if (bsfrg-eval-stage-find name) #t #f))
+          #f)
+      (let ((index (bsfrg-eval-dispatch-index name)))
+        (if (not (null? index))
+            (bsfrg-eval-dispatch-persistent? index)
+            (if persistent?
+                (if (bsfrg-eval-globals-find name)
+                    #t
+                    (if (bsfrg-eval-stage-find name) #t #f))
+                #f)))))
+
+(define (bsfrg-eval-define-existing name)
+  (if bsfrg-eval-detached
+      (let ((stage-entry (bsfrg-eval-stage-find name)))
+        (if stage-entry
+            (bsfrg-eval-cell-ref (nth 1 stage-entry))
+            (let ((entry (bsfrg-eval-globals-find name)))
+              (if entry (bsfrg-eval-cell-ref (nth 1 entry)) nil))))
+      (let ((index (bsfrg-eval-dispatch-index name)))
+        (if (not (null? index))
+            (dispatch-ref index)
+            (let ((stage-entry (bsfrg-eval-stage-find name)))
+              (if stage-entry
+                  (bsfrg-eval-cell-ref (nth 1 stage-entry))
+                  (let ((entry (bsfrg-eval-globals-find name)))
+                    (if entry
+                        (bsfrg-eval-cell-ref (nth 1 entry))
+                        nil))))))))
+
+(define (bsfrg-eval-define-name name value persistent?)
+  (bsfrg-eval-stage-put name value #t)
+  value)
+
+(define (bsfrg-eval-top-define form persistent?)
+  (let ((parts (cdr form)))
+    (if (< (bsfrg-eval-list-length parts) 2)
+        (bsfrg-eval-fail "define expects name and value/body"))
+    (let ((target (car parts)))
+      (cond
+        ((symbol? target)
+         (if (not (= (bsfrg-eval-list-length parts) 2))
+             (bsfrg-eval-fail "define value form expects one expression"))
+         (if (bsfrg-eval-define-skip? target persistent?)
+             (bsfrg-eval-define-existing target)
+             (bsfrg-eval-define-name target
+               (bsfrg-eval-expr (nth 1 parts) nil)
+               persistent?)))
+        ((pair? target)
+         (let ((name (car target))
+               (params (cdr target))
+               (body (cdr parts)))
+           (if (not (symbol? name))
+               (bsfrg-eval-fail "define function name must be a symbol"))
+           (if (not (bsfrg-eval-proper-param-list? params))
+               (bsfrg-eval-fail
+                 "define function parameters must be a proper list"))
+           (if (null? body)
+               (bsfrg-eval-fail "define function expects body"))
+           (if (bsfrg-eval-define-skip? name persistent?)
+               (bsfrg-eval-define-existing name)
+               (bsfrg-eval-define-name name
+                 (list bsfrg-eval-closure-marker params body nil
+                       (bsfrg-eval-mutation-info params body))
+                 persistent?))))
+        (else
+         (bsfrg-eval-fail "define target must be a symbol or signature list"))))))
+
+(define (bsfrg-eval-top-form form)
+  (if (pair? form)
+      (let ((head (car form)))
+        (cond
+          ((if (symbol? head) (equal? head 'define) #f)
+           (bsfrg-eval-top-define form #f))
+          ((if (symbol? head) (equal? head 'define-persistent) #f)
+           (bsfrg-eval-top-define form #t))
+          (else (bsfrg-eval-expr form nil))))
+      (bsfrg-eval-expr form nil)))
+
+(define (bsfrg-eval-top-forms forms)
+  (cond
+    ((null? forms) nil)
+    ((null? (cdr forms)) (bsfrg-eval-top-form (car forms)))
+    (else
+     (begin
+       (bsfrg-eval-top-form (car forms))
+       (bsfrg-eval-maybe-gc)
+       (bsfrg-eval-top-forms (cdr forms))))))
+
+(define (bsfrg-eval-prepare-updates stage)
+  (if (null? stage)
+      nil
+      (let ((entry (car stage))
+            (rest (bsfrg-eval-prepare-updates (cdr stage))))
+        (let* ((name (nth 0 entry))
+               (cell (nth 1 entry))
+               (define-flag (nth 2 entry))
+               (value (bsfrg-eval-cell-ref cell))
+               (index (bsfrg-eval-dispatch-index name)))
+          (if (null? index)
+              rest
+              (if (if (bsfrg-eval-dispatch-persistent? index)
+                      define-flag
+                      #f)
+                  rest
+                  (cons (list index (bsfrg-eval-externalize value))
+                        rest)))))))
+
+(define (bsfrg-eval-merge-globals stage old)
+  (if (null? stage)
+      old
+      (let ((entry (car stage)))
+        (cons (list (nth 0 entry) (nth 1 entry))
+              (bsfrg-eval-merge-globals (cdr stage) old)))))
+
+(define (bsfrg-eval-commit-globals stage old)
+  (bsfrg-eval-merge-globals stage
+    (bsfrg-eval-filter-table old (bsfrg-eval-stage-names stage))))
+
+(define (bsfrg-eval-apply-updates updates)
+  (if (null? updates)
+      nil
+      (begin
+        (dispatch-set! (nth 0 (car updates)) (nth 1 (car updates)))
+        (bsfrg-eval-apply-updates (cdr updates)))))
+
+(define (bsfrg-eval-commit!)
+  (let ((updates (bsfrg-eval-prepare-updates bsfrg-eval-stage))
+        (new-globals (bsfrg-eval-commit-globals
+                       bsfrg-eval-stage bsfrg-eval-globals)))
+    (if bsfrg-eval-isolated
+        #t
+        (bsfrg-eval-apply-updates updates))
+    (set! bsfrg-eval-globals new-globals)
+    (set! bsfrg-eval-stage nil)
+    (bsfrg-eval-cache-invalidate!)
+    #t))
+
+(define (bsfrg-eval-run-forms forms)
+  (set! bsfrg-eval-stage nil)
+  (bsfrg-eval-cache-invalidate!)
+  (set! bsfrg-eval-transaction-active #t)
+  (let ((caught
+          (catch-result 'bsfrg-eval-error
+            (lambda ()
+              (let ((value (bsfrg-eval-top-forms forms)))
+                (bsfrg-eval-commit!)
+                value)))))
+    (set! bsfrg-eval-transaction-active #f)
+    (if (nth 0 caught)
+        (list #t (nth 1 caught))
+        (begin
+          (set! bsfrg-eval-stage nil)
+          (bsfrg-eval-cache-invalidate!)
+          (list #f (nth 1 caught))))))
+
+; ------------------------------------------------------- procedural macros
+
+(define (bsfrg-eval-node-atom-symbol? node)
+  (and (bsfrg-node? node)
+       (bsfrg-node-atom? node)
+       (symbol? (bsfrg-node-data node))))
+
+(define (bsfrg-eval-macro-find name macros)
+  (cond
+    ((null? macros) nil)
+    ((equal? name (car (car macros))) (car macros))
+    (else (bsfrg-eval-macro-find name (cdr macros)))))
+
+(define (bsfrg-eval-macro-put name value macros)
+  (cond
+    ((null? macros) (list (cons name value)))
+    ((equal? name (car (car macros)))
+     (cons (cons name value) (cdr macros)))
+    (else (cons (car macros)
+                (bsfrg-eval-macro-put name value (cdr macros))))))
+
+(define (bsfrg-eval-procedural-macro-def? node)
+  (if (bsfrg-node-list? node)
+      (let* ((data (bsfrg-node-data node))
+             (items (car data)))
+        (and (pair? items)
+             (bsfrg-eval-node-atom-symbol? (car items))
+             (let ((name (bsfrg-node-data (car items))))
+               (or (equal? name 'defmacro)
+                   (equal? name 'define-macro)))))
+      #f))
+
+(define (bsfrg-eval-expand-error-message info)
+  (if (and (pair? info) (string? (nth 0 info)))
+      (nth 0 info)
+      (write-to-string info)))
+
+(define (bsfrg-eval-node-copy kind data source)
+  (list 'bsfrg-node kind data
+        (bsfrg-node-start source)
+        (bsfrg-node-end source)
+        (bsfrg-node-line source)
+        (bsfrg-node-column source)
+        (bsfrg-node-end-line source)
+        (bsfrg-node-end-column source)))
+
+(define (bsfrg-eval-node-datums nodes)
+  (if (not (pair? nodes))
+      nil
+      (cons (bsfrg->datum (car nodes))
+            (bsfrg-eval-node-datums (cdr nodes)))))
+
+(define (bsfrg-eval-expand-proc-items items file)
+  (if (not (pair? items))
+      nil
+      (cons (bsfrg-eval-expand-proc-node (car items) file)
+            (bsfrg-eval-expand-proc-items (cdr items) file))))
+
+(define (bsfrg-eval-expand-proc-qq-node node file)
+  (let ((kind (bsfrg-node-kind node)))
+    (cond
+      ((or (equal? kind 'unquote) (equal? kind 'unquote-splicing))
+       (bsfrg-eval-node-copy kind
+         (bsfrg-eval-expand-proc-node (bsfrg-node-data node) file)
+         node))
+      ((equal? kind 'quasiquote)
+       (bsfrg-eval-node-copy kind
+         (bsfrg-eval-expand-proc-qq-node (bsfrg-node-data node) file)
+         node))
+      ((equal? kind 'list)
+       (let ((data (bsfrg-node-data node)))
+         (bsfrg-eval-node-copy 'list
+           (cons (bsfrg-eval-expand-proc-qq-items (car data) file)
+                 (if (bsfrg-node? (cdr data))
+                     (bsfrg-eval-expand-proc-qq-node (cdr data) file)
+                     (cdr data)))
+           node)))
+      ((equal? kind 'quote) node)
+      (else node))))
+
+(define (bsfrg-eval-expand-proc-qq-items items file)
+  (if (not (pair? items))
+      nil
+      (cons (bsfrg-eval-expand-proc-qq-node (car items) file)
+            (bsfrg-eval-expand-proc-qq-items (cdr items) file))))
+
+(define (bsfrg-eval-expand-proc-let-binding binding file)
+  (if (and (bsfrg-node-list? binding)
+           (let ((parts (car (bsfrg-node-data binding))))
+             (and (= (length parts) 2)
+                  (bsfrg-eval-node-atom-symbol? (car parts)))))
+      (let* ((parts (car (bsfrg-node-data binding)))
+             (name (car parts))
+             (init (bsfrg-eval-expand-proc-node (nth 1 parts) file)))
+        (bsfrg-eval-node-copy 'list
+          (cons (list name init) nil)
+          binding))
+      (bsfrg-eval-expand-proc-node binding file)))
+
+(define (bsfrg-eval-expand-proc-let-bindings bindings file)
+  (if (not (pair? bindings))
+      nil
+      (cons (bsfrg-eval-expand-proc-let-binding (car bindings) file)
+            (bsfrg-eval-expand-proc-let-bindings (cdr bindings) file))))
+
+(define (bsfrg-eval-expand-proc-form name node items file)
+  (cond
+    ((equal? name 'quote) node)
+    ((equal? name 'define-syntax) node)
+    ((equal? name 'quasiquote)
+     (if (< (length items) 2)
+         node
+         (let ((template (bsfrg-eval-expand-proc-qq-node (nth 1 items) file)))
+           (bsfrg-eval-node-copy 'list
+             (cons (list (car items) template) nil) node))))
+    ((equal? name 'lambda)
+     (if (< (length items) 3)
+         node
+         (let ((body (bsfrg-eval-expand-proc-items (cdr (cdr items)) file)))
+           (bsfrg-eval-node-copy 'list
+             (cons (append (list (car items) (nth 1 items)) body) nil)
+             node))))
+    ((or (equal? name 'define) (equal? name 'define-persistent))
+     (if (< (length items) 3)
+         node
+         (let ((target (nth 1 items)))
+           (if (bsfrg-node-list? target)
+               (let ((body (bsfrg-eval-expand-proc-items
+                             (cdr (cdr items)) file)))
+                 (bsfrg-eval-node-copy 'list
+                   (cons (append (list (car items) target) body) nil)
+                   node))
+               (let ((value (bsfrg-eval-expand-proc-node (nth 2 items) file)))
+                 (bsfrg-eval-node-copy 'list
+                   (cons (append (list (car items) target value)
+                                 (bsfrg-eval-expand-proc-items
+                                   (cdr (cdr (cdr items))) file))
+                         nil)
+                   node))))))
+    ((or (equal? name 'let) (equal? name 'let*)
+         (equal? name 'letrec) (equal? name 'letrec*))
+     (if (< (length items) 3)
+         node
+         (let* ((bindings-node (nth 1 items))
+                (bindings-data (bsfrg-node-data bindings-node))
+                (bindings-tail (cdr bindings-data))
+                (new-bindings
+                  (if (bsfrg-node-list? bindings-node)
+                      (bsfrg-eval-node-copy 'list
+                        (cons (bsfrg-eval-expand-proc-let-bindings
+                                (car bindings-data) file)
+                              bindings-tail)
+                        bindings-node)
+                      bindings-node))
+                (body (bsfrg-eval-expand-proc-items (cdr (cdr items)) file)))
+           (bsfrg-eval-node-copy 'list
+             (cons (cons (car items)
+                         (cons new-bindings body))
+                   nil)
+             node))))
+    ((equal? name 'set!)
+     (if (< (length items) 3)
+         node
+         (let ((value (bsfrg-eval-expand-proc-node (nth 2 items) file)))
+           (bsfrg-eval-node-copy 'list
+             (cons (list (car items) (nth 1 items) value) nil)
+             node))))
+    (else
+     (bsfrg-eval-node-copy 'list
+       (cons (bsfrg-eval-expand-proc-items items file) nil)
+       node))))
+
+(define (bsfrg-eval-expand-proc-node node file)
+  (if (not (bsfrg-node-list? node))
+      node
+      (let* ((data (bsfrg-node-data node))
+             (items (car data))
+             (tail (cdr data)))
+        (if (and (null? tail) (pair? items)
+                 (bsfrg-eval-node-atom-symbol? (car items)))
+            (let* ((name (bsfrg-node-data (car items)))
+                   (entry (bsfrg-eval-macro-find name bsfrg-eval-macros)))
+              (if entry
+                  (let* ((args (bsfrg-eval-node-datums (cdr items)))
+                         (expanded (bsfrg-eval-apply-closure (cdr entry) args))
+                         (syntax (bsfrg-expand-datum->syntax expanded node file)))
+                    (bsfrg-eval-expand-proc-node syntax file))
+                  (bsfrg-eval-expand-proc-form name node items file)))
+            (bsfrg-eval-node-copy 'list
+              (cons (bsfrg-eval-expand-proc-items items file)
+                    (if (bsfrg-node? tail)
+                        (bsfrg-eval-expand-proc-node tail file)
+                        tail))
+              node)))))
+
+(define (bsfrg-eval-parse-proc-macro node file)
+  (let* ((items (car (bsfrg-node-data node)))
+         (first (nth 1 items)))
+    (cond
+      ((bsfrg-node-list? first)
+       (let* ((first-items (car (bsfrg-node-data first)))
+              (name-node (car first-items))
+              (params-node (bsfrg-eval-node-copy 'list
+                             (cons (cdr first-items) nil) first))
+              (body-nodes (cdr (cdr items))))
+         (if (not (bsfrg-eval-node-atom-symbol? name-node))
+             (bsfrg-expand-fail "defmacro name must be a symbol" node file))
+         (if (not (bsfrg-node-list? params-node))
+             (bsfrg-expand-fail "defmacro parameters must be a list" node file))
+         (if (null? body-nodes)
+             (bsfrg-expand-fail "defmacro expects a body" node file))
+         (list (bsfrg-node-data name-node)
+               (bsfrg->datum params-node) body-nodes)))
+      ((and (bsfrg-eval-node-atom-symbol? first)
+            (pair? (cdr items))
+            (bsfrg-node-list? (nth 2 items)))
+       (let ((body-nodes (cdr (cdr (cdr items)))))
+         (if (null? body-nodes)
+             (bsfrg-expand-fail "defmacro expects a body" node file))
+         (list (bsfrg-node-data first)
+               (bsfrg->datum (nth 2 items)) body-nodes)))
+      (else (bsfrg-expand-fail "invalid defmacro form" node file)))))
+
+(define (bsfrg-eval-expand-macro-body nodes file)
+  (if (not (pair? nodes))
+      nil
+      (cons (bsfrg->datum
+              (bsfrg-expand-node
+                (bsfrg-eval-expand-proc-node (car nodes) file)
+                file 0))
+            (bsfrg-eval-expand-macro-body (cdr nodes) file))))
+
+(define (bsfrg-eval-register-proc-macro node file)
+  (let* ((parsed (bsfrg-eval-parse-proc-macro node file))
+         (name (nth 0 parsed))
+         (params (nth 1 parsed))
+         (body (bsfrg-eval-expand-macro-body (nth 2 parsed) file))
+         (closure (list bsfrg-eval-closure-marker params body nil
+                       (bsfrg-eval-mutation-info params body))))
+    (set! bsfrg-eval-macros
+      (bsfrg-eval-macro-put name closure bsfrg-eval-macros))
+    (bsfrg-eval-stage-put name
+      (list bsfrg-eval-macro-value-marker closure) #f)
+    name))
+
+(define (bsfrg-eval-module-def? node)
+  (if (bsfrg-node-list? node)
+      (let* ((items (car (bsfrg-node-data node))))
+        (and (pair? items)
+             (bsfrg-eval-node-atom-symbol? (car items))
+             (equal? (bsfrg-node-data (car items)) 'define-module)))
+      #f))
+
+(define (bsfrg-eval-module-export-entry name stage)
+  (cond
+    ((null? stage) nil)
+    ((equal? name (nth 0 (car stage))) (car stage))
+    (else (bsfrg-eval-module-export-entry name (cdr stage)))))
+
+(define (bsfrg-eval-module-frame-loop stage frame)
+  (if (null? stage)
+      frame
+      (bsfrg-eval-module-frame-loop (cdr stage)
+        (cons (cons (nth 0 (car stage)) (nth 1 (car stage))) frame))))
+
+(define (bsfrg-eval-module-captures-loop stage frame)
+  (if (null? stage)
+      #t
+      (let* ((entry (car stage))
+             (cell (nth 1 entry))
+             (value (bsfrg-eval-cell-ref cell)))
+        (if (bsfrg-eval-closure? value)
+            (bsfrg-eval-cell-set! cell
+              (list bsfrg-eval-closure-marker
+                    (nth 1 value) (nth 2 value)
+                    (cons frame (nth 3 value))
+                    (nth 4 value)))
+            #t)
+        (bsfrg-eval-module-captures-loop (cdr stage) frame))))
+
+(define (bsfrg-eval-module-parse-export spec node file)
+  (cond
+    ((bsfrg-eval-node-atom-symbol? spec)
+     (list (bsfrg-node-data spec) (bsfrg-node-data spec)))
+    ((bsfrg-node-list? spec)
+     (let ((items (car (bsfrg-node-data spec))))
+       (if (and (= (length items) 2)
+                (bsfrg-eval-node-atom-symbol? (car items))
+                (bsfrg-eval-node-atom-symbol? (nth 1 items)))
+           (list (bsfrg-node-data (car items))
+                 (bsfrg-node-data (nth 1 items)))
+           (bsfrg-expand-fail "invalid define-module export spec" node file))))
+    (else (bsfrg-expand-fail "invalid define-module export spec" node file))))
+
+(define (bsfrg-eval-module-export-loop specs module-name module-stage outer-stage file node)
+  (if (null? specs)
+      outer-stage
+      (let* ((parsed (bsfrg-eval-module-parse-export (car specs) node file))
+             (original (nth 0 parsed))
+             (alias (nth 1 parsed))
+             (entry (bsfrg-eval-module-export-entry original module-stage)))
+        (if (not entry)
+            (bsfrg-expand-fail
+              (string-append "define-module export is unbound: "
+                (write-to-string module-name) "."
+                (write-to-string original))
+              node file)
+            (let ((qualified
+                    (string->symbol
+                      (string-append
+                        (write-to-string module-name) "."
+                        (write-to-string alias)))))
+              (set! bsfrg-eval-stage outer-stage)
+              (bsfrg-eval-stage-put qualified
+                (bsfrg-eval-cell-ref (nth 1 entry)) #t)
+              (bsfrg-eval-module-export-loop
+                (cdr specs) module-name module-stage
+                bsfrg-eval-stage file node))))))
+
+(define (bsfrg-eval-eval-module node file)
+  (let* ((items (car (bsfrg-node-data node)))
+         (name-node (nth 1 items))
+         (exports-node (nth 2 items))
+         (body (cdr (cdr (cdr items))))
+         (module-name (bsfrg-node-data name-node))
+         (export-items (car (bsfrg-node-data exports-node))))
+    (if (not (and (>= (length items) 3)
+                  (bsfrg-eval-node-atom-symbol? name-node)
+                  (bsfrg-node-list? exports-node)
+                  (pair? export-items)
+                  (bsfrg-eval-node-atom-symbol? (car export-items))
+                  (equal? (bsfrg-node-data (car export-items)) 'export)))
+        (bsfrg-expand-fail "invalid define-module form" node file))
+    (let ((outer-stage bsfrg-eval-stage))
+      (set! bsfrg-eval-stage nil)
+      (if (not (null? body))
+          (bsfrg-eval-run-forms-seq body file)
+          nil)
+      (let* ((module-stage bsfrg-eval-stage)
+             (frame (bsfrg-eval-module-frame-loop module-stage nil)))
+        (bsfrg-eval-module-captures-loop module-stage frame)
+        (bsfrg-eval-module-export-loop
+          (cdr export-items) module-name module-stage outer-stage file node)
+        module-name))))
+
+(define (bsfrg-eval-run-forms-seq forms file)
+  (cond
+    ((null? forms) nil)
+    (else
+     (let ((node (car forms)))
+       (cond
+         ((bsfrg-eval-procedural-macro-def? node)
+          (begin
+            (bsfrg-eval-register-proc-macro node file)
+            (bsfrg-eval-run-forms-seq (cdr forms) file)))
+         ((bsfrg-eval-module-def? node)
+          (let ((value (bsfrg-eval-eval-module node file)))
+            (if (null? (cdr forms))
+                value
+                (begin
+                  (bsfrg-eval-run-forms-seq (cdr forms) file)))))
+         (else
+          (let* ((proc (bsfrg-eval-expand-proc-node node file))
+                 (expanded (bsfrg-expand-node proc file 0))
+                 (datum (bsfrg->datum expanded)))
+            (if (null? (cdr forms))
+                (bsfrg-eval-top-form datum)
+                (begin
+                  (bsfrg-eval-top-form datum)
+                  (bsfrg-eval-run-forms-seq (cdr forms) file))))))))))
+
+(define (bsfrg-eval-expand-and-run-program nodes file)
+  (let* ((collected (bsfrg-macro-collect-top nodes file))
+         (forms (nth 1 collected)))
+    (set! bsfrg-expand-macros (nth 0 collected))
+    (bsfrg-eval-run-forms-seq forms file)))
+
+(define (bsfrg-eval-run-program-nodes nodes file)
+  (set! bsfrg-expand-allow-inline-macros #t)
+  (set! bsfrg-eval-stage nil)
+  (bsfrg-eval-cache-invalidate!)
+  (set! bsfrg-eval-call-depth 0)
+  (set! bsfrg-eval-location-entries nil)
+  (set! bsfrg-eval-current-file file)
+  (set! bsfrg-eval-current-line 0)
+  (set! bsfrg-eval-current-column 0)
+  (set! bsfrg-eval-load-string-active #f)
+  (set! bsfrg-eval-transaction-active #t)
+  (let ((caught
+          (catch-result 'bsfrg-eval-error
+            (lambda ()
+              (let ((condition-caught
+                      (catch-result bsfrg-eval-user-condition-tag
+                        (lambda ()
+                          (let ((expanded
+                                  (catch-result 'bsfrg-expand-error
+                                    (lambda ()
+                                      (bsfrg-eval-expand-and-run-program nodes file)))))
+                            (if (nth 0 expanded)
+                                (nth 1 expanded)
+                                (bsfrg-eval-fail
+                                  (bsfrg-eval-expand-error-message
+                                    (nth 1 expanded)))))))))
+                (if (nth 0 condition-caught)
+                    (nth 1 condition-caught)
+                    (bsfrg-eval-fail "Uncaught thrown condition")))))))
+    (set! bsfrg-eval-transaction-active #f)
+    (if (nth 0 caught)
+        (let ((value (nth 1 caught)))
+          (bsfrg-eval-commit!)
+          (list #t value))
+        (begin
+          (set! bsfrg-eval-stage nil)
+          (bsfrg-eval-cache-invalidate!)
+          (list #f (nth 1 caught))))))
+
+; ------------------------------------------------------------- public API
+
+(define (bsfrg-eval-nodes-to-data nodes)
+  (if (null? nodes)
+      nil
+      (cons (bsfrg->datum (car nodes))
+            (bsfrg-eval-nodes-to-data (cdr nodes)))))
+
+; Every public cycle settles with an explicit GC safe point. The result value
+; is a local/argument root during collection; old staged definitions and
+; replaced closures become collectible after commit or rollback.
+(define (bsfrg-eval-settle result)
+  (gc-collect)
+  result)
+
+(define (bsfrg-eval-text-result text file)
+  (let ((read (bsfrg-r-read-all-result-named text file)))
+    (if (nth 0 read)
+        (bsfrg-eval-settle
+          (bsfrg-eval-run-program-nodes (nth 1 read) file))
+        (bsfrg-eval-settle
+          (list #f (bsfrg-eval-result-message read))))))
+
+(define (bsfrg-eval-file-result path)
+  (let ((loaded (bsfrg-load-source-result path)))
+    (if (nth 0 loaded)
+        (bsfrg-eval-settle
+          (bsfrg-eval-run-program-nodes (nth 1 loaded) path))
+        (bsfrg-eval-settle
+          (list #f (bsfrg-eval-result-message loaded))))))
+
+; Load a manifest project's listed files in order and evaluate the combined
+; program. The caller sets bsfrg-eval-project-root before validation so
+; project-file forms resolve to the manifest directory.
+(define (bsfrg-eval-project-result spec)
+  (let ((loaded (bsfrg-load-project-result spec)))
+    (if (nth 0 loaded)
+        (bsfrg-eval-settle
+          (bsfrg-eval-run-program-nodes (nth 1 loaded) (nth 2 loaded)))
+        (bsfrg-eval-settle
+          (list #f (bsfrg-eval-result-message loaded))))))
+
+(define (bsfrg-eval-repl-result text)
+  (bsfrg-eval-text-result text "<repl>"))
+
+(define (bsfrg-latch-reload-file path)
+  (bsfrg-eval-file-result path))
+
+(define (bsfrg-eval-set-project-root root)
+  (set! bsfrg-eval-project-root (if (string? root) root ""))
+  #t)
+
+(define (bsfrg-eval-test-restore saved-globals saved-stage saved-isolated saved-root saved-macros)
+  (set! bsfrg-eval-globals saved-globals)
+  (set! bsfrg-eval-stage saved-stage)
+  (set! bsfrg-eval-isolated saved-isolated)
+  (set! bsfrg-eval-project-root saved-root)
+  (set! bsfrg-eval-macros saved-macros)
+  (bsfrg-eval-cache-invalidate!)
+  #t)
+
+(define (bsfrg-eval-test-update-result path line column)
+  (let ((cell (bsfrg-eval-lookup-cell nil 'update)))
+    (if (or (not cell) (eq? cell bsfrg-eval-builtin-marker))
+        (list #t "passed" "test" path 0 0)
+        (let ((caught
+                (catch-result 'bsfrg-eval-error
+                  (lambda ()
+                    (bsfrg-eval-apply-value nil
+                      (bsfrg-eval-cell-ref cell) nil)))))
+          (if (nth 0 caught)
+              (list #t "passed" "test" path 0 0)
+              (list #f
+                    (if (string? (nth 1 caught))
+                        (nth 1 caught)
+                        (bsfrg-eval-result-message caught))
+                    "runtime" path line column))))))
+
+(define (bsfrg-eval-node-items node)
+  (if (bsfrg-node-list? node)
+      (car (bsfrg-node-data node))
+      nil))
+
+(define (bsfrg-eval-node-named? node name)
+  (and (bsfrg-node? node)
+       (bsfrg-node-atom? node)
+       (symbol? (bsfrg-node-data node))
+       (equal? (bsfrg-node-data node) name)))
+
+(define (bsfrg-eval-update-definition? node)
+  (let ((items (bsfrg-eval-node-items node)))
+    (if (and (>= (length items) 2)
+             (bsfrg-eval-node-named? (car items) 'define))
+        (let ((target (nth 1 items)))
+          (or (bsfrg-eval-node-named? target 'update)
+              (and (bsfrg-node-list? target)
+                   (let ((parts (bsfrg-eval-node-items target)))
+                     (and (pair? parts)
+                          (bsfrg-eval-node-named? (car parts) 'update))))))
+        #f)))
+
+(define (bsfrg-eval-update-position-loop nodes)
+  (cond
+    ((not (pair? nodes)) (list 1 1))
+    ((bsfrg-eval-update-definition? (car nodes))
+     (list (bsfrg-node-line (car nodes))
+           (bsfrg-node-column (car nodes))))
+    (else (bsfrg-eval-update-position-loop (cdr nodes)))))
+
+(define (bsfrg-eval-update-position nodes)
+  (bsfrg-eval-update-position-loop nodes))
+
+(define (bsfrg-eval-test-run-loaded path)
+  (let ((loaded (bsfrg-load-source-result path)))
+    (if (not (nth 0 loaded))
+        (list #f (bsfrg-eval-result-message loaded) "io" path 0 0)
+        (let* ((nodes (nth 1 loaded))
+               (position (bsfrg-eval-update-position nodes))
+               (ran (bsfrg-eval-run-program-nodes nodes path)))
+          (if (not (nth 0 ran))
+              (list #f (nth 1 ran) "runtime" path
+                    (nth 0 position) (nth 1 position))
+              (bsfrg-eval-test-update-result
+                path (nth 0 position) (nth 1 position)))))))
+
+(define (bsfrg-eval-test-file-result path root)
+  (let ((saved-globals bsfrg-eval-globals)
+        (saved-stage bsfrg-eval-stage)
+        (saved-isolated bsfrg-eval-isolated)
+        (saved-root bsfrg-eval-project-root)
+        (saved-macros bsfrg-eval-macros))
+    (set! bsfrg-eval-isolated #t)
+    (set! bsfrg-eval-project-root (if (string? root) root ""))
+    (let ((result (bsfrg-eval-test-run-loaded path)))
+      (bsfrg-eval-test-restore
+        saved-globals saved-stage saved-isolated saved-root saved-macros)
+      result)))
+
+(define (bsfrg-eval-run-project-test-result spec test-path)
+  (let* ((trimmed (bsfrg-eval-strip-trailing-slash spec))
+         (manifest (if (file-directory? trimmed)
+                       (bsfrg-eval-path-join trimmed "manifest.beal")
+                       trimmed))
+         (root (bsfrg-eval-path-dirname manifest))
+         (full-test (bsfrg-eval-path-join root test-path)))
+    (bsfrg-eval-test-file-result full-test root)))
+
+(define (bsfrg-eval-strip-trailing-slash path)
+  (let ((length (string-byte-length path)))
+    (if (and (> length 1)
+             (let ((code (string-byte-code path (- length 1))))
+               (or (= code 47) (= code 92))))
+        (bsfrg-eval-strip-trailing-slash (string-byte-slice path 0 (- length 1)))
+        path)))
+
+; Invoke a host binding (BEAL global/native shim or evaluator builtin) by name.
+; Used by the native RVM world runner for bytecode hostcalls.
+(define (bsfrg-eval-call-named name args)
+  (let ((cell (bsfrg-eval-lookup-cell nil name)))
+    (cond
+      ((not cell)
+       (let ((rvm (bsfrg-eval-rvm-call name args)))
+         (if rvm
+             (nth 1 rvm)
+             (bsfrg-eval-fail
+               (string-append "unbound function: "
+                              (bsfrg-eval-symbol-name name))))))
+      ((eq? cell bsfrg-eval-builtin-marker)
+       (bsfrg-eval-call-builtin nil name args))
+      (else
+       (bsfrg-eval-apply-value nil (bsfrg-eval-cell-ref cell) args)))))
+
+; Call a latched/global BEAL closure from native bootstrap code without opening
+; an outer top-level transaction. Nested load-file calls can then commit their
+; own project definitions normally.
+(define (bsfrg-eval-call-result name args)
+  (set! bsfrg-eval-call-depth 0)
+  (let ((caught
+          (catch-result 'bsfrg-eval-error
+            (lambda ()
+              (let ((cell (bsfrg-eval-lookup-cell nil name)))
+                (if (or (not cell) (eq? cell bsfrg-eval-builtin-marker))
+                    (bsfrg-eval-fail
+                      (string-append "unbound global: "
+                                     (bsfrg-eval-symbol-name name)))
+                    (bsfrg-eval-apply-value nil (bsfrg-eval-cell-ref cell) args)))))))
+    (if (nth 0 caught)
+        (list #t (nth 1 caught))
+        (list #f (bsfrg-eval-result-message (nth 1 caught))))))

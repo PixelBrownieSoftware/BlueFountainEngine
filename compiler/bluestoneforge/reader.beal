@@ -1,0 +1,506 @@
+; BEAL compiler bsfrg reader/lexer.
+;
+; BEAL reads BEAL. This module owns byte-level tokenization and S-expression
+; parsing, producing syntax nodes that retain exact source offsets and
+; line/column spans for every form and subform.
+;
+; Syntax node shape:
+;   (bsfrg-node kind data start-offset end-offset
+;            start-line start-column end-line end-column)
+;
+; Kinds:
+;   atom       data is the datum (number/string/symbol/boolean/nil)
+;   list       data is (cons items tail); items is a list of syntax nodes;
+;              tail is nil for a proper list or a syntax node for a dotted tail
+;   quote      data is the quoted child syntax node
+;   quasiquote data is the child syntax node
+;   unquote    data is the child syntax node
+;   unquote-splicing data is the child syntax node
+;
+; The parser is intentionally dependency-light: it uses only basic BEAL list,
+; string, byte-code and condition operations. The C reader remains the
+; differential oracle while bsfrg takes over.
+
+; ---------------------------------------------------------------- syntax nodes
+
+(define (bsfrg-node kind data start end start-line start-column end-line end-column)
+  (list 'bsfrg-node kind data start end
+        start-line start-column end-line end-column))
+
+(define (bsfrg-node? value)
+  (and (pair? value) (equal? (car value) 'bsfrg-node)))
+
+(define (bsfrg-node-kind node) (nth 1 node))
+(define (bsfrg-node-data node) (nth 2 node))
+(define (bsfrg-node-start node) (nth 3 node))
+(define (bsfrg-node-end node) (nth 4 node))
+(define (bsfrg-node-line node) (nth 5 node))
+(define (bsfrg-node-column node) (nth 6 node))
+(define (bsfrg-node-end-line node) (nth 7 node))
+(define (bsfrg-node-end-column node) (nth 8 node))
+
+(define (bsfrg-node-span node)
+  (list (bsfrg-node-start node) (bsfrg-node-end node)
+        (bsfrg-node-line node) (bsfrg-node-column node)
+        (bsfrg-node-end-line node) (bsfrg-node-end-column node)))
+
+(define (bsfrg-node-location node)
+  (list (bsfrg-node-line node) (bsfrg-node-column node)))
+
+(define (bsfrg-node-atom? node)
+  (and (bsfrg-node? node) (equal? (bsfrg-node-kind node) 'atom)))
+
+(define (bsfrg-node-list? node)
+  (and (bsfrg-node? node) (equal? (bsfrg-node-kind node) 'list)))
+
+(define (bsfrg-datum-attach-tail items tail)
+  (if (null? items)
+      tail
+      (cons (car items) (bsfrg-datum-attach-tail (cdr items) tail))))
+
+(define (bsfrg-datum-items-loop items tail kept)
+  (if (null? items)
+      (if (null? tail)
+          (reverse kept)
+          (bsfrg-datum-attach-tail (reverse kept) (bsfrg->datum tail)))
+      (bsfrg-datum-items-loop
+        (cdr items) tail
+        (cons (bsfrg->datum (car items)) kept))))
+
+(define (bsfrg-datum-items items tail)
+  (bsfrg-datum-items-loop items tail nil))
+
+(define (bsfrg->datum node)
+  (if (not (bsfrg-node? node))
+      node
+      (let ((kind (bsfrg-node-kind node))
+            (data (bsfrg-node-data node)))
+        (cond
+          ((equal? kind 'atom) data)
+          ((equal? kind 'list)
+           (bsfrg-datum-items (car data) (cdr data)))
+          ((equal? kind 'quote)
+           (list 'quote (bsfrg->datum data)))
+          ((equal? kind 'quasiquote)
+           (list 'quasiquote (bsfrg->datum data)))
+          ((equal? kind 'unquote)
+           (list 'unquote (bsfrg->datum data)))
+          ((equal? kind 'unquote-splicing)
+           (list 'unquote-splicing (bsfrg->datum data)))
+          (else
+           (error (string-append "bsfrg->datum: unknown syntax kind "
+                                 (write-to-string kind))))))))
+
+; --------------------------------------------------------------- parser state
+
+(define bsfrg-r-text "")
+(define bsfrg-r-len 0)
+(define bsfrg-r-pos 0)
+(define bsfrg-r-line 1)
+(define bsfrg-r-col 1)
+(define bsfrg-r-file "")
+
+(define (bsfrg-r-reset text file)
+  (set! bsfrg-r-text text)
+  (set! bsfrg-r-len (string-byte-length text))
+  (set! bsfrg-r-pos 0)
+  (set! bsfrg-r-line 1)
+  (set! bsfrg-r-col 1)
+  (set! bsfrg-r-file file))
+
+(define (bsfrg-r-at offset)
+  (if (and (>= offset 0) (< offset bsfrg-r-len))
+      (string-byte-code bsfrg-r-text offset)
+      nil))
+
+(define (bsfrg-r-peek)
+  (bsfrg-r-at bsfrg-r-pos))
+
+(define (bsfrg-r-advance)
+  (if (< bsfrg-r-pos bsfrg-r-len)
+      (let ((code (bsfrg-r-at bsfrg-r-pos)))
+        (set! bsfrg-r-pos (+ bsfrg-r-pos 1))
+        (if (= code 10)
+            (begin
+              (set! bsfrg-r-line (+ bsfrg-r-line 1))
+              (set! bsfrg-r-col 1))
+            (set! bsfrg-r-col (+ bsfrg-r-col 1)))
+        code)
+      nil))
+
+(define (bsfrg-r-fail message)
+  (throw 'read-error
+         (list message bsfrg-r-pos bsfrg-r-line bsfrg-r-col bsfrg-r-file)))
+
+(define (bsfrg-r-whitespace-code? code)
+  (and (not (null? code))
+       (or (= code 32) (= code 9) (= code 10)
+           (= code 11) (= code 12) (= code 13))))
+
+(define (bsfrg-r-digit-code? code)
+  (and (not (null? code)) (>= code 48) (<= code 57)))
+
+(define (bsfrg-r-symbol-delimiter? code)
+  (or (null? code)
+      (bsfrg-r-whitespace-code? code)
+      (= code 40)  ; (
+      (= code 41)  ; )
+      (= code 39)  ; '
+      (= code 96)  ; `
+      (= code 44)  ; ,
+      (= code 64))) ; @
+
+; ------------------------------------------------------------------ comments
+
+(define (bsfrg-r-skip-line-comment)
+  (let ((code (bsfrg-r-peek)))
+    (if (null? code)
+        nil
+        (if (= code 10)
+            nil
+            (begin
+              (bsfrg-r-advance)
+              (bsfrg-r-skip-line-comment))))))
+
+(define (bsfrg-r-skip-block-comment depth)
+  (let ((code (bsfrg-r-peek)))
+    (cond
+      ((null? code)
+       (bsfrg-r-fail "Invalid BEAL syntax"))
+      ((and (= code 35) (equal? (bsfrg-r-at (+ bsfrg-r-pos 1)) 124))
+       (bsfrg-r-advance)
+       (bsfrg-r-advance)
+       (bsfrg-r-skip-block-comment (+ depth 1)))
+      ((and (= code 124) (equal? (bsfrg-r-at (+ bsfrg-r-pos 1)) 35))
+       (bsfrg-r-advance)
+       (bsfrg-r-advance)
+       (if (= depth 1)
+           nil
+           (bsfrg-r-skip-block-comment (- depth 1))))
+      (else
+       (bsfrg-r-advance)
+       (bsfrg-r-skip-block-comment depth)))))
+
+(define (bsfrg-r-skip-ws)
+  (let ((code (bsfrg-r-peek)))
+    (cond
+      ((null? code) nil)
+      ((bsfrg-r-whitespace-code? code)
+       (bsfrg-r-advance)
+       (bsfrg-r-skip-ws))
+      ((= code 59) ; ;
+       (bsfrg-r-advance)
+       (bsfrg-r-skip-line-comment)
+       (bsfrg-r-skip-ws))
+      ((and (= code 35) (equal? (bsfrg-r-at (+ bsfrg-r-pos 1)) 124)) ; #|
+       (bsfrg-r-advance)
+       (bsfrg-r-advance)
+       (bsfrg-r-skip-block-comment 1)
+       (bsfrg-r-skip-ws))
+      (else nil))))
+
+; -------------------------------------------------------------------- strings
+
+(define (bsfrg-r-escape-string code raw)
+  (cond
+    ((= code 110) "\n")
+    ((= code 116) "\t")
+    ((= code 114) "\r")
+    ((= code 34) "\"")
+    ((= code 92) "\\")
+    (else raw)))
+
+(define (bsfrg-r-join-chunks-loop chunks acc)
+  (cond
+    ((null? chunks) acc)
+    ((null? (cdr chunks)) (string-append acc (car chunks)))
+    (else
+     (bsfrg-r-join-chunks-loop (cdr chunks)
+                           (string-append acc (car chunks))))))
+
+(define (bsfrg-r-join-chunks chunks)
+  (bsfrg-r-join-chunks-loop chunks ""))
+
+(define (bsfrg-r-read-string-loop start start-line start-column
+                             chunk-start chunks count)
+  (let ((code (bsfrg-r-peek)))
+    (cond
+      ((null? code)
+       (bsfrg-r-fail "Invalid BEAL syntax"))
+      ((= code 34)
+       (let ((chunks
+               (if (> bsfrg-r-pos chunk-start)
+                   (cons (string-byte-slice bsfrg-r-text chunk-start bsfrg-r-pos)
+                         chunks)
+                   chunks)))
+         (bsfrg-r-advance)
+         (bsfrg-node 'atom (bsfrg-r-join-chunks (reverse chunks))
+                  start bsfrg-r-pos
+                  start-line start-column bsfrg-r-line bsfrg-r-col)))
+      ((>= count 4095)
+       (bsfrg-r-fail "Invalid BEAL syntax"))
+      ((= code 92)
+           (let ((chunks
+                   (if (> bsfrg-r-pos chunk-start)
+                       (cons (string-byte-slice bsfrg-r-text chunk-start bsfrg-r-pos)
+                             chunks)
+                       chunks)))
+             (bsfrg-r-advance)
+             (if (null? (bsfrg-r-peek))
+                 (bsfrg-r-fail "Invalid BEAL syntax")
+                 (let ((escaped-code (bsfrg-r-peek))
+                       (raw (string-byte-slice bsfrg-r-text bsfrg-r-pos (+ bsfrg-r-pos 1))))
+                   (bsfrg-r-advance)
+                   (bsfrg-r-read-string-loop
+                     start start-line start-column
+                     bsfrg-r-pos
+                     (cons (bsfrg-r-escape-string escaped-code raw) chunks)
+                     (+ count 1))))))
+          (else
+           (bsfrg-r-advance)
+           (bsfrg-r-read-string-loop
+             start start-line start-column
+             chunk-start chunks (+ count 1))))))
+
+(define (bsfrg-r-read-string start start-line start-column)
+  (bsfrg-r-advance) ; opening quote
+  (bsfrg-r-read-string-loop start start-line start-column bsfrg-r-pos nil 0))
+
+; -------------------------------------------------------------------- symbols
+
+(define (bsfrg-r-symbol-value token)
+  (cond
+    ((equal? token "nil") nil)
+    ((or (equal? token "#t") (equal? token "#true")) #t)
+    ((or (equal? token "#f") (equal? token "#false")) #f)
+    (else (string->symbol token))))
+
+(define (bsfrg-r-read-symbol-loop start start-line start-column count)
+  (let ((code (bsfrg-r-peek)))
+    (if (bsfrg-r-symbol-delimiter? code)
+        (if (= count 0)
+            (bsfrg-r-fail "Invalid BEAL syntax")
+            (let ((token (string-byte-slice bsfrg-r-text start (+ start count))))
+              (bsfrg-node 'atom (bsfrg-r-symbol-value token)
+                       start bsfrg-r-pos start-line start-column
+                       bsfrg-r-line bsfrg-r-col)))
+        (if (>= count 255)
+            (bsfrg-r-fail "Invalid BEAL syntax")
+            (begin
+              (bsfrg-r-advance)
+              (bsfrg-r-read-symbol-loop start start-line start-column
+                                    (+ count 1)))))))
+
+(define (bsfrg-r-read-symbol start start-line start-column)
+  (bsfrg-r-read-symbol-loop start start-line start-column 0))
+
+; -------------------------------------------------------------------- numbers
+
+(define (bsfrg-r-read-number-digits start start-line start-column)
+  (let ((code (bsfrg-r-peek)))
+    (if (and (not (null? code))
+             (or (bsfrg-r-digit-code? code) (= code 46))) ; .
+        (begin
+          (bsfrg-r-advance)
+          (bsfrg-r-read-number-digits start start-line start-column))
+        (bsfrg-r-finish-number start start-line start-column))))
+
+(define (bsfrg-r-number-trailing-ok? code)
+  (or (null? code)
+      (bsfrg-r-whitespace-code? code)
+      (= code 41) ; )
+      (= code 59))) ; ;
+
+(define (bsfrg-r-finish-number start start-line start-column)
+  (let ((token (string-byte-slice bsfrg-r-text start bsfrg-r-pos))
+        (next (bsfrg-r-peek)))
+    (if (not (bsfrg-r-number-trailing-ok? next))
+        (bsfrg-r-fail "Invalid BEAL syntax")
+        (let ((number (string->number token)))
+          (if (null? number)
+              (bsfrg-r-fail "Invalid BEAL syntax")
+              (bsfrg-node 'atom number start bsfrg-r-pos
+                       start-line start-column bsfrg-r-line bsfrg-r-col))))))
+
+(define (bsfrg-r-read-number start start-line start-column)
+  (if (= (bsfrg-r-peek) 45) ; -
+      (bsfrg-r-advance)
+      nil)
+  (bsfrg-r-read-number-digits start start-line start-column))
+
+; --------------------------------------------------------------------- lists
+
+(define (bsfrg-r-dot-node? node)
+  (and (bsfrg-node-atom? node)
+       (symbol? (bsfrg-node-data node))
+       (equal? (bsfrg-node-data node) '.)))
+
+(define (bsfrg-r-read-dotted-tail start start-line start-column items)
+  (if (null? items)
+      (bsfrg-r-fail "Invalid BEAL syntax")
+      (begin
+        (bsfrg-r-skip-ws)
+        (if (or (null? (bsfrg-r-peek)) (= (bsfrg-r-peek) 41))
+            (bsfrg-r-fail "Invalid BEAL syntax")
+            (let ((tail (bsfrg-r-read-one)))
+              (bsfrg-r-skip-ws)
+              (if (and (not (null? (bsfrg-r-peek))) (= (bsfrg-r-peek) 41))
+                  (begin
+                    (bsfrg-r-advance)
+                    (bsfrg-node 'list
+                             (cons (reverse items) tail)
+                             start bsfrg-r-pos
+                             start-line start-column
+                             bsfrg-r-line bsfrg-r-col))
+                  (bsfrg-r-fail "Invalid BEAL syntax")))))))
+
+(define (bsfrg-r-read-list-items start start-line start-column items)
+  (bsfrg-r-skip-ws)
+  (let ((code (bsfrg-r-peek)))
+    (cond
+      ((null? code)
+       (bsfrg-r-fail "Invalid BEAL syntax"))
+      ((= code 41)
+       (bsfrg-r-advance)
+       (bsfrg-node 'list
+                (cons (reverse items) nil)
+                start bsfrg-r-pos
+                start-line start-column
+                bsfrg-r-line bsfrg-r-col))
+      (else
+       (let ((item (bsfrg-r-read-one)))
+         (if (bsfrg-r-dot-node? item)
+             (bsfrg-r-read-dotted-tail start start-line start-column items)
+             (bsfrg-r-read-list-items start start-line start-column
+                                  (cons item items))))))))
+
+(define (bsfrg-r-read-list start start-line start-column)
+  (bsfrg-r-advance) ; (
+  (bsfrg-r-read-list-items start start-line start-column nil))
+
+; -------------------------------------------------------------------- quotes
+
+(define (bsfrg-r-finish-quote kind start start-line start-column)
+  (let ((child (bsfrg-r-read-one)))
+    (bsfrg-node kind child start bsfrg-r-pos
+             start-line start-column bsfrg-r-line bsfrg-r-col)))
+
+; ---------------------------------------------------------------- entry points
+
+(define (bsfrg-r-read-one)
+  (bsfrg-r-skip-ws)
+  (if (>= bsfrg-r-pos bsfrg-r-len)
+      (bsfrg-r-fail "Invalid BEAL syntax")
+      (let ((start bsfrg-r-pos)
+            (start-line bsfrg-r-line)
+            (start-column bsfrg-r-col)
+            (code (bsfrg-r-peek)))
+        (cond
+          ((= code 40) (bsfrg-r-read-list start start-line start-column))
+          ((= code 41)
+           (bsfrg-r-advance)
+           (bsfrg-r-fail "Invalid BEAL syntax"))
+          ((= code 39)
+           (bsfrg-r-advance)
+           (bsfrg-r-finish-quote 'quote start start-line start-column))
+          ((= code 96)
+           (bsfrg-r-advance)
+           (bsfrg-r-finish-quote 'quasiquote start start-line start-column))
+          ((= code 44)
+           (bsfrg-r-advance)
+           (if (equal? (bsfrg-r-peek) 64)
+               (begin
+                 (bsfrg-r-advance)
+                 (bsfrg-r-finish-quote 'unquote-splicing
+                                   start start-line start-column))
+               (bsfrg-r-finish-quote 'unquote start start-line start-column)))
+          ((= code 34) (bsfrg-r-read-string start start-line start-column))
+          ((or (bsfrg-r-digit-code? code)
+               (and (= code 45)
+                    (bsfrg-r-digit-code? (bsfrg-r-at (+ bsfrg-r-pos 1)))))
+           (bsfrg-r-read-number start start-line start-column))
+          (else (bsfrg-r-read-symbol start start-line start-column))))))
+
+(define (bsfrg-r-read-forms acc)
+  (bsfrg-r-skip-ws)
+  (if (>= bsfrg-r-pos bsfrg-r-len)
+      (reverse acc)
+      (let ((form (bsfrg-r-read-one)))
+        (bsfrg-r-read-forms (cons form acc)))))
+
+(define (bsfrg-r-read-all-result-named text file)
+  (bsfrg-r-reset text file)
+  (let ((caught
+          (catch-result 'read-error
+            (lambda ()
+              (bsfrg-r-read-forms nil)))))
+    (if (nth 0 caught)
+        (list #t (nth 1 caught))
+        (let ((info (nth 1 caught)))
+          (list #f
+                (nth 0 info)
+                "syntax"
+                (nth 4 info)
+                (nth 2 info)
+                (nth 3 info)
+                (nth 1 info))))))
+
+(define (bsfrg-r-read-one-result-named text file)
+  (bsfrg-r-reset text file)
+  (let ((caught
+          (catch-result 'read-error
+            (lambda ()
+              (bsfrg-r-skip-ws)
+              (if (>= bsfrg-r-pos bsfrg-r-len)
+                  (bsfrg-r-fail "Expected exactly one valid BEAL expression")
+                  (let ((node (bsfrg-r-read-one)))
+                    (bsfrg-r-skip-ws)
+                    (if (< bsfrg-r-pos bsfrg-r-len)
+                        (bsfrg-r-fail "Expected exactly one valid BEAL expression")
+                        node)))))))
+    (if (nth 0 caught)
+        (list #t (nth 1 caught))
+        (let ((info (nth 1 caught)))
+          (list #f
+                "Expected exactly one valid BEAL expression"
+                "syntax"
+                (nth 4 info)
+                (nth 2 info)
+                (nth 3 info)
+                (nth 1 info))))))
+
+(define (bsfrg-r-read-one-result text)
+  (bsfrg-r-read-one-result-named text ""))
+
+(define (bsfrg-r-read-one-data text)
+  (let ((result (bsfrg-r-read-one-result text)))
+    (if (nth 0 result)
+        (bsfrg->datum (nth 1 result))
+        (error (nth 1 result)))))
+
+(define (bsfrg-r-read-all-result text)
+  (bsfrg-r-read-all-result-named text ""))
+
+(define (bsfrg-r-read-all text)
+  (let ((result (bsfrg-r-read-all-result text)))
+    (if (nth 0 result)
+        (nth 1 result)
+        (error (nth 1 result)))))
+
+(define (bsfrg-r-read-file-result path)
+  (let ((text (file-read path)))
+    (if (null? text)
+        (list #f "Could not read source file" "io" path 0 0 0)
+        (bsfrg-r-read-all-result-named text path))))
+
+(define (bsfrg-r-read-file path)
+  (let ((result (bsfrg-r-read-file-result path)))
+    (if (nth 0 result)
+        (nth 1 result)
+        (error (nth 1 result)))))
+
+(define (bsfrg-r-read-all-data text)
+  (map bsfrg->datum (bsfrg-r-read-all text)))
+
+(define (bsfrg-r-read-file-data path)
+  (map bsfrg->datum (bsfrg-r-read-file path)))

@@ -1,0 +1,357 @@
+; examples/lib/json.beal
+; Small JSON parser/serializer for offline BEAL tools.
+;
+; Representation:
+;   object -> ("object" (key value) ...)
+;   array  -> ("array" value ...)
+;   string -> string
+;   number -> number
+;   bool   -> #t / #f
+;   null   -> 'null
+
+(define json-ascii-table
+  (string-append
+    " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    "[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"))
+
+(define json-src "")
+(define json-src-len 0)
+(define json-pos 0)
+
+(define (json-peek)
+  (if (< json-pos json-src-len)
+      (string-byte-code json-src json-pos)
+      nil))
+
+(define (json-consume expected)
+  (let ((c (json-peek)))
+    (if (and (number? c) (= c expected))
+        (begin (set! json-pos (+ json-pos 1)) #t)
+        (error (string-append "json: expected byte " (write-to-string expected))))))
+
+(define (json-ws? c)
+  (or (= c 32) (= c 9) (= c 10) (= c 13)))
+
+(define (json-skip-ws)
+  (if (< json-pos json-src-len)
+      (let ((c (json-peek)))
+        (if (json-ws? c)
+            (begin (set! json-pos (+ json-pos 1)) (json-skip-ws))
+            #t))
+      #t))
+
+(define (json-join parts)
+  (if (null? parts)
+      ""
+      (if (null? (cdr parts))
+          (car parts)
+          (string-append (car parts) (json-join (cdr parts))))))
+
+(define (json-ascii-char code)
+  (if (and (>= code 32) (<= code 126))
+      (string-byte-slice json-ascii-table (- code 32) (- code 31))
+      (if (= code 10) "\n"
+          (if (= code 13) "\r"
+              (if (= code 9) "\t" "")))))
+
+(define (json-hex-digit code)
+  (cond
+    ((and (>= code 48) (<= code 57)) (- code 48))
+    ((and (>= code 65) (<= code 70)) (+ (- code 65) 10))
+    ((and (>= code 97) (<= code 102)) (+ (- code 97) 10))
+    (else nil)))
+
+(define (json-parse-hex4 index value)
+  (if (= index 4)
+      value
+      (let ((digit (json-hex-digit (string-byte-code json-src (+ json-pos index)))))
+        (if (number? digit)
+            (json-parse-hex4 (+ index 1) (+ (* value 16) digit))
+            nil))))
+
+(define (json-parse-string-loop start parts)
+  (if (>= json-pos json-src-len)
+      (error "json: unterminated string")
+      (let ((c (json-peek)))
+        (cond
+          ((= c 34)
+           (let* ((piece (if (> json-pos start)
+                             (string-byte-slice json-src start json-pos)
+                             ""))
+                  (all (if (> (string-byte-length piece) 0)
+                           (cons piece parts) parts)))
+             (set! json-pos (+ json-pos 1))
+             (json-join (reverse all))))
+          ((= c 92)
+           (let* ((piece (if (> json-pos start)
+                             (string-byte-slice json-src start json-pos)
+                             ""))
+                  (all (if (> (string-byte-length piece) 0)
+                           (cons piece parts) parts)))
+             (set! json-pos (+ json-pos 1))
+             (let ((escape (json-peek)))
+               (set! json-pos (+ json-pos 1))
+               (let ((decoded
+                       (cond
+                         ((= escape 34) "\"")
+                         ((= escape 92) "\\")
+                         ((= escape 47) "/")
+                         ((= escape 8) "")
+                         ((= escape 12) "")
+                         ((= escape 110) "\n")
+                         ((= escape 114) "\r")
+                         ((= escape 116) "\t")
+                         ((= escape 117)
+                          (let ((cp (json-parse-hex4 0 0)))
+                            (set! json-pos (+ json-pos 4))
+                            (if (and cp (< cp 128))
+                                (json-ascii-char cp)
+                                "?")))
+                         (else ""))))
+                 (json-parse-string-loop
+                   json-pos
+                   (if (> (string-byte-length decoded) 0)
+                       (cons decoded all) all))))))
+          (else
+           (set! json-pos (+ json-pos 1))
+           (json-parse-string-loop start parts))))))
+
+(define (json-parse-string)
+  (json-consume 34)
+  (json-parse-string-loop json-pos nil))
+
+(define (json-number-code? c)
+  (or (and (>= c 48) (<= c 57))
+      (= c 45) (= c 43) (= c 46) (= c 101) (= c 69)))
+
+(define (json-parse-number)
+  (let ((start json-pos))
+    (letrec ((loop (lambda ()
+                     (if (< json-pos json-src-len)
+                         (let ((c (json-peek)))
+                           (if (json-number-code? c)
+                               (begin (set! json-pos (+ json-pos 1)) (loop))
+                               #t))
+                         #t))))
+      (loop)
+      (let ((token (string-byte-slice json-src start json-pos)))
+        (let ((value (string->number token)))
+          (if value
+              value
+              (error (string-append "json: invalid number: " token))))))))
+
+(define (json-expect-text text)
+  (let ((n (string-byte-length text)))
+    (if (and (<= (+ json-pos n) json-src-len)
+             (equal? (string-byte-slice json-src json-pos (+ json-pos n)) text))
+        (begin (set! json-pos (+ json-pos n)) #t)
+        (error (string-append "json: expected " text)))))
+
+(define (json-parse-array-loop items)
+  (json-skip-ws)
+  (if (= (json-peek) 93)
+      (begin
+        (set! json-pos (+ json-pos 1))
+        (cons "array" (reverse items)))
+      (let ((value (json-parse-value)))
+        (json-skip-ws)
+        (let ((c (json-peek)))
+          (cond
+            ((= c 44)
+             (set! json-pos (+ json-pos 1))
+             (json-parse-array-loop (cons value items)))
+            ((= c 93)
+             (set! json-pos (+ json-pos 1))
+             (cons "array" (reverse (cons value items))))
+            (else (error "json: expected ',' or ']' in array")))))))
+
+(define (json-parse-array)
+  (json-consume 91)
+  (json-skip-ws)
+  (if (= (json-peek) 93)
+      (begin (set! json-pos (+ json-pos 1)) (list "array"))
+      (json-parse-array-loop nil)))
+
+(define (json-parse-object-loop entries)
+  (json-skip-ws)
+  (if (= (json-peek) 125)
+      (begin
+        (set! json-pos (+ json-pos 1))
+        (cons "object" (reverse entries)))
+      (begin
+        (let ((key (json-parse-string)))
+          (json-skip-ws)
+          (json-consume 58)
+          (json-skip-ws)
+          (let ((value (json-parse-value)))
+            (json-skip-ws)
+            (let ((c (json-peek)))
+              (cond
+                ((= c 44)
+                 (set! json-pos (+ json-pos 1))
+                 (json-parse-object-loop
+                   (cons (list key value) entries)))
+                ((= c 125)
+                 (set! json-pos (+ json-pos 1))
+                 (cons "object" (reverse (cons (list key value) entries))))
+                (else (error "json: expected ',' or '}' in object")))))))))
+
+(define (json-parse-object)
+  (json-consume 123)
+  (json-skip-ws)
+  (if (= (json-peek) 125)
+      (begin (set! json-pos (+ json-pos 1)) (list "object"))
+      (json-parse-object-loop nil)))
+
+(define (json-parse-value)
+  (json-skip-ws)
+  (let ((c (json-peek)))
+    (cond
+      ((not (number? c)) (error "json: unexpected end of input"))
+      ((= c 34) (json-parse-string))
+      ((= c 91) (json-parse-array))
+      ((= c 123) (json-parse-object))
+      ((or (and (>= c 48) (<= c 57)) (= c 45) (= c 46))
+       (json-parse-number))
+      ((= c 116)
+       (json-expect-text "true")
+       #t)
+      ((= c 102)
+       (json-expect-text "false")
+       #f)
+      ((= c 110)
+       (json-expect-text "null")
+       'null)
+      (else (error "json: unexpected character")))))
+
+(define (json-parse text)
+  (set! json-src text)
+  (set! json-src-len (string-byte-length text))
+  (set! json-pos 0)
+  (let ((value (json-parse-value)))
+    (json-skip-ws)
+    value))
+
+; ----------------------------------------------------------------- accessors
+
+(define (json-object? value)
+  (and (pair? value) (equal? (car value) "object")))
+
+(define (json-array? value)
+  (and (pair? value) (equal? (car value) "array")))
+
+(define (json-array-items value)
+  (if (json-array? value) (cdr value) nil))
+
+(define (json-array-length value)
+  (if (json-array? value) (length (cdr value)) 0))
+
+(define (json-array-get value index)
+  (if (json-array? value) (nth index (cdr value)) nil))
+
+(define (json-object-entries value)
+  (if (json-object? value) (cdr value) nil))
+
+(define (json-object-has? value key)
+  (and (json-object? value)
+       (pair? (assoc key (cdr value)))))
+
+(define (json-get value key &optional fallback)
+  (if (json-object? value)
+      (let ((entry (assoc key (cdr value))))
+        (if entry (nth 1 entry) fallback))
+      fallback))
+
+(define (json-object-set-loop entries key value acc)
+  (cond
+    ((null? entries) (reverse (cons (list key value) acc)))
+    ((equal? (car (car entries)) key)
+     (append (reverse acc) (cons (list key value) (cdr entries))))
+    (else
+     (json-object-set-loop (cdr entries) key value
+       (cons (car entries) acc)))))
+
+(define (json-object-set value key item)
+  (if (json-object? value)
+      (cons "object" (json-object-set-loop (cdr value) key item nil))
+      (list "object" (list key item))))
+
+(define (json-array-set-loop items index item current)
+  (cond
+    ((null? items) nil)
+    ((= current index) (cons item (cdr items)))
+    (else (cons (car items)
+                (json-array-set-loop (cdr items) index item (+ current 1))))))
+
+(define (json-array-set value index item)
+  (if (json-array? value)
+      (cons "array" (json-array-set-loop (cdr value) index item 0))
+      value))
+
+(define (json-array-append value item)
+  (if (json-array? value)
+      (append value (list item))
+      (list "array" item)))
+
+; ------------------------------------------------------------------ encoding
+
+(define (json-escape-loop text index length acc)
+  (if (>= index length)
+      (string-append "\"" acc "\"")
+      (let ((c (string-byte-code text index)))
+        (cond
+          ((= c 34)
+           (json-escape-loop text (+ index 1) length
+             (string-append acc "\\\"")))
+          ((= c 92)
+           (json-escape-loop text (+ index 1) length
+             (string-append acc "\\\\")))
+          ((= c 10)
+           (json-escape-loop text (+ index 1) length
+             (string-append acc "\\n")))
+          ((= c 13)
+           (json-escape-loop text (+ index 1) length
+             (string-append acc "\\r")))
+          ((= c 9)
+           (json-escape-loop text (+ index 1) length
+             (string-append acc "\\t")))
+          ((< c 32)
+           (json-escape-loop text (+ index 1) length
+             (string-append acc " ")))
+          (else
+           (json-escape-loop text (+ index 1) length
+             (string-append acc (string-byte-slice text index (+ index 1)))))))))
+
+(define (json-escape-string text)
+  (json-escape-loop text 0 (string-byte-length text) ""))
+
+(define (json-entries-string entries)
+  (if (null? entries)
+      ""
+      (if (null? (cdr entries))
+          (string-append (json-escape-string (car (car entries))) ":"
+                         (json-stringify (nth 1 (car entries))))
+          (string-append (json-escape-string (car (car entries))) ":"
+                         (json-stringify (nth 1 (car entries))) ","
+                         (json-entries-string (cdr entries))))))
+
+(define (json-items-string items)
+  (if (null? items)
+      ""
+      (if (null? (cdr items))
+          (json-stringify (car items))
+          (string-append (json-stringify (car items)) ","
+                         (json-items-string (cdr items))))))
+
+(define (json-stringify value)
+  (cond
+    ((json-object? value)
+     (string-append "{" (json-entries-string (cdr value)) "}"))
+    ((json-array? value)
+     (string-append "[" (json-items-string (cdr value)) "]"))
+    ((string? value) (json-escape-string value))
+    ((number? value) (write-to-string value))
+    ((equal? value #t) "true")
+    ((equal? value #f) "false")
+    ((equal? value 'null) "null")
+    (else "null")))

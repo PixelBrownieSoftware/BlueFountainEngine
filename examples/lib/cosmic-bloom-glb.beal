@@ -1,0 +1,931 @@
+; examples/lib/cosmic-bloom-glb.beal
+; GLB (glTF 2.0 binary) exporter for Cosmic Bloom models ("cosmic-bloom-v1").
+;
+; Reuses the existing BEAL mesh/JSON/GLB helpers:
+;   - examples/lib/cosmic-bloom.beal  model validation/fields
+;   - examples/lib/meshgen.beal       normals/float-byte encoding
+;   - examples/lib/json.beal          JSON value construction/stringify
+;   - examples/lib/glb-tool.beal      GLB container writer and byte helpers
+;
+; Spec/mapping: docs/COSMIC_BLOOM.md
+;
+; Public API:
+;   (bloom-glb-bytes model &optional project-root) -> GLB byte list
+;   (bloom-glb-write path model &optional project-root) -> byte count
+;
+; Supported in v1:
+;   - multiple objects as glTF nodes with TRS (Euler degrees -> quaternion)
+;   - per-material primitives, triangulated n-gons, flat/smooth normals,
+;     face-corner UVs, vertex colors
+;   - materials (color/metallic/roughness/double-sided/unlit/emissive and
+;     embedded baseColorTexture PNG/JPEG)
+;   - modifier baking for `array` and `mirror`; other modifier kinds error
+;     until editor-side modifier evaluation exists
+;   - rig: joint nodes, skins with inverse bind matrices, 4-influence weights
+
+(require "examples/lib/cosmic-bloom.beal")
+(require "examples/lib/meshgen.beal")
+(require "examples/lib/glb-tool.beal")
+
+(define cb-pi 3.141592653589793)
+
+; --- small helpers --------------------------------------------------------
+
+(define (cb-obj entries) (cons "object" entries))
+(define (cb-arr items) (cons "array" items))
+
+(define (cb-enum n)
+  (letrec ((loop (lambda (i acc)
+                   (if (< i 0) acc (loop (- i 1) (cons i acc))))))
+    (loop (- n 1) nil)))
+
+(define (cb-repeat value n)
+  (if (<= n 0)
+      nil
+      (cons value (cb-repeat value (- n 1)))))
+
+(define (cb-flatten lists)
+  (if (null? lists)
+      nil
+      (if (null? (car lists))
+          (cb-flatten (cdr lists))
+          (append (car lists) (cb-flatten (cdr lists))))))
+
+(define (cb-fold-push value acc)
+  (if (pair? value) (cons value acc) (cons value acc)))
+
+(define (cb-pad4 items fill)
+  (letrec ((loop (lambda (remaining count acc)
+                   (if (>= count 4)
+                       (reverse acc)
+                       (if (null? remaining)
+                           (loop nil (+ count 1) (cons fill acc))
+                           (loop (cdr remaining) (+ count 1)
+                                 (cons (car remaining) acc)))))))
+    (loop items 0 nil)))
+
+(define (cb-take4 items)
+  (letrec ((loop (lambda (remaining count acc)
+                   (if (or (null? remaining) (>= count 4))
+                       (reverse acc)
+                       (loop (cdr remaining) (+ count 1)
+                             (cons (car remaining) acc))))))
+    (loop items 0 nil)))
+
+(define (cb-vec-zero? v)
+  (and (= (nth 0 v) 0) (= (nth 1 v) 0) (= (nth 2 v) 0)))
+
+(define (cb-vec-one? v)
+  (and (= (nth 0 v) 1) (= (nth 1 v) 1) (= (nth 2 v) 1)))
+
+(define (cb-ends-with? text suffix)
+  (let ((tl (string-byte-length text))
+        (sl (string-byte-length suffix)))
+    (if (< tl sl)
+        #f
+        (equal? (string-byte-slice text (- tl sl) tl) suffix))))
+
+(define (cb-join-path root rel)
+  (if (or (not (string? root))
+          (= (string-byte-length root) 0)
+          (and (> (string-byte-length rel) 0)
+               (= (string-byte-code rel 0) 47)))
+      rel
+      (string-append root "/" rel)))
+
+; --- JSON field access ----------------------------------------------------
+
+(define (cb-field-args fields key)
+  (let ((field (bloom-find-field fields key)))
+    (if field (cdr field) nil)))
+
+(define (cb-param1 fields key default)
+  (let ((args (cb-field-args fields key)))
+    (if (null? args) default (car args))))
+
+(define (cb-param-list fields key default)
+  (let ((args (cb-field-args fields key)))
+    (if (null? args) default args)))
+
+(define (cb-field-value fields key default)
+  (let ((args (cb-field-args fields key)))
+    (if (null? args) default (car args))))
+
+; --- exporter state (buffer views / accessors / json arrays) --------------
+
+(define (cb-new-state)
+  (let ((st (entity-create "cosmic-bloom-glb-state")))
+    (entity-set st "chunks" nil)
+    (entity-set st "bin-len" 0)
+    (entity-set st "views" nil)
+    (entity-set st "accessors" nil)
+    (entity-set st "meshes" nil)
+    (entity-set st "nodes" nil)
+    (entity-set st "materials" nil)
+    (entity-set st "textures" nil)
+    (entity-set st "images" nil)
+    (entity-set st "skins" nil)
+    (entity-set st "texture-cache" nil)
+    (entity-set st "unlit" #f)
+    st))
+
+(define (cb-state-append st key item)
+  (entity-set st key (append (entity-get st key) (list item)))
+  (- (length (entity-get st key)) 1))
+
+(define (cb-push-view st bytes target)
+  (let* ((offset (entity-get st "bin-len"))
+         (padded (mesh-pad-bytes bytes 4 0))
+         (entries (append
+                    (list (list "buffer" 0)
+                          (list "byteOffset" offset)
+                          (list "byteLength" (length bytes)))
+                    (if target (list (list "target" target)) nil)))
+         (view (cb-obj entries)))
+    (entity-set st "chunks" (cons padded (entity-get st "chunks")))
+    (entity-set st "bin-len" (+ offset (length padded)))
+    (cb-state-append st "views" view)))
+
+(define (cb-push-accessor st view component-type count type extra)
+  (let ((entries (append
+                   (list (list "bufferView" view)
+                         (list "componentType" component-type)
+                         (list "count" count)
+                         (list "type" type))
+                   extra)))
+    (cb-state-append st "accessors" (cb-obj entries))))
+
+(define (cb-push-float-accessor st tuples component-type type target minmax)
+  ; tuples: list of equal-length number lists (e.g. (x y z) triples).
+  (let* ((flat (mesh-flat-values tuples))
+         (bytes (if (= component-type 5126)
+                    (mesh-float-bytes flat)
+                    (if (= component-type 5123)
+                        (mesh-u16-bytes flat)
+                        (mesh-u32-bytes flat))))
+         (view (cb-push-view st bytes target)))
+    (cb-push-accessor st view component-type (length tuples) type minmax)))
+
+; --- textures -------------------------------------------------------------
+
+(define (cb-mime-type path)
+  (if (or (cb-ends-with? path ".jpg") (cb-ends-with? path ".jpeg"))
+      "image/jpeg"
+      "image/png"))
+
+(define (cb-push-texture st rel-path project-root)
+  (let ((cache (entity-get st "texture-cache")))
+    (let ((hit (assoc rel-path cache)))
+      (if hit
+          (nth 1 hit)
+          (let* ((path (cb-join-path project-root rel-path)))
+            (if (not (file-exists? path))
+                (error (string-append "cosmic-bloom-glb: texture not found: " path)))
+            (let* ((text (file-read path))
+                   (bytes (glb-string-bytes text))
+                   (view (cb-push-view st bytes nil))
+                   (image-index
+                     (cb-state-append
+                       st "images"
+                       (cb-obj (list (list "bufferView" view)
+                                     (list "mimeType" (cb-mime-type rel-path))))))
+                   (texture-index
+                     (cb-state-append
+                       st "textures"
+                       (cb-obj (list (list "source" image-index))))))
+              (entity-set st "texture-cache"
+                          (cons (list rel-path texture-index) cache))
+              texture-index))))))
+
+; --- materials ------------------------------------------------------------
+
+(define (cb-material-json st material project-root)
+  (let* ((fields (cdr material))
+         (color (cb-param-list fields 'color (list 0.8 0.8 0.8 1.0)))
+         (metallic (cb-param1 fields 'metallic 0))
+         (roughness (cb-param1 fields 'roughness 0.8))
+         (double-sided (cb-param1 fields 'double-sided #f))
+         (unlit (cb-param1 fields 'unlit #f))
+         (texture (cb-param1 fields 'texture #f))
+         (emissive (cb-param-list fields 'emissive (list 0 0 0)))
+         (pbr-entries
+           (append
+             (list (list "baseColorFactor" (cb-arr color))
+                   (list "metallicFactor" metallic)
+                   (list "roughnessFactor" roughness))
+             (if texture
+                 (list (list "baseColorTexture"
+                             (cb-obj
+                               (list (list "index"
+                                           (cb-push-texture st texture project-root))))))
+                 nil)))
+         (entries
+           (append
+             (list (list "pbrMetallicRoughness" (cb-obj pbr-entries)))
+             (if double-sided (list (list "doubleSided" #t)) nil)
+             (if (equal? emissive (list 0 0 0))
+                 nil
+                 (list (list "emissiveFactor" (cb-arr emissive))))
+             (if unlit
+                 (list (list "extensions"
+                             (cb-obj
+                               (list (list "KHR_materials_unlit"
+                                           (cb-obj nil))))))
+                 nil))))
+    (if unlit (entity-set st "unlit" #t) #t)
+    (cb-obj entries)))
+
+(define (cb-default-material-json)
+  (cb-obj
+    (list
+      (list "pbrMetallicRoughness"
+            (cb-obj
+              (list (list "baseColorFactor" (cb-arr (list 0.8 0.8 0.8 1.0)))
+                    (list "metallicFactor" 0)
+                    (list "roughnessFactor" 0.8)))))))
+
+; --- math: Euler -> quaternion/matrix, inverse bind matrices --------------
+
+(define (cb-euler-quat rot)
+  (let* ((hx (* (nth 0 rot) (/ cb-pi 360.0)))
+         (hy (* (nth 1 rot) (/ cb-pi 360.0)))
+         (hz (* (nth 2 rot) (/ cb-pi 360.0)))
+         (sx (sin hx)) (cx (cos hx))
+         (sy (sin hy)) (cy (cos hy))
+         (sz (sin hz)) (cz (cos hz)))
+    (list (- (* sx cy cz) (* cx sy sz))
+          (+ (* cx sy cz) (* sx cy sz))
+          (- (* cx cy sz) (* sx sy cz))
+          (+ (* cx cy cz) (* sx sy sz)))))
+
+(define (cb-trs-matrix pos rot)
+  ; Column-major 4x4 affine matrix for a joint rest transform (no scale).
+  (let* ((q (cb-euler-quat rot))
+         (x (nth 0 q)) (y (nth 1 q)) (z (nth 2 q)) (w (nth 3 q))
+         (xx (* x x)) (yy (* y y)) (zz (* z z))
+         (xy (* x y)) (xz (* x z)) (yz (* y z))
+         (wx (* w x)) (wy (* w y)) (wz (* w z))
+         (r00 (- 1 (* 2 (+ yy zz))))
+         (r01 (* 2 (- xy wz)))
+         (r02 (* 2 (+ xz wy)))
+         (r10 (* 2 (+ xy wz)))
+         (r11 (- 1 (* 2 (+ xx zz))))
+         (r12 (* 2 (- yz wx)))
+         (r20 (* 2 (- xz wy)))
+         (r21 (* 2 (+ yz wx)))
+         (r22 (- 1 (* 2 (+ xx yy)))))
+    (list r00 r10 r20 0
+          r01 r11 r21 0
+          r02 r12 r22 0
+          (nth 0 pos) (nth 1 pos) (nth 2 pos) 1)))
+
+(define (cb-mat4-ref m col row)
+  (nth (+ (* col 4) row) m))
+
+(define (cb-mat4-entry a b row col)
+  (letrec ((sum (lambda (k acc)
+                  (if (= k 4)
+                      acc
+                      (sum (+ k 1)
+                           (+ acc (* (cb-mat4-ref a k row)
+                                     (cb-mat4-ref b col k))))))))
+    (sum 0 0)))
+
+(define (cb-mat4-mul a b)
+  (letrec
+    ((cell (lambda (col row acc)
+             (if (= col 4)
+                 acc
+                 (if (= row 4)
+                     (cell (+ col 1) 0 acc)
+                     (cell col (+ row 1)
+                           (cons (cb-mat4-entry a b row col) acc)))))))
+    (reverse (cell 0 0 nil))))
+
+(define (cb-mat4-inverse-affine m)
+  ; Inverse of a rotation+translation matrix (joint rest transforms have no scale).
+  (let* ((t0 (nth 12 m)) (t1 (nth 13 m)) (t2 (nth 14 m))
+         (nt0 (- (+ (* (nth 0 m) t0) (* (nth 4 m) t1) (* (nth 8 m) t2))))
+         (nt1 (- (+ (* (nth 1 m) t0) (* (nth 5 m) t1) (* (nth 9 m) t2))))
+         (nt2 (- (+ (* (nth 2 m) t0) (* (nth 6 m) t1) (* (nth 10 m) t2)))))
+    (list (nth 0 m) (nth 4 m) (nth 8 m) 0
+          (nth 1 m) (nth 5 m) (nth 9 m) 0
+          (nth 2 m) (nth 6 m) (nth 10 m) 0
+          nt0 nt1 nt2 1)))
+
+; --- rig/skin extraction --------------------------------------------------
+
+(define (cb-joint-info joint)
+  (let* ((fields (cdr joint))
+         (name (car joint))
+         (parent (cb-param1 fields 'parent #f))
+         (pos (cb-param-list fields 'pos (list 0 0 0)))
+         (rot (cb-param-list fields 'rot (list 0 0 0))))
+    (list name parent pos rot)))
+
+(define (cb-find-joint joints name)
+  (cond
+    ((null? joints) #f)
+    ((equal? (nth 0 (car joints)) name) (car joints))
+    (else (cb-find-joint (cdr joints) name))))
+
+(define (cb-joint-index joints name)
+  (letrec ((loop (lambda (items index)
+                   (cond
+                     ((null? items) -1)
+                     ((equal? (nth 0 (car items)) name) index)
+                     (else (loop (cdr items) (+ index 1)))))))
+    (loop joints 0)))
+
+(define (cb-name-index names name)
+  (letrec ((loop (lambda (items index)
+                   (cond
+                     ((null? items) -1)
+                     ((equal? (car items) name) index)
+                     (else (loop (cdr items) (+ index 1)))))))
+    (loop names 0)))
+
+(define (cb-joint-world joints info)
+  (let* ((parent (nth 1 info))
+         (local (cb-trs-matrix (nth 2 info) (nth 3 info))))
+    (if parent
+        (let ((pinfo (cb-find-joint joints parent)))
+          (cb-mat4-mul (cb-joint-world joints pinfo) local))
+        local)))
+
+(define (cb-node-transform-entries pos rot scale)
+  (append
+    (if (cb-vec-zero? pos) nil (list (list "translation" (cb-arr pos))))
+    (if (cb-vec-zero? rot) nil (list (list "rotation" (cb-arr (cb-euler-quat rot)))))
+    (if (cb-vec-one? scale) nil (list (list "scale" (cb-arr scale))))))
+
+(define (cb-skin-record-json skin joints object-count st)
+  (let* ((object-name (car skin))
+         (fields (cdr skin))
+         (skin-joint-names (cb-field-value fields 'joints nil))
+         (node-indices
+           (map (lambda (name)
+                  (+ object-count (cb-joint-index joints name)))
+                skin-joint-names))
+         (inverse-matrices
+           (map (lambda (name)
+                  (let ((info (cb-find-joint joints name)))
+                    (cb-mat4-inverse-affine (cb-joint-world joints info))))
+                skin-joint-names))
+         (flat (mesh-flat-values inverse-matrices))
+         (bytes (mesh-float-bytes flat))
+         (view (cb-push-view st bytes nil))
+         (acc (cb-push-accessor st view 5126 (length inverse-matrices) "MAT4" nil)))
+    (cb-obj
+      (list (list "joints" (cb-arr node-indices))
+            (list "inverseBindMatrices" acc)))))
+
+; --- internal mesh representation -----------------------------------------
+; (verts faces face-materials face-shading face-uvs colors weights)
+
+(define (cb-mesh-verts m) (nth 0 m))
+(define (cb-mesh-faces m) (nth 1 m))
+(define (cb-mesh-mats m) (nth 2 m))
+(define (cb-mesh-shading m) (nth 3 m))
+(define (cb-mesh-uvs m) (nth 4 m))
+(define (cb-mesh-colors m) (nth 5 m))
+(define (cb-mesh-weights m) (nth 6 m))
+
+(define (cb-mesh-from-object object default-index weights)
+  (let* ((object-fields (cdr object))
+         (mesh-fields (cdr (bloom-find-field object-fields 'mesh)))
+         (verts (cb-field-value mesh-fields 'verts nil))
+         (faces (cb-field-value mesh-fields 'faces nil))
+         (face-count (length faces))
+         (mats (let ((v (cb-field-value mesh-fields 'face-materials #f)))
+                 (if v v (cb-repeat default-index face-count))))
+         (shading (let ((v (cb-field-value mesh-fields 'face-shading #f)))
+                    (if v v (cb-repeat #f face-count))))
+         (uvs (cb-field-value mesh-fields 'face-uvs #f))
+         (colors (cb-field-value mesh-fields 'colors #f)))
+    (list verts faces mats shading uvs colors weights)))
+
+; --- modifiers ------------------------------------------------------------
+
+(define (cb-vec-at v index)
+  (cond ((= index 0) (nth 0 v))
+        ((= index 1) (nth 1 v))
+        (else (nth 2 v))))
+
+(define (cb-vec-set v index value)
+  (cond ((= index 0) (list value (nth 1 v) (nth 2 v)))
+        ((= index 1) (list (nth 0 v) value (nth 2 v)))
+        (else (list (nth 0 v) (nth 1 v) value))))
+
+(define (cb-mesh-merge-copy acc mesh dx dy dz)
+  (let* ((av (cb-mesh-verts acc))
+         (base (length av))
+         (bv (cb-mesh-verts mesh))
+         (translated
+           (map (lambda (v)
+                  (list (+ (nth 0 v) dx)
+                        (+ (nth 1 v) dy)
+                        (+ (nth 2 v) dz)))
+                bv))
+         (shifted-faces
+           (map (lambda (face)
+                  (map (lambda (i) (+ i base)) face))
+                (cb-mesh-faces mesh))))
+    (list
+      (append av translated)
+      (append (cb-mesh-faces acc) shifted-faces)
+      (append (cb-mesh-mats acc) (cb-mesh-mats mesh))
+      (append (cb-mesh-shading acc) (cb-mesh-shading mesh))
+      (if (cb-mesh-uvs acc)
+          (append (cb-mesh-uvs acc) (cb-mesh-uvs mesh))
+          #f)
+      (if (cb-mesh-colors acc)
+          (append (cb-mesh-colors acc) (cb-mesh-colors mesh))
+          #f)
+      (if (cb-mesh-weights acc)
+          (append (cb-mesh-weights acc) (cb-mesh-weights mesh))
+          #f))))
+
+(define (cb-apply-array mesh fields)
+  (let* ((count (cb-param1 fields 'count 2))
+         (offset (cb-param-list fields 'offset (list 1 0 0)))
+         (dx (nth 0 offset)) (dy (nth 1 offset)) (dz (nth 2 offset)))
+    (letrec
+      ((loop (lambda (i acc)
+               (if (>= i count)
+                   acc
+                   (loop (+ i 1)
+                         (cb-mesh-merge-copy acc mesh (* i dx) (* i dy) (* i dz)))))))
+      (loop 1 mesh))))
+
+(define (cb-axis-index axis)
+  (cond ((equal? axis 'x) 0)
+        ((equal? axis 'y) 1)
+        (else 2)))
+
+(define (cb-mirror-build verts colors weights axis-index merge)
+  ; Returns (snapped-orig-verts mapping extra-verts extra-colors extra-weights).
+  ; Vertices within `merge` of the mirror plane snap to the plane and reuse
+  ; their original index in the mirrored half; others get a new mirrored vertex.
+  (let ((orig-count (length verts)))
+    (letrec
+      ((loop
+         (lambda (remaining index snapped-rev mapping-rev extra-verts
+                          extra-colors extra-weights extra-count)
+           (if (null? remaining)
+               (list (reverse snapped-rev)
+                     (reverse mapping-rev)
+                     (reverse extra-verts)
+                     (if colors (reverse extra-colors) #f)
+                     (if weights (reverse extra-weights) #f))
+               (let* ((v (car remaining))
+                      (c (cb-vec-at v axis-index))
+                      (on-plane (<= (abs c) merge))
+                      (snapped (if on-plane (cb-vec-set v axis-index 0) v))
+                      (target (if on-plane index (+ orig-count extra-count))))
+                 (loop (cdr remaining) (+ index 1)
+                       (cons snapped snapped-rev)
+                       (cons target mapping-rev)
+                       (if on-plane
+                           extra-verts
+                           (cons (cb-vec-set v axis-index (- c)) extra-verts))
+                       (if (and colors (not on-plane))
+                           (cons (nth index colors) extra-colors)
+                           extra-colors)
+                       (if (and weights (not on-plane))
+                           (cons (nth index weights) extra-weights)
+                           extra-weights)
+                       (if on-plane extra-count (+ extra-count 1))))))))
+      (loop verts 0 nil nil nil nil nil 0))))
+
+(define (cb-apply-mirror mesh fields)
+  (let* ((axis (cb-param1 fields 'axis 'x))
+         (merge (cb-param1 fields 'merge 0.001))
+         (ai (cb-axis-index axis))
+         (verts (cb-mesh-verts mesh))
+         (colors (cb-mesh-colors mesh))
+         (weights (cb-mesh-weights mesh))
+         (uvs (cb-mesh-uvs mesh))
+         (built (cb-mirror-build verts colors weights ai merge))
+         (orig-verts (nth 0 built))
+         (mapping (nth 1 built))
+         (extra-verts (nth 2 built))
+         (extra-colors (nth 3 built))
+         (extra-weights (nth 4 built))
+         (faces (cb-mesh-faces mesh))
+         (mirrored-faces
+           (map (lambda (face)
+                  (reverse (map (lambda (vi) (nth vi mapping)) face)))
+                faces))
+         (mirrored-uvs
+           (if uvs
+               (map (lambda (face-uvs) (reverse face-uvs)) uvs)
+               #f)))
+    (list (append orig-verts extra-verts)
+          (append faces mirrored-faces)
+          (append (cb-mesh-mats mesh) (cb-mesh-mats mesh))
+          (append (cb-mesh-shading mesh) (cb-mesh-shading mesh))
+          (if uvs (append uvs mirrored-uvs) #f)
+          (if colors (append colors extra-colors) #f)
+          (if weights (append weights extra-weights) #f))))
+
+; --- normals / primitive export -------------------------------------------
+
+(define (cb-face-normals verts faces)
+  (map (lambda (face) (mesh-face-normal verts face)) faces))
+
+(define (cb-accumulate-normals store faces norms)
+  (if (null? faces)
+      #t
+      (begin
+        (for-each
+          (lambda (vi)
+            (let* ((key (write-to-string vi))
+                   (old (entity-get store key))
+                   (n (car norms))
+                   (sum (if old
+                            (list (+ (nth 0 old) (nth 0 n))
+                                  (+ (nth 1 old) (nth 1 n))
+                                  (+ (nth 2 old) (nth 2 n)))
+                            n)))
+              (entity-set store key sum)))
+          (car faces))
+        (cb-accumulate-normals store (cdr faces) (cdr norms)))))
+
+(define (cb-smooth-normals verts faces face-normals)
+  (let ((store (entity-create "cosmic-bloom-glb-normals")))
+    (cb-accumulate-normals store faces face-normals)
+    (letrec
+      ((loop (lambda (i acc)
+               (if (< i 0)
+                   acc
+                   (let ((n (entity-get store (write-to-string i))))
+                     (loop (- i 1)
+                           (cons (mesh-normalize (if n n (list 0 1 0))) acc)))))))
+      (loop (- (length verts) 1) nil))))
+
+(define (cb-influence-index skin-map joint-name)
+  (let ((entry (assoc joint-name skin-map)))
+    (if entry (nth 1 entry) 0)))
+
+(define (cb-skin-corner influences skin-map)
+  (let* ((pairs
+           (map (lambda (inf)
+                  (list (cb-influence-index skin-map (car inf))
+                        (nth 1 inf)))
+                influences))
+         (sum (foldl (lambda (acc pair) (+ acc (nth 1 pair))) 0.0 pairs))
+         (top (cb-take4 pairs))
+         (norm (if (> sum 0.0) sum 1.0)))
+    (list
+      (cb-pad4 (map (lambda (p) (nth 0 p)) top) 0)
+      (cb-pad4 (map (lambda (p) (/ (nth 1 p) norm)) top) 0.0))))
+
+(define (cb-face-corners mesh face-index face smooth face-normals skin-map)
+  ; Returns list of corner records: (pos normal uv color j4 w4).
+  (let* ((verts (cb-mesh-verts mesh))
+         (shading (cb-mesh-shading mesh))
+         (uvs (cb-mesh-uvs mesh))
+         (colors (cb-mesh-colors mesh))
+         (weights (cb-mesh-weights mesh))
+         (shaded (nth face-index shading))
+         (face-normal (nth face-index face-normals))
+         (face-uv (if uvs (nth face-index uvs) #f))
+         (n (length face)))
+    (letrec
+      ((loop (lambda (j acc)
+               (if (>= j n)
+                   (reverse acc)
+                   (let* ((vi (nth j face))
+                          (pos (nth vi verts))
+                          (nrm (if shaded
+                                   (nth vi smooth)
+                                   face-normal))
+                          (uv (if uvs (nth j face-uv) #f))
+                          (col (if colors (nth vi colors) #f))
+                          (jw (if (and weights skin-map)
+                                  (cb-skin-corner (nth vi weights) skin-map)
+                                  (list #f #f))))
+                     (loop (+ j 1)
+                           (cons (list pos nrm uv col
+                                       (nth 0 jw) (nth 1 jw))
+                                 acc)))))))
+      (loop 0 nil))))
+
+(define (cb-fan-indices base n k acc)
+  (if (>= k (- n 1))
+      acc
+      (cb-fan-indices base n (+ k 1)
+        (cons (+ base k 1) (cons (+ base k) (cons base acc))))))
+
+(define (cb-prim-face-loop mesh face-indices face-normals smooth skin-map
+                          vc corner-rev idx-rev)
+  (if (null? face-indices)
+      (list (cb-flatten (reverse corner-rev))
+            (reverse idx-rev)
+            vc)
+      (let* ((fi (car face-indices))
+             (face (nth fi (cb-mesh-faces mesh)))
+             (n (length face))
+             (corners (cb-face-corners mesh fi face smooth face-normals skin-map)))
+        (cb-prim-face-loop mesh (cdr face-indices) face-normals smooth skin-map
+                           (+ vc n)
+                           (cons corners corner-rev)
+                           (cb-fan-indices vc n 1 idx-rev)))))
+
+(define (cb-face-indices-for-material mats material index acc)
+  (if (null? mats)
+      acc
+      (cb-face-indices-for-material
+        (cdr mats) material (+ index 1)
+        (if (= (car mats) material) (cons index acc) acc))))
+
+(define (cb-reverse-indices indices)
+  (reverse indices))
+
+(define (cb-build-primitive st mesh material-index face-indices face-normals smooth skin-map)
+  (let* ((data (cb-prim-face-loop mesh face-indices face-normals smooth skin-map
+                                  0 nil nil))
+         (corners (nth 0 data))
+         (indices (nth 1 data))
+         (vertex-count (nth 2 data))
+         (uvs-present (if (cb-mesh-uvs mesh) #t #f))
+         (colors-present (if (cb-mesh-colors mesh) #t #f))
+         (skin-present (if (and skin-map (cb-mesh-weights mesh)) #t #f))
+         (positions (map (lambda (c) (nth 0 c)) corners))
+         (normals (map (lambda (c) (nth 1 c)) corners))
+         (uvs (if uvs-present (map (lambda (c) (nth 2 c)) corners) nil))
+         (colors (if colors-present (map (lambda (c) (nth 3 c)) corners) nil))
+         (joints (if skin-present (map (lambda (c) (nth 4 c)) corners) nil))
+         (weights (if skin-present (map (lambda (c) (nth 5 c)) corners) nil))
+         (bounds (mesh-bounds positions))
+         (minmax
+           (list (list "min" (cb-arr (list (nth 0 bounds) (nth 1 bounds) (nth 2 bounds))))
+                 (list "max" (cb-arr (list (nth 3 bounds) (nth 4 bounds) (nth 5 bounds))))))
+         (acc-pos
+           (cb-push-float-accessor st positions 5126 "VEC3" 34962 minmax))
+         (acc-nrm
+           (cb-push-float-accessor st normals 5126 "VEC3" 34962 nil))
+         (acc-uv (if uvs-present
+                     (cb-push-float-accessor st uvs 5126 "VEC2" 34962 nil)
+                     #f))
+         (acc-col (if colors-present
+                      (cb-push-float-accessor st colors 5126 "VEC4" 34962 nil)
+                      #f))
+         (acc-jnt (if skin-present
+                      (cb-push-float-accessor st joints 5123 "VEC4" 34962 nil)
+                      #f))
+         (acc-wgt (if skin-present
+                      (cb-push-float-accessor st weights 5126 "VEC4" 34962 nil)
+                      #f))
+         (index-component (if (<= vertex-count 65535) 5123 5125))
+         (index-bytes (if (= index-component 5123)
+                          (mesh-u16-bytes indices)
+                          (mesh-u32-bytes indices)))
+         (index-view (cb-push-view st index-bytes 34963))
+         (acc-idx (cb-push-accessor st index-view index-component
+                                    (length indices) "SCALAR" nil))
+         (attributes
+           (append
+             (list (list "POSITION" acc-pos)
+                   (list "NORMAL" acc-nrm))
+             (if uvs-present (list (list "TEXCOORD_0" acc-uv)) nil)
+             (if colors-present (list (list "COLOR_0" acc-col)) nil)
+             (if skin-present
+                 (list (list "JOINTS_0" acc-jnt)
+                       (list "WEIGHTS_0" acc-wgt))
+                 nil))))
+    (cb-obj
+      (list (list "attributes" (cb-obj attributes))
+            (list "indices" acc-idx)
+            (list "material" material-index)
+            (list "mode" 4)))))
+
+; --- object export --------------------------------------------------------
+
+(define (cb-object-transform object)
+  (let ((tf (bloom-find-field (cdr object) 'transform)))
+    (if tf
+        (let ((fields (cdr tf)))
+          (list (cb-param-list fields 'pos (list 0 0 0))
+                (cb-param-list fields 'rot (list 0 0 0))
+                (cb-param-list fields 'scale (list 1 1 1))))
+        (list (list 0 0 0) (list 0 0 0) (list 1 1 1)))))
+
+(define (cb-apply-modifier-list mesh modifiers)
+  (if (null? modifiers)
+      mesh
+      (let* ((mod (car modifiers))
+             (kind (car mod))
+             (fields (cdr mod)))
+        (cond
+          ((equal? kind 'array)
+           (cb-apply-modifier-list (cb-apply-array mesh fields) (cdr modifiers)))
+          ((equal? kind 'mirror)
+           (cb-apply-modifier-list (cb-apply-mirror mesh fields) (cdr modifiers)))
+          (else
+           (error (string-append
+                    "cosmic-bloom-glb: modifier kind not supported by exporter yet: "
+                    (write-to-string kind))))))))
+
+(define (cb-export-object st model object material-count default-material project-root object-skin)
+  ; object-skin: (skin-index joint-names weights) or #f
+  (let* ((object-name (car object))
+         (object-fields (cdr object))
+         (skin-index (if object-skin (nth 0 object-skin) #f))
+         (skin-joint-names (if object-skin (nth 1 object-skin) nil))
+         (skin-weights (if object-skin (nth 2 object-skin) #f))
+         (modifiers (cb-field-args object-fields 'modifiers))
+         (mesh (cb-apply-modifier-list
+                 (cb-mesh-from-object object default-material skin-weights)
+                 modifiers))
+         (verts (cb-mesh-verts mesh))
+         (faces (cb-mesh-faces mesh))
+         (mats (cb-mesh-mats mesh))
+         (face-normals (cb-face-normals verts faces))
+         (smooth (cb-smooth-normals verts faces face-normals))
+         (skin-map (if skin-weights
+                       (map (lambda (name)
+                              (list name (cb-name-index skin-joint-names name)))
+                            skin-joint-names)
+                       #f))
+         (primitives
+           (letrec
+             ((loop (lambda (material acc)
+                      (if (> material material-count)
+                          acc
+                          (let ((face-indices
+                                  (cb-reverse-indices
+                                    (cb-face-indices-for-material
+                                      mats material 0 nil))))
+                            (loop (+ material 1)
+                                  (if (null? face-indices)
+                                      acc
+                                      (append acc
+                                        (list (cb-build-primitive
+                                                st mesh material face-indices
+                                                face-normals smooth skin-map))))))))))
+             (loop 0 nil)))
+         (mesh-index
+           (cb-state-append
+             st "meshes"
+             (cb-obj (list (list "name" object-name)
+                           (list "primitives" (cb-arr primitives))))))
+         (transform (cb-object-transform object))
+         (node-entries
+           (append
+             (list (list "name" object-name)
+                   (list "mesh" mesh-index))
+             (cb-node-transform-entries (nth 0 transform)
+                                        (nth 1 transform)
+                                        (nth 2 transform))
+             (if skin-index (list (list "skin" skin-index)) nil))))
+    (cb-state-append st "nodes" (cb-obj node-entries))))
+
+; --- rig node export ------------------------------------------------------
+
+(define (cb-joint-children joints joint-index)
+  (let ((name (nth 0 (nth joint-index joints))))
+    (letrec
+      ((loop (lambda (items index acc)
+               (if (null? items)
+                   (reverse acc)
+                   (loop (cdr items) (+ index 1)
+                         (if (equal? (nth 1 (car items)) name)
+                             (cons index acc)
+                             acc))))))
+      (loop joints 0 nil))))
+
+(define (cb-export-joints st joints object-count)
+  (letrec
+    ((loop
+       (lambda (index roots)
+         (if (>= index (length joints))
+             (reverse roots)
+             (let* ((joint (nth index joints))
+                    (name (nth 0 joint))
+                    (parent (nth 1 joint))
+                    (pos (nth 2 joint))
+                    (rot (nth 3 joint))
+                    (children (cb-joint-children joints index))
+                    (child-nodes
+                      (map (lambda (j) (+ object-count j)) children))
+                    (entries
+                      (append
+                        (list (list "name" name))
+                        (cb-node-transform-entries pos rot (list 1 1 1))
+                        (if (null? child-nodes)
+                            nil
+                            (list (list "children" (cb-arr child-nodes)))))))
+               (cb-state-append st "nodes" (cb-obj entries))
+               (loop (+ index 1)
+                     (if (equal? parent #f)
+                         (cons (+ object-count index) roots)
+                         roots)))))))
+    (loop 0 nil)))
+
+; --- top-level export -----------------------------------------------------
+
+(define (bloom-glb-bytes model &optional project-root)
+  (if (not (bloom-model-valid? model))
+      (error "cosmic-bloom-glb: invalid Cosmic Bloom model data")
+      (let* ((st (cb-new-state))
+             (materials (bloom-model-materials model))
+             (objects (bloom-model-objects model))
+             (default-material (length materials))
+             (rig-fields (bloom-model-rig model))
+             (joints (if rig-fields (cb-field-args rig-fields 'joints) nil))
+             (joint-infos (map cb-joint-info joints))
+             (object-count (length objects)))
+        ; Materials (model materials followed by the default material).
+        (for-each
+          (lambda (material)
+            (cb-state-append st "materials"
+                             (cb-material-json st material project-root)))
+          materials)
+        (cb-state-append st "materials" (cb-default-material-json))
+        ; Rig: build skins first so objects can reference them.
+        (let* ((skin-records (if rig-fields
+                                 (cb-field-args rig-fields 'skins)
+                                 nil))
+               (object-skins
+                 (letrec
+                   ((loop
+                      (lambda (remaining acc)
+                        (if (null? remaining)
+                            acc
+                            (let* ((skin (car remaining))
+                                   (object-name (car skin))
+                                   (fields (cdr skin))
+                                   (names (cb-field-value fields 'joints nil))
+                                   (weights (cb-field-value fields 'weights nil))
+                                   (skin-json
+                                     (cb-skin-record-json
+                                       skin joint-infos object-count st))
+                                   (skin-index
+                                     (cb-state-append st "skins" skin-json)))
+                              (loop (cdr remaining)
+                                    (cons (list object-name skin-index names weights)
+                                          acc)))))))
+                   (loop skin-records nil))))
+          ; Objects -> meshes + nodes.
+          (for-each
+            (lambda (object)
+              (let ((skin-entry (assoc (car object) object-skins)))
+                (cb-export-object st model object (length materials)
+                                  default-material project-root
+                                  (if skin-entry (cdr skin-entry) #f))))
+            objects)
+          ; Joint nodes then scene roots.
+          (let* ((root-joints
+                   (if (null? joint-infos)
+                       nil
+                       (cb-export-joints st joint-infos object-count)))
+                 (roots
+                   (append (cb-enum object-count) root-joints))
+                 (chunks (reverse (entity-get st "chunks")))
+                 (bin (cb-flatten chunks))
+                 (bin-len (entity-get st "bin-len"))
+                 (nodes (entity-get st "nodes"))
+                 (meshes (entity-get st "meshes"))
+                 (accessors (entity-get st "accessors"))
+                 (views (entity-get st "views"))
+                 (textures (entity-get st "textures"))
+                 (images (entity-get st "images"))
+                 (skins (entity-get st "skins"))
+                 (unlit (entity-get st "unlit"))
+                 (root-entries
+                   (append
+                     (list
+                       (list "asset"
+                             (cb-obj (list (list "version" "2.0")
+                                           (list "generator"
+                                                 "Cosmic Bloom (BlueFountainEngine)"))))
+                       (list "scene" 0)
+                       (list "scenes"
+                             (cb-arr
+                               (list (cb-obj
+                                       (list (list "nodes" (cb-arr roots)))))))
+                       (list "nodes" (cb-arr nodes))
+                       (list "meshes" (cb-arr meshes))
+                       (list "accessors" (cb-arr accessors))
+                       (list "bufferViews" (cb-arr views))
+                       (list "buffers"
+                             (cb-arr
+                               (list (cb-obj
+                                       (list (list "byteLength" bin-len))))))
+                       (list "materials" (cb-arr (entity-get st "materials"))))
+                     (if (null? textures) nil (list (list "textures" (cb-arr textures))))
+                     (if (null? images) nil (list (list "images" (cb-arr images))))
+                     (if (null? skins) nil (list (list "skins" (cb-arr skins))))
+                     (if unlit
+                         (list (list "extensionsUsed"
+                                     (cb-arr (list "KHR_materials_unlit"))))
+                         nil))))
+            (glb-write-bytes (cb-obj root-entries) bin))))))
+
+(define (bloom-glb-write path model &optional project-root)
+  (let ((bytes (bloom-glb-bytes model project-root)))
+    (if (file-write-bytes path bytes)
+        (length bytes)
+        (error (string-append "cosmic-bloom-glb: cannot write " path)))))

@@ -1,0 +1,19 @@
+~ start
+do play_anim("move_cam")
+Speaker: Hello[wait=0.5] *shaky*
+do wait(0.5)
+if Global.story_flag["debug"]:
+	do switch_cam_name("Cam")
+	=> branch
+do switch_cam_name("CamB")
+do move_to_name("Marker", "Dest", 1)
+do turn_to_name("CamB", Vector3(0, 90, 0), 1)
+=> next
+
+~ branch
+Branch Speaker: Branch line
+=> END
+
+~ next
+Other Speaker: Second line
+=> END

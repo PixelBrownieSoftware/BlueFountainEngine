@@ -1,0 +1,17 @@
+; Headless project-manifest checks. Run with:
+;   ./build/game --headless --ticks 1 --project test/fixtures/project-world test/beal_project.beal
+(define (project-test-check condition message)
+  (if condition #t (error message)))
+
+(define (update dt)
+  (project-test-check (equal? (project-id) "bfe-project-test")
+                      "Manifest project id was not active")
+  (let ((path (project-file "main.beal")))
+    (project-test-check (and (string? path)
+                             (file-exists? path)
+                             (> (string-byte-length path) 0)
+                             (equal? (string-byte-take path 1) "/"))
+                        "project-file should resolve to an absolute existing project path"))
+  (print "Project manifest tests passed"))
+
+(define (render) nil)

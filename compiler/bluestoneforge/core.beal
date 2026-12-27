@@ -1,0 +1,363 @@
+; BEAL compiler bsfrg core AST lowering.
+;
+; Consumes spanned syntax nodes from compiler/bluestoneforge/reader.beal and lowers the
+; core special forms into a small explicit AST. This is the front-end boundary
+; that the macro expander, resolver and IR stages will build on.
+;
+; AST node shape matches the reader span layout:
+;   (bsfrg-ast kind data start-offset end-offset
+;           start-line start-column end-line end-column)
+;
+; Core kinds:
+;   literal           data is number/string/boolean/nil
+;   quote             data is raw quoted datum
+;   var               data is symbol
+;   define            data is (name expression-ast)
+;   define-persistent data is (name expression-ast)
+;   lambda            data is (params body-ast); params is a list of symbols
+;   if                data is (test then else-ast)
+;   begin             data is a list of expression ASTs
+;   set!              data is (name value-ast)
+;   call              data is (cons operator-ast argument-asts)
+
+(load-file "compiler/bluestoneforge/reader.beal")
+
+; --------------------------------------------------------------- core AST
+
+(define (bsfrg-ast? value)
+  (and (pair? value) (equal? (car value) 'bsfrg-ast)))
+
+(define (bsfrg-ast-kind ast) (nth 1 ast))
+(define (bsfrg-ast-data ast) (nth 2 ast))
+(define (bsfrg-ast-start ast) (nth 3 ast))
+(define (bsfrg-ast-end ast) (nth 4 ast))
+(define (bsfrg-ast-line ast) (nth 5 ast))
+(define (bsfrg-ast-column ast) (nth 6 ast))
+(define (bsfrg-ast-end-line ast) (nth 7 ast))
+(define (bsfrg-ast-end-column ast) (nth 8 ast))
+
+(define (bsfrg-ast-span ast)
+  (list (bsfrg-ast-start ast) (bsfrg-ast-end ast)
+        (bsfrg-ast-line ast) (bsfrg-ast-column ast)
+        (bsfrg-ast-end-line ast) (bsfrg-ast-end-column ast)))
+
+(define (bsfrg-ast-location ast)
+  (list (bsfrg-ast-line ast) (bsfrg-ast-column ast)))
+
+; Copy the span fields from either a reader syntax node or another AST.
+(define (bsfrg-source-start source)
+  (if (bsfrg-node? source) (bsfrg-node-start source) (nth 3 source)))
+(define (bsfrg-source-end source)
+  (if (bsfrg-node? source) (bsfrg-node-end source) (nth 4 source)))
+(define (bsfrg-source-line source)
+  (if (bsfrg-node? source) (bsfrg-node-line source) (nth 5 source)))
+(define (bsfrg-source-column source)
+  (if (bsfrg-node? source) (bsfrg-node-column source) (nth 6 source)))
+(define (bsfrg-source-end-line source)
+  (if (bsfrg-node? source) (bsfrg-node-end-line source) (nth 7 source)))
+(define (bsfrg-source-end-column source)
+  (if (bsfrg-node? source) (bsfrg-node-end-column source) (nth 8 source)))
+
+(define (bsfrg-ast kind data source)
+  (list 'bsfrg-ast kind data
+        (bsfrg-source-start source)
+        (bsfrg-source-end source)
+        (bsfrg-source-line source)
+        (bsfrg-source-column source)
+        (bsfrg-source-end-line source)
+        (bsfrg-source-end-column source)))
+
+; Core errors use the same structured result shape as reader errors:
+;   (#f message "core" file line column offset)
+(define (bsfrg-core-fail message source file)
+  (throw 'bsfrg-core-error
+         (list message
+               (bsfrg-source-line source)
+               (bsfrg-source-column source)
+               (bsfrg-source-start source)
+               file)))
+
+; ------------------------------------------------------------------ helpers
+
+(define (bsfrg-node-symbol-node? node)
+  (and (bsfrg-node-atom? node) (symbol? (bsfrg-node-data node))))
+
+(define (bsfrg-list-items node file)
+  (if (not (bsfrg-node-list? node))
+      (bsfrg-core-fail "expected a list syntax node" node file)
+      (let ((data (bsfrg-node-data node)))
+        (if (null? (cdr data))
+            (car data)
+            (bsfrg-core-fail "dotted list is not valid expression syntax" node file)))))
+
+(define (bsfrg-symbol-member? name names)
+  (if (null? names)
+      #f
+      (if (equal? name (car names))
+          #t
+          (bsfrg-symbol-member? name (cdr names)))))
+
+(define (bsfrg-param-names-items items file acc)
+  (if (null? items)
+      (reverse acc)
+      (let ((item (car items)))
+        (if (not (bsfrg-node-symbol-node? item))
+            (bsfrg-core-fail "parameter name must be a symbol" item file)
+            (let ((name (bsfrg-node-data item)))
+              (if (bsfrg-symbol-member? name acc)
+                  (bsfrg-core-fail
+                    (string-append "duplicate parameter: "
+                                   (write-to-string name))
+                    item file)
+                  (bsfrg-param-names-items (cdr items) file (cons name acc))))))))
+
+(define (bsfrg-param-names param-node file)
+  (if (not (bsfrg-node-list? param-node))
+      (bsfrg-core-fail "parameter list must be a list" param-node file)
+      (bsfrg-param-names-items (bsfrg-list-items param-node file) file nil)))
+
+(define (bsfrg-lower-list-nodes-loop nodes file acc)
+  (if (null? nodes)
+      (reverse acc)
+      (bsfrg-lower-list-nodes-loop (cdr nodes) file
+        (cons (bsfrg-lower-node (car nodes) file) acc))))
+
+(define (bsfrg-lower-list-nodes nodes file)
+  (bsfrg-lower-list-nodes-loop nodes file nil))
+
+(define (bsfrg-lower-sequence nodes parent file)
+  (cond
+    ((null? nodes) (bsfrg-ast 'literal nil parent))
+    ((null? (cdr nodes)) (bsfrg-lower-node (car nodes) file))
+    (else (bsfrg-ast 'begin (bsfrg-lower-list-nodes nodes file) parent))))
+
+; ------------------------------------------------------------------ lowering
+
+(define (bsfrg-lower-quote node child file)
+  (if (null? child)
+      (bsfrg-core-fail "quote expects one datum" node file)
+      (if (not (null? (cdr child)))
+          (bsfrg-core-fail "quote expects one datum" node file)
+          (bsfrg-ast 'quote (bsfrg->datum (car child)) node))))
+
+(define (bsfrg-lower-if node items file)
+  (let ((count (length items)))
+    (if (not (or (= count 3) (= count 4)))
+        (bsfrg-core-fail "if expects test, then and optional else" node file)
+        (let* ((test (bsfrg-lower-node (nth 1 items) file))
+               (then (bsfrg-lower-node (nth 2 items) file))
+               (otherwise (if (= count 4)
+                              (bsfrg-lower-node (nth 3 items) file)
+                              (bsfrg-ast 'literal nil node))))
+          (bsfrg-ast 'if (list test then otherwise) node)))))
+
+(define (bsfrg-lower-lambda node items file)
+  (if (< (length items) 3)
+      (bsfrg-core-fail "lambda expects parameters and a body" node file)
+      (let* ((params (bsfrg-param-names (nth 1 items) file))
+             (body (bsfrg-lower-sequence (cdr (cdr items)) node file)))
+        (bsfrg-ast 'lambda (list params body) node))))
+
+(define (bsfrg-lower-set! node items file)
+  (if (not (= (length items) 3))
+      (bsfrg-core-fail "set! expects name and value" node file)
+      (if (not (bsfrg-node-symbol-node? (nth 1 items)))
+          (bsfrg-core-fail "set! target must be a symbol" node file)
+          (let ((value (bsfrg-lower-node (nth 2 items) file)))
+            (bsfrg-ast 'set! (list (bsfrg-node-data (nth 1 items)) value) node)))))
+
+(define (bsfrg-lower-call items file source)
+  (if (null? items)
+      (bsfrg-core-fail "empty call" source file)
+      (let ((operator (bsfrg-lower-node (car items) file))
+            (args (bsfrg-lower-list-nodes (cdr items) file)))
+        (bsfrg-ast 'call (cons operator args) source))))
+
+(define (bsfrg-lower-list-node node file)
+  (let ((items (bsfrg-list-items node file)))
+    (if (null? items)
+        (bsfrg-ast 'literal nil node)
+        (let ((head (car items)))
+          (if (bsfrg-node-symbol-node? head)
+              (let ((name (bsfrg-node-data head)))
+                (cond
+                  ((equal? name 'quote)
+                   (bsfrg-lower-quote node (cdr items) file))
+                  ((equal? name 'if)
+                   (bsfrg-lower-if node items file))
+                  ((equal? name 'begin)
+                   (bsfrg-lower-sequence (cdr items) node file))
+                  ((equal? name 'lambda)
+                   (bsfrg-lower-lambda node items file))
+                  ((equal? name 'set!)
+                   (bsfrg-lower-set! node items file))
+                  ((equal? name 'define)
+                   (bsfrg-core-fail "define is only allowed at top level" node file))
+                  ((equal? name 'define-persistent)
+                   (bsfrg-core-fail "define-persistent is only allowed at top level"
+                                 node file))
+                  (else
+                   (bsfrg-lower-call items file node))))
+              (bsfrg-lower-call items file node))))))
+
+(define (bsfrg-lower-node node file)
+  (if (not (bsfrg-node? node))
+      (bsfrg-core-fail "expected a syntax node" node file)
+      (let ((kind (bsfrg-node-kind node)))
+        (cond
+          ((equal? kind 'atom)
+           (let ((datum (bsfrg-node-data node)))
+             (cond
+               ((or (number? datum) (string? datum)
+                    (symbol? datum) (equal? datum nil)
+                    (equal? datum #t) (equal? datum #f))
+                (if (symbol? datum)
+                    (bsfrg-ast 'var datum node)
+                    (bsfrg-ast 'literal datum node)))
+               (else
+                (bsfrg-core-fail "unsupported atom datum" node file)))))
+          ((equal? kind 'quote)
+           (bsfrg-ast 'quote (bsfrg->datum (bsfrg-node-data node)) node))
+          ((equal? kind 'quasiquote)
+           (bsfrg-core-fail "quasiquote must be expanded before core lowering"
+                         node file))
+          ((or (equal? kind 'unquote) (equal? kind 'unquote-splicing))
+           (bsfrg-core-fail "unquote outside quasiquote" node file))
+          ((equal? kind 'list)
+           (bsfrg-lower-list-node node file))
+          (else
+           (bsfrg-core-fail "unsupported syntax node kind" node file))))))
+
+; ------------------------------------------------------------- top level
+
+(define (bsfrg-lower-define node items file)
+  (if (< (length items) 3)
+      (bsfrg-core-fail "define expects a name and value" node file)
+      (let ((target (nth 1 items)))
+        (cond
+          ((bsfrg-node-symbol-node? target)
+           (if (not (= (length items) 3))
+               (bsfrg-core-fail "value define expects one expression" node file)
+               (let ((expr (bsfrg-lower-node (nth 2 items) file)))
+                 (bsfrg-ast 'define (list (bsfrg-node-data target) expr) node))))
+          ((bsfrg-node-list? target)
+           (let* ((sig-items (bsfrg-list-items target file)))
+             (if (null? sig-items)
+                 (bsfrg-core-fail "function define has no name" node file)
+                 (if (not (bsfrg-node-symbol-node? (car sig-items)))
+                     (bsfrg-core-fail "function name must be a symbol" node file)
+                     (let* ((name (bsfrg-node-data (car sig-items)))
+                            (params (bsfrg-param-names-items
+                                      (cdr sig-items) file nil))
+                            (body (bsfrg-lower-sequence
+                                    (cdr (cdr items)) node file))
+                            (lambda-ast (bsfrg-ast 'lambda (list params body) node)))
+                       (bsfrg-ast 'define (list name lambda-ast) node))))))
+          (else
+           (bsfrg-core-fail "define target must be a symbol or signature" node file))))))
+
+(define (bsfrg-lower-toplevel node file)
+  (if (not (bsfrg-node? node))
+      (bsfrg-core-fail "expected a syntax node" node file)
+      (if (equal? (bsfrg-node-kind node) 'list)
+          (let ((items (bsfrg-list-items node file)))
+            (if (null? items)
+                (bsfrg-ast 'literal nil node)
+                (let ((head (car items)))
+                  (if (and (bsfrg-node-symbol-node? head)
+                           (equal? (bsfrg-node-data head) 'define))
+                      (bsfrg-lower-define node items file)
+                      (if (and (bsfrg-node-symbol-node? head)
+                               (equal? (bsfrg-node-data head)
+                                       'define-persistent))
+                          (if (not (= (length items) 3))
+                              (bsfrg-core-fail
+                                "define-persistent expects name and value"
+                                node file)
+                              (if (not (bsfrg-node-symbol-node? (nth 1 items)))
+                                  (bsfrg-core-fail
+                                    "define-persistent name must be a symbol"
+                                    node file)
+                                  (let ((expr (bsfrg-lower-node (nth 2 items) file)))
+                                    (bsfrg-ast 'define-persistent
+                                            (list (bsfrg-node-data (nth 1 items))
+                                                  expr)
+                                            node))))
+                          (bsfrg-lower-node node file))))))
+          (bsfrg-lower-node node file))))
+
+(define (bsfrg-lower-program-loop nodes file acc)
+  (if (null? nodes)
+      (reverse acc)
+      (bsfrg-lower-program-loop (cdr nodes) file
+        (cons (bsfrg-lower-toplevel (car nodes) file) acc))))
+
+(define (bsfrg-lower-program nodes file)
+  (bsfrg-lower-program-loop nodes file nil))
+
+(define (bsfrg-lower-syntax-list-result forms file)
+  (let ((caught
+          (catch-result 'bsfrg-core-error
+            (lambda ()
+              (bsfrg-lower-program forms file)))))
+    (if (nth 0 caught)
+        (list #t (nth 1 caught))
+        (let ((info (nth 1 caught)))
+          (list #f
+                (nth 0 info)
+                "core"
+                (nth 4 info)
+                (nth 1 info)
+                (nth 2 info)
+                (nth 3 info))))))
+
+; ---------------------------------------------------------------- public API
+
+(define (bsfrg-frontend-result-named text file)
+  (let ((read (bsfrg-r-read-all-result-named text file)))
+    (if (nth 0 read)
+        (bsfrg-lower-syntax-list-result (nth 1 read) file)
+        read)))
+
+(define (bsfrg-frontend-result text)
+  (bsfrg-frontend-result-named text ""))
+
+(define (bsfrg-frontend text)
+  (let ((result (bsfrg-frontend-result text)))
+    (if (nth 0 result)
+        (nth 1 result)
+        (error (nth 1 result)))))
+
+(define (bsfrg-ast-dump-list asts)
+  (if (null? asts)
+      nil
+      (cons (bsfrg-ast-dump (car asts))
+            (bsfrg-ast-dump-list (cdr asts)))))
+
+(define (bsfrg-ast-dump ast)
+  (let ((kind (bsfrg-ast-kind ast))
+        (data (bsfrg-ast-data ast)))
+    (cond
+      ((equal? kind 'literal) (list 'literal data))
+      ((equal? kind 'quote) (list 'quote data))
+      ((equal? kind 'var) (list 'var data))
+      ((equal? kind 'define)
+       (list 'define (nth 0 data) (bsfrg-ast-dump (nth 1 data))))
+      ((equal? kind 'define-persistent)
+       (list 'define-persistent (nth 0 data) (bsfrg-ast-dump (nth 1 data))))
+      ((equal? kind 'lambda)
+       (list 'lambda (nth 0 data) (bsfrg-ast-dump (nth 1 data))))
+      ((equal? kind 'if)
+       (list 'if
+             (bsfrg-ast-dump (nth 0 data))
+             (bsfrg-ast-dump (nth 1 data))
+             (bsfrg-ast-dump (nth 2 data))))
+      ((equal? kind 'begin)
+       (cons 'begin (bsfrg-ast-dump-list data)))
+      ((equal? kind 'set!)
+       (list 'set! (nth 0 data) (bsfrg-ast-dump (nth 1 data))))
+      ((equal? kind 'call)
+       (cons 'call
+             (cons (bsfrg-ast-dump (car data))
+                   (bsfrg-ast-dump-list (cdr data)))))
+      (else (list 'unknown kind)))))

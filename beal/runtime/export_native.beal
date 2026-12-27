@@ -1,0 +1,615 @@
+; BEAL-owned standalone project export policy.
+;
+; Chooses project/runtime/host/output policy, parses manifest metadata, builds
+; synthetic single-file manifests, stages project/engine file lists and writes
+; bundle.beal metadata. C exposes only filesystem/process/marker probes and the
+; binary bundle writer primitives in project_export.c.
+
+(define (runtime-native-export-mode?)
+  (let ((value (getenv "BFE_NATIVE_EXPORT")))
+    (and (string? value) (equal? value "1"))))
+
+(define (export-env name)
+  (let ((value (getenv name)))
+    (if (string? value) value "")))
+
+(define (export-option name)
+  (let ((value (export-env name)))
+    (if (> (string-byte-length value) 0) value nil)))
+
+(define (export-err message)
+  (if (native-host-active?)
+      (native-host-call nh-op-stderr message)
+      nil)
+  #f)
+
+(define (export-out message)
+  (if (native-host-active?)
+      (native-host-call nh-op-stdout message)
+      nil)
+  #t)
+
+(define (export-last-slash path index)
+  (cond
+    ((< index 0) -1)
+    ((let ((code (string-byte-code path index)))
+       (or (= code 47) (= code 92))) index)
+    (else (export-last-slash path (- index 1)))))
+
+(define (export-basename path)
+  (let ((slash (export-last-slash path (- (string-byte-length path) 1))))
+    (if (< slash 0) path (string-byte-drop path (+ slash 1)))))
+
+(define (export-dirname path)
+  (let ((slash (export-last-slash path (- (string-byte-length path) 1))))
+    (cond
+      ((< slash 0) ".")
+      ((= slash 0) "/")
+      (else (string-byte-slice path 0 slash)))))
+
+(define (export-join directory name)
+  (if (or (not (string? directory)) (= (string-byte-length directory) 0))
+      name
+      (let ((last (string-byte-code directory
+                    (- (string-byte-length directory) 1))))
+        (if (or (= last 47) (= last 92))
+            (string-append directory name)
+            (string-append directory "/" name)))))
+
+(define (export-ends-slash? path)
+  (and (> (string-byte-length path) 0)
+       (let ((last (string-byte-code path (- (string-byte-length path) 1))))
+         (or (= last 47) (= last 92)))))
+
+(define (export-truncate text limit)
+  (if (<= (string-byte-length text) limit)
+      text
+      (string-byte-slice text 0 limit)))
+
+(define (export-realpath path)
+  (let ((resolved
+          (if (native-host-active?)
+              (native-host-call-string nh-op-file-realpath path)
+              nil)))
+    (if (string? resolved) resolved nil)))
+
+(define (export-file-mode path)
+  (if (native-host-active?)
+      (native-host-call nh-op-file-mode path)
+      0))
+
+(define (export-file-mtime path)
+  (if (native-host-active?)
+      (native-host-call-double nh-op-file-mtime path)
+      -1))
+
+(define (export-runtime-source-files)
+  (list
+    "beal/runtime/runtime_native.beal"
+    "beal/runtime/svg.beal"
+    "beal/runtime/renderer3d_shapes.beal"
+    "beal/runtime/export_native.beal"
+    "compiler/bluestoneforge/reader.beal"
+    "compiler/bluestoneforge/load.beal"
+    "compiler/bluestoneforge/macro.beal"
+    "compiler/bluestoneforge/expand.beal"
+    "compiler/bluestoneforge/eval.beal"
+    "compiler/bluestoneforge/rvm_runtime.beal"
+    "compiler/rvasm.beal"
+    "compiler/beal_expr_compiler.beal"))
+
+(define (export-regular-file? path)
+  (let ((mode (export-file-mode path)))
+    (and (> mode 0) (= (bit-and mode 61440) 32768))))
+
+(define (export-executable? path)
+  (let ((mode (export-file-mode path)))
+    (and (> mode 0) (not (= (bit-and mode 73) 0)))))
+
+(define (export-readable? path)
+  (let ((mode (export-file-mode path)))
+    (and (> mode 0) (not (= (bit-and mode 292) 0)))))
+
+(define (export-bundle-add-file name source mode)
+  (if (native-host-active?)
+      (if (= 0 (native-host-call nh-op-export-bundle-add-file
+                                name source mode))
+          #f #t)
+      #f))
+
+(define (export-bundle-add-data name data mode)
+  (if (native-host-active?)
+      (if (= 0 (native-host-call nh-op-export-bundle-add-data
+                                name data mode))
+          #f #t)
+      #f))
+
+(define (export-host-capable? path)
+  (if (native-host-active?)
+      (if (= 0 (native-host-call nh-op-bundle-host-capable path)) #f #t)
+      #f))
+
+(define (export-windowed-self?)
+  (if (native-host-active?)
+      (if (= 0 (native-host-call nh-op-export-windowed-self)) #f #t)
+      #f))
+
+(define (export-self-path)
+  (let ((result (if (native-host-active?)
+                    (native-host-call-string nh-op-export-self-path)
+                    nil)))
+    (if (string? result) result nil)))
+
+(define (export-current-runtime-path)
+  (let ((result (if (native-host-active?)
+                    (native-host-call-string nh-op-export-runtime-path)
+                    nil)))
+    (if (string? result) result nil)))
+
+(define (export-build-runtime bsf)
+  (let ((result (if (native-host-active?)
+                    (native-host-call-string
+                      nh-op-export-build-runtime bsf)
+                    nil)))
+    (if (string? result) result nil)))
+
+(define (export-dir-name index)
+  (let ((result (if (native-host-active?)
+                    (native-host-call-string nh-op-export-dir-name index)
+                    nil)))
+    (if (string? result) result nil)))
+
+(define (export-find-byte-loop text length code pos)
+  (if (>= pos length)
+      -1
+      (if (= (string-byte-code text pos) code)
+          pos
+          (export-find-byte-loop text length code (+ pos 1)))))
+
+(define (export-find-byte text code start)
+  (let ((length (string-byte-length text)))
+    (if (or (< start 0) (>= start length))
+        -1
+        (export-find-byte-loop text length code start))))
+
+(define (export-match-loop text text-length needle needle-length index offset)
+  (if (>= offset needle-length)
+      #t
+      (if (>= (+ index offset) text-length)
+          #f
+          (if (= (string-byte-code text (+ index offset))
+                 (string-byte-code needle offset))
+              (export-match-loop text text-length needle needle-length
+                                 index (+ offset 1))
+              #f))))
+
+(define (export-string-match? text index needle)
+  (let ((tl (string-byte-length text))
+        (nl (string-byte-length needle)))
+    (if (or (< index 0) (> (+ index nl) tl))
+        #f
+        (export-match-loop text tl needle nl index 0))))
+
+(define (export-find-string-loop text needle start index)
+  (let ((tl (string-byte-length text)))
+    (if (> (+ index (string-byte-length needle)) tl)
+        -1
+        (if (export-string-match? text index needle)
+            index
+            (export-find-string-loop text needle start (+ index 1))))))
+
+(define (export-find-string text needle start)
+  (let ((tl (string-byte-length text)))
+    (if (or (< start 0) (> start tl))
+        -1
+        (export-find-string-loop text needle start start))))
+
+(define (export-manifest-field text key max-size)
+  (let* ((pattern (string-append "(" key " \""))
+         (pos (export-find-string text pattern 0)))
+    (if (< pos 0)
+        ""
+        (let* ((start (+ pos (string-byte-length pattern)))
+               (raw-end (export-find-byte text 34 start))
+               (end (if (< raw-end 0) (string-byte-length text) raw-end))
+               (available (- end start))
+               (limit (- max-size 1))
+               (take (if (> available limit) limit available)))
+          (if (<= take 0)
+              ""
+              (string-byte-slice text start (+ start take)))))))
+
+(define (export-sanitize-id-loop base index limit acc count)
+  (if (or (>= index (string-byte-length base)) (>= count limit))
+      acc
+      (let* ((code (string-byte-code base index))
+             (safe (or (and (>= code 65) (<= code 90))
+                       (and (>= code 97) (<= code 122))
+                       (and (>= code 48) (<= code 57))
+                       (= code 45) (= code 95)))
+             (piece (if safe
+                        (string-byte-slice base index (+ index 1))
+                        "_")))
+        (export-sanitize-id-loop base (+ index 1) limit
+                                 (string-append acc piece) (+ count 1)))))
+
+(define (export-sanitize-id base limit)
+  (let ((id (export-sanitize-id-loop base 0 limit "" 0)))
+    (if (> (string-byte-length id) 0) id "standalone")))
+
+(define (export-file-bundle-mode path)
+  (let ((mode (export-file-mode path)))
+    (if (not (= (bit-and mode 64) 0)) 493 420)))
+
+(define (export-skip-entry? name)
+  (or (equal? name ".git") (equal? name "__pycache__")))
+
+(define (export-dir-gather count index acc)
+  (if (>= index count)
+      (reverse acc)
+      (let ((name (export-dir-name index)))
+        (if (string? name)
+            (export-dir-gather count (+ index 1) (cons name acc))
+            (export-dir-gather count (+ index 1) acc)))))
+
+(define (export-collect-names names dir prefix)
+  (if (null? names)
+      #t
+      (let ((name (car names)))
+        (if (export-skip-entry? name)
+            (export-collect-names (cdr names) dir prefix)
+            (let* ((source (export-join dir name))
+                   (bundle-name (export-join prefix name)))
+              (cond
+                ((file-directory? source)
+                 (if (export-collect-dir source bundle-name)
+                     (export-collect-names (cdr names) dir prefix)
+                     #f))
+                ((export-regular-file? source)
+                 (if (export-bundle-add-file bundle-name source
+                                             (export-file-bundle-mode source))
+                     (export-collect-names (cdr names) dir prefix)
+                     #f))
+                (else
+                 (export-collect-names (cdr names) dir prefix))))))))
+
+(define (export-collect-dir dir prefix)
+  (let ((opened (if (native-host-active?)
+                    (native-host-call nh-op-export-dir-open dir)
+                    0)))
+    (if (= opened 0)
+        #f
+        (let ((names (export-dir-gather (- opened 1) 0 nil)))
+          (export-collect-names names dir prefix)))))
+
+(define (export-collect-engine-dirs dirs)
+  (if (null? dirs)
+      #t
+      (let ((dir (car dirs)))
+        (if (file-directory? dir)
+            (if (export-collect-dir dir dir)
+                (export-collect-engine-dirs (cdr dirs))
+                #f)
+            (export-collect-engine-dirs (cdr dirs))))))
+
+(define (export-collect-engine)
+  (if (and (export-regular-file? "blue_fountain_pull.beal")
+           (not (export-bundle-add-file
+                  "blue_fountain_pull.beal" "blue_fountain_pull.beal" 420)))
+      #f
+      (export-collect-engine-dirs
+        (list "beal" "examples/config" "examples/lib"
+              "examples/shaders" "fonts"))))
+
+(define (export-stage-world-root root)
+  (let ((manifest-path (export-join root "manifest.beal")))
+    (let ((text (file-read manifest-path)))
+      (if (not (string? text))
+          (export-err (string-append "[EXPORT] Project manifest not found: "
+                                     manifest-path))
+          (let* ((raw-id (export-manifest-field text "id" 128))
+                 (raw-title (export-manifest-field text "title" 256))
+                 (project-id (if (> (string-byte-length raw-id) 0)
+                                 raw-id
+                                 "project"))
+                 (project-title (if (> (string-byte-length raw-title) 0)
+                                    raw-title
+                                    project-id)))
+            (if (not (export-collect-dir root "project"))
+                (export-err (string-append
+                              "[EXPORT] Could not collect project files from "
+                              root))
+                (list project-id project-title)))))))
+
+(define (export-stage-single-project raw base)
+  (let ((source (export-realpath raw)))
+    (if (not (string? source))
+        (export-err (string-append "[EXPORT] Could not resolve source: " raw))
+        (if (not (export-bundle-add-file
+                   (export-join "project" base) source 420))
+            (export-err "[EXPORT] Out of memory")
+            (let* ((project-id (export-sanitize-id base 127))
+                   (project-title (export-truncate base 255))
+                   (manifest (string-append
+                     "(project\n  (id \"" project-id "\")\n  (title \""
+                     project-title "\")\n  (version \"0.1.0\")\n"
+                     "  (entry \"" base "\")\n  (files (\"" base
+                     "\"))\n  (save (schema 1)))\n")))
+              (if (not (export-bundle-add-data
+                         "project/manifest.beal" manifest 420))
+                  (export-err "[EXPORT] Out of memory")
+                  (list project-id project-title)))))))
+
+(define (export-stage-project raw)
+  (if (not (string? raw))
+      (export-err "[EXPORT] --build requires --project <dir|manifest.beal|file.beal>")
+      (let ((mode (export-file-mode raw)))
+        (cond
+          ((<= mode 0)
+           (export-err (string-append "[EXPORT] Project not found: " raw)))
+          ((= (bit-and mode 61440) 16384)
+           (let ((root (export-realpath raw)))
+             (if (not (string? root))
+                 (export-err (string-append
+                               "[EXPORT] Could not resolve project path: " raw))
+                 (export-stage-world-root root))))
+          ((= (bit-and mode 61440) 32768)
+           (let ((base (export-basename raw)))
+             (if (equal? base "manifest.beal")
+                 (let ((resolved (export-realpath raw)))
+                   (if (not (string? resolved))
+                       (export-err (string-append
+                                     "[EXPORT] Could not resolve manifest: " raw))
+                       (export-stage-world-root (export-dirname resolved))))
+                 (export-stage-single-project raw base))))
+          (else
+           (export-err "[EXPORT] Project path must be a directory or .beal file"))))))
+
+(define (export-first-executable paths)
+  (if (null? paths)
+      nil
+      (if (export-executable? (car paths))
+          (car paths)
+          (export-first-executable (cdr paths)))))
+
+(define (export-first-regular paths)
+  (if (null? paths)
+      nil
+      (if (export-regular-file? (car paths))
+          (car paths)
+          (export-first-regular (cdr paths)))))
+
+(define (export-find-bluestone)
+  (let ((explicit (export-option "BFE_NATIVE_EXPORT_BSF")))
+    (if explicit
+        explicit
+        (let ((from-env (export-option "BFE_BLUESTONE")))
+          (if from-env
+              from-env
+              (export-first-executable
+                (list "build/linux-headless-release/bin/bluestone"
+                      "build/windows-msvc/bin/bluestone.exe"
+                      "build/windows-release/bin/bluestone.exe"
+                      "build/windows-debug/bin/bluestone.exe"
+                      "build/bin/bluestone"
+                      "build/bin/bluestone.exe"
+                      "bluestone.exe"
+                      "bluestone")))))))
+
+(define (export-fallback-runtime)
+  (let ((found (export-first-regular
+                 (list "build/bluestone-runtime-native"
+                       "build/bluestone-runtime-native.exe"
+                       "build/linux-headless-release/bin/bluestone-runtime-native"
+                       "build/windows-msvc/bin/bluestone-runtime-native.exe"
+                       "build/windows-release/bin/bluestone-runtime-native.exe"
+                       "build/windows-debug/bin/bluestone-runtime-native.exe"
+                       "build/bin/bluestone-runtime-native"
+                       "build/bin/bluestone-runtime-native.exe"))))
+    (if found
+        found
+        (let ((current (export-current-runtime-path)))
+          (if (and (string? current) (export-regular-file? current))
+              current
+              nil)))))
+
+(define (export-runtime-sources-fresh? image-mtime files)
+  (if (null? files)
+      #t
+      (let ((mtime (export-file-mtime (car files))))
+        (if (or (< mtime 0) (> mtime image-mtime))
+            #f
+            (export-runtime-sources-fresh? image-mtime (cdr files))))))
+
+(define (export-current-runtime-fresh?)
+  (let ((current (export-current-runtime-path)))
+    (if (not (string? current))
+        #f
+        (if (not (export-regular-file? current))
+            #f
+            (let ((image-mtime (export-file-mtime current)))
+              (if (< image-mtime 0)
+                  #f
+                  (export-runtime-sources-fresh?
+                    image-mtime (export-runtime-source-files))))))))
+
+(define (export-resolve-runtime)
+  (let ((explicit (export-option "BFE_NATIVE_EXPORT_RUNTIME")))
+    (if explicit
+        explicit
+        (let ((explicit-bsf (export-option "BFE_NATIVE_EXPORT_BSF")))
+          (if (and (not explicit-bsf) (not (export-option "BFE_BLUESTONE"))
+                   (export-current-runtime-fresh?))
+              (export-current-runtime-path)
+              (let ((bsf (export-find-bluestone)))
+                (if (and bsf (export-readable? "beal/runtime/runtime_native.beal"))
+                    (let ((built (export-build-runtime bsf)))
+                      (if built
+                          built
+                          (begin
+                            (export-err (string-append
+                                          "[EXPORT] Blue Stone Forge failed to build runtime image ("
+                                          bsf ")"))
+                            (export-fallback-runtime))))
+                    (export-fallback-runtime))))))))
+
+(define (export-first-usable-host paths)
+  (if (null? paths)
+      nil
+      (let ((path (car paths)))
+        (if (and (export-executable? path) (export-host-capable? path))
+            path
+            (export-first-usable-host (cdr paths))))))
+
+(define (export-select-arc-host self)
+  (let ((found (export-first-usable-host
+                 (list "build/linux-headless-release/game"
+                       "build/linux-headless/game"
+                       "build/windows-msvc/Release/game.exe"
+                       "build/windows-msvc/Debug/game.exe"
+                       "build/windows-release/game.exe"
+                       "build/windows-debug/game.exe"
+                       "build/bin/game.exe"))))
+    (if found
+        found
+        (if (export-host-capable? self) self nil))))
+
+(define (export-select-windowed-host self)
+  (if (export-windowed-self?)
+      self
+      (export-first-usable-host
+        (list "build/game"
+              "build/linux-release/game"
+              "build/linux-debug/game"
+              "build/windows-msvc/Release/game.exe"
+              "build/windows-msvc/Debug/game.exe"
+              "build/windows-release/game.exe"
+              "build/windows-debug/game.exe"
+              "build/bin/game.exe"))))
+
+(define (export-select-host arc-mode)
+  (let ((explicit (export-option "BFE_NATIVE_EXPORT_HOST")))
+    (if explicit
+        explicit
+        (let ((self (export-self-path)))
+          (if (not (string? self))
+              (begin
+                (export-err "[EXPORT] Could not determine current executable path")
+                nil)
+              (if arc-mode
+                  (export-select-arc-host self)
+                  (export-select-windowed-host self)))))))
+
+(define (export-host-missing-message arc-mode)
+  (if arc-mode
+      "[EXPORT] No bundle-capable headless/ARC host executable found"
+      "[EXPORT] No bundle-capable windowed host executable found (build ./build/game first, or pass --host)"))
+
+(define (export-validate-host host arc-mode)
+  (if (or (not (string? host)) (not (export-readable? host)))
+      (export-err (export-host-missing-message arc-mode))
+      (if (not (export-host-capable? host))
+          (export-err (string-append
+                        "[EXPORT] Host executable is too old (rebuild it with standalone bundle support): "
+                        host))
+          #t)))
+
+(define (export-bundle-metadata mode-name project-id project-title)
+  (string-append
+    "(bundle\n  (format 1)\n  (mode \"" mode-name "\")\n  (id \""
+    project-id "\")\n  (title \"" project-title "\")\n"
+    "  (entry \"project/manifest.beal\")\n"
+    "  (runtime \"runtime/bluestone-runtime-native\")\n"
+    "  (notes \"Uncompressed inspectable bundle; run --bundle-extract DIR to unpack.\")\n)\n"))
+
+(define (export-output-path project-id mode-name)
+  (let* ((raw (export-option "BFE_NATIVE_EXPORT_OUTPUT"))
+         (initial (if raw raw (string-append "dist/" project-id "-" mode-name)))
+         (is-dir (or (export-ends-slash? initial)
+                     (file-directory? initial))))
+    (if is-dir
+        (let ((name (string-append project-id "-" mode-name)))
+          (if (export-ends-slash? initial)
+              (string-append initial name)
+              (string-append initial "/" name)))
+        initial)))
+
+(define (export-resolve-mode)
+  (let ((mode (export-option "BFE_NATIVE_EXPORT_MODE")))
+    (cond
+      ((not mode)
+       (if (equal? (export-env "BFE_NATIVE_EXPORT_DEFAULT_ARC") "1") #t #f))
+      ((or (equal? mode "arc") (equal? mode "cli")) #t)
+      ((or (equal? mode "windowed") (equal? mode "window") (equal? mode "gui")) #f)
+      (else
+       (export-err "[GAME] --mode must be windowed or arc")
+       'error))))
+
+(define (runtime-native-export-run)
+  (if (not (native-host-active?))
+      #f
+      (let ((mode-selection (export-resolve-mode)))
+        (if (equal? mode-selection 'error)
+            #f
+            (let* ((arc-mode mode-selection)
+                   (mode-name (if arc-mode "arc" "windowed"))
+                   (project (export-option "BFE_NATIVE_EXPORT_PROJECT")))
+              (if (not project)
+                  (export-err "[EXPORT] --build requires --project <dir|manifest.beal|file.beal>")
+                  (if (= 0 (native-host-call nh-op-export-bundle-begin))
+                      (export-err "[EXPORT] Out of memory")
+                      (let ((project-info (export-stage-project project)))
+                        (if (not project-info)
+                            #f
+                            (let ((project-id (nth 0 project-info))
+                                  (project-title (nth 1 project-info)))
+                              (if (not (export-collect-engine))
+                                  (export-err
+                                    "[EXPORT] Could not collect engine bootstrap files (run from the engine repository root)")
+                                  (let ((runtime-source (export-resolve-runtime)))
+                                    (if (not runtime-source)
+                                        (export-err "[EXPORT] No Blue Stone Forge compiler or runtime image found")
+                                        (if (not (export-regular-file? runtime-source))
+                                            (export-err
+                                              (string-append "[EXPORT] Runtime image not found: "
+                                                             runtime-source))
+                                            (if (not (export-bundle-add-file
+                                                       "runtime/bluestone-runtime-native"
+                                                       runtime-source 493))
+                                                (export-err "[EXPORT] Out of memory")
+                                                (let ((host (export-select-host arc-mode)))
+                                                  (if (not (string? host))
+                                                      #f
+                                                      (if (not (export-validate-host host arc-mode))
+                                                          #f
+                                                          (let ((metadata (export-bundle-metadata
+                                                                            mode-name project-id
+                                                                            project-title)))
+                                                            (if (not (export-bundle-add-data
+                                                                       "bundle.beal" metadata 420))
+                                                                (export-err "[EXPORT] Out of memory")
+                                                                (let ((out-path
+                                                                        (export-output-path
+                                                                          project-id mode-name)))
+                                                                  (if (= 0 (native-host-call
+                                                                             nh-op-export-bundle-write
+                                                                             host out-path
+                                                                             (if arc-mode 1 0)))
+                                                                      #f
+                                                                      (begin
+                                                                        (export-out
+                                                                          (string-append
+                                                                            "[EXPORT] Built standalone "
+                                                                            (if arc-mode "ARC" "windowed")
+                                                                            " executable: " out-path))
+                                                                        (export-out
+                                                                          (string-append
+                                                                            "[EXPORT] Embedded "
+                                                                            (write-to-string
+                                                                              (native-host-call nh-op-export-bundle-count))
+                                                                            " files ("
+                                                                            mode-name
+                                                                            " project '"
+                                                                            project-title
+                                                                            "'); inspect with --bundle-list / --bundle-extract DIR"))
+                                                                        #t)))))))))))))))))))))))

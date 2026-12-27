@@ -1,0 +1,63 @@
+; tools/tscn_cutscene_export.beal
+; Pure BEAL Godot CameraAnimation + .dialogue -> bfe-cutscene-v1 exporter.
+;
+; Environment variables:
+;   BFE_CUTSCENE_SCENE                source .tscn path (required)
+;   BFE_CUTSCENE_OUTPUT               output .beal path (required)
+;   BFE_CUTSCENE_RES_ROOT             Godot project root for res:// paths
+;                                     (default: grandparent of the scene path)
+;   BFE_CUTSCENE_DIALOGUE             override .dialogue file
+;   BFE_CUTSCENE_TITLE                cutscene title
+;   BFE_CUTSCENE_INCLUDE_UNREFERENCED "1" to append unreferenced clips
+;
+; Example:
+;   BFE_CUTSCENE_SCENE=scene.tscn \
+;   BFE_CUTSCENE_RES_ROOT=/path/to/godot/project \
+;   BFE_CUTSCENE_OUTPUT=cutscene.beal \
+;     ./build/game --headless --ticks 1 tools/tscn_cutscene_export.beal
+
+(load-file "examples/lib/tscn-cutscene-export.beal")
+
+(define (cse-tool-env name)
+  (let ((value (getenv name)))
+    (if (and (string? value) (> (string-byte-length value) 0))
+        value
+        nil)))
+
+(define (cse-tool-format-one-decimal value)
+  (let* ((scaled (floor (+ (* value 10.0) 0.5)))
+         (whole (floor (/ scaled 10.0)))
+         (fraction (- scaled (* whole 10.0))))
+    (string-append (write-to-string whole)
+                   "." (write-to-string fraction))))
+
+(define (cse-tool-default-res-root scene)
+  (cse-path-dirname (cse-path-dirname scene)))
+
+(define (update dt)
+  (let ((scene (cse-tool-env "BFE_CUTSCENE_SCENE"))
+        (output (cse-tool-env "BFE_CUTSCENE_OUTPUT")))
+    (cond
+      ((not scene)
+       (error "tscn_cutscene_export: set BFE_CUTSCENE_SCENE to a .tscn path"))
+      ((not output)
+       (error "tscn_cutscene_export: set BFE_CUTSCENE_OUTPUT to an output .beal path"))
+      (else
+       (let* ((res-root (let ((v (cse-tool-env "BFE_CUTSCENE_RES_ROOT")))
+                          (if v v (cse-tool-default-res-root scene))))
+              (dialogue (cse-tool-env "BFE_CUTSCENE_DIALOGUE"))
+              (title (cse-tool-env "BFE_CUTSCENE_TITLE"))
+              (include (let ((v (cse-tool-env "BFE_CUTSCENE_INCLUDE_UNREFERENCED")))
+                         (and v (or (equal? v "1") (equal? v "true")))))
+              (info (cse-export-cutscene scene res-root output dialogue title include)))
+         (print (string-append
+                  "Exported " (cse-field info "output")
+                  " (" (cse-tool-format-one-decimal
+                         (cse-field info "duration")) "s, "
+                  (write-to-string (cse-field info "clips")) " clips, "
+                  (write-to-string (cse-field info "shots")) " shots, "
+                  (write-to-string (cse-field info "speech")) " speech, "
+                  (write-to-string (cse-field info "keys")) " actor keys, "
+                  (write-to-string (cse-field info "actors")) " actors)")))))))
+
+(define (render) nil)

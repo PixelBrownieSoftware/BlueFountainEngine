@@ -1,0 +1,508 @@
+; BlueFountainEngine level editor — BEAL.
+; BEAL is Blue Energy Auxiliary LISP, the Lisp language layer on the native runtime.
+; This first BEAL app borrows the engine UI helpers (text-ui, ui,
+; editable-field, camera2d) and uses beal/core + beal/prelude.
+; Edits BEAL demos/levels/demo.beal ("bfe-level-v1") with a pannable/zoomable camera.
+;
+; Controls:
+;   1 Select, 2 Platform (click-drag), 3 Spawn, 4 Goal, 5 Erase
+;   WASD / arrows: pan camera; mouse wheel: zoom at pointer; middle drag: pan
+;   Left click/drag on canvas: tool action; Delete: remove selected platform
+;   S: save; L: load; R: reset camera; path field: click to edit, Enter commits
+;   F1: global command overlay (engine-wide)
+
+(load-file "beal/core.beal")
+(load-file "beal/prelude.beal")
+(load-file "examples/lib/input.beal")
+(load-file "beal/runtime/ui.beal")
+(load-file "examples/lib/text-ui.beal")
+(load-file "examples/lib/editable-field.beal")
+(load-file "examples/lib/camera2d.beal")
+(load-file "examples/lib/level-file.beal")
+
+(define SCREEN-W 1280)
+(define SCREEN-H 720)
+(define PANEL-W 270)
+(define CANVAS-X PANEL-W)
+(define CANVAS-Y 44)
+(define CANVAS-W (- SCREEN-W PANEL-W))
+(define CANVAS-H (- SCREEN-H CANVAS-Y))
+(define DEFAULT-PATH "BEAL demos/levels/demo.beal")
+
+(define-persistent editor-state (entity-create "level-editor"))
+
+(define-persistent editor-init
+  (begin
+    (entity-set editor-state "level" (level-default))
+    (entity-set editor-state "path" (edit-field DEFAULT-PATH 256 (lambda (s) (> (string-byte-length s) 0))))
+    (entity-set editor-state "focus" #f)
+    (entity-set editor-state "tool" "select")
+    (entity-set editor-state "selected" nil)
+    (entity-set editor-state "drag" nil)
+    (entity-set editor-state "pan" nil)
+    (entity-set editor-state "status" "Loaded default level")
+    (let ((cam (camera2d-create CANVAS-W CANVAS-H 2560 720)))
+      (entity-set editor-state "camera" cam)
+      (camera2d-center-on cam 800 360))
+    (let ((loaded (level-read-safe DEFAULT-PATH)))
+      (if loaded
+          (begin
+            (entity-set editor-state "level" loaded)
+            (camera2d-set-world (entity-get editor-state "camera")
+                                (nth 0 (level-world loaded))
+                                (nth 1 (level-world loaded)))
+            (entity-set editor-state "status" "Loaded BEAL demos/levels/demo.beal"))))
+    #t))
+
+; ---------------------------- state helpers ----------------------------
+
+(define (editor-level) (entity-get editor-state "level"))
+(define (editor-camera) (entity-get editor-state "camera"))
+(define (editor-path-field) (entity-get editor-state "path"))
+
+(define (editor-set-level level)
+  (entity-set editor-state "level" level)
+  (camera2d-set-world (editor-camera)
+                      (nth 0 (level-world level))
+                      (nth 1 (level-world level)))
+  (entity-set editor-state "selected" nil))
+
+(define (editor-replace items index value)
+  (if (= index 0)
+      (cons value (cdr items))
+      (cons (car items) (editor-replace (cdr items) (- index 1) value))))
+
+(define (editor-remove items index)
+  (if (= index 0)
+      (cdr items)
+      (cons (car items) (editor-remove (cdr items) (- index 1)))))
+
+(define (editor-insert items index value)
+  (if (= index 0)
+      (cons value items)
+      (cons (car items) (editor-insert (cdr items) (- index 1) value))))
+
+(define (editor-find-platform-index platforms x y index)
+  (if (null? platforms)
+      nil
+      (if (level-rect-contains? (car platforms) x y)
+          index
+          (editor-find-platform-index (cdr platforms) x y (+ index 1)))))
+
+(define (editor-find-goal-index goals x y index)
+  (if (null? goals)
+      nil
+      (if (level-rect-contains? (car goals) x y)
+          index
+          (editor-find-goal-index (cdr goals) x y (+ index 1)))))
+
+(define (editor-set-platforms platforms)
+  (let ((level (editor-level)))
+    (entity-set editor-state "level"
+      (level-make (level-name level) (level-world level) (level-spawn level)
+                  platforms (level-goals level)))))
+
+(define (editor-set-goals goals)
+  (let ((level (editor-level)))
+    (entity-set editor-state "level"
+      (level-make (level-name level) (level-world level) (level-spawn level)
+                  (level-platforms level) goals))))
+
+(define (editor-set-spawn spawn)
+  (let ((level (editor-level)))
+    (entity-set editor-state "level"
+      (level-make (level-name level) (level-world level) spawn
+                  (level-platforms level) (level-goals level)))))
+
+(define (editor-save)
+  (let ((path (edit-text (editor-path-field))))
+    (if (level-valid? (editor-level))
+        (if (file-write path (write-data (editor-level)))
+            (entity-set editor-state "status" (string-append "Saved " path))
+            (entity-set editor-state "status" "Save failed"))
+        (entity-set editor-state "status" "Not saving invalid level"))))
+
+(define (editor-load)
+  (let ((path (edit-text (editor-path-field))))
+    (let ((loaded (level-read-safe path)))
+      (if loaded
+          (begin
+            (editor-set-level loaded)
+            (entity-set editor-state "status" (string-append "Loaded " path)))
+          (entity-set editor-state "status" "Load failed: invalid or missing file")))))
+
+(define (editor-set-tool tool)
+  (entity-set editor-state "tool" tool)
+  (entity-set editor-state "drag" nil)
+  (entity-set editor-state "status" (string-append "Tool: " tool)))
+
+(define (editor-focus-field focused)
+  (let ((old (entity-get editor-state "focus")))
+    (if (not (equal? old focused))
+        (begin
+          (entity-set editor-state "focus" focused)
+          (input-text-mode focused)))))
+
+(define (editor-in-canvas? mx my)
+  (ui-hit? CANVAS-X CANVAS-Y CANVAS-W CANVAS-H mx my))
+
+(define (editor-canvas-mouse mx my)
+  (camera2d-screen-to-world (editor-camera)
+                            (- mx CANVAS-X) (- my CANVAS-Y)))
+
+; ---------------------------- geometry / drawing ----------------------------
+
+(define (editor-normalize-rect x1 y1 x2 y2)
+  (let ((left (if (< x1 x2) x1 x2))
+        (top (if (< y1 y2) y1 y2)))
+    (list left top (abs (- x2 x1)) (abs (- y2 y1)))))
+
+(define (editor-draw-world-rect rect red green blue alpha filled)
+  (let ((cam (editor-camera))
+        (screen (camera2d-world-rect (editor-camera)
+                                     (nth 0 rect) (nth 1 rect)
+                                     (nth 2 rect) (nth 3 rect))))
+    (let ((x (+ CANVAS-X (nth 0 screen)))
+          (y (+ CANVAS-Y (nth 1 screen)))
+          (w (nth 2 screen))
+          (h (nth 3 screen)))
+      (renderer-draw-rect x y w h red green blue alpha filled))))
+
+(define (editor-draw-grid-line-x wx)
+  (let ((cam (editor-camera))
+        (screen (camera2d-world-to-screen (editor-camera) wx 0)))
+    (renderer-draw-rect (+ CANVAS-X (nth 0 screen)) CANVAS-Y 1 CANVAS-H
+                        38 50 72 255 1)))
+
+(define (editor-draw-grid-lines-x wx world-w)
+  (if (> wx world-w)
+      nil
+      (begin
+        (editor-draw-grid-line-x wx)
+        (editor-draw-grid-lines-x (+ wx 100) world-w))))
+
+(define (editor-draw-grid-line-y wy)
+  (let ((cam (editor-camera))
+        (screen (camera2d-world-to-screen (editor-camera) 0 wy)))
+    (renderer-draw-rect CANVAS-X (+ CANVAS-Y (nth 1 screen)) CANVAS-W 1
+                        38 50 72 255 1)))
+
+(define (editor-draw-grid-lines-y wy world-h)
+  (if (> wy world-h)
+      nil
+      (begin
+        (editor-draw-grid-line-y wy)
+        (editor-draw-grid-lines-y (+ wy 100) world-h))))
+
+(define (editor-draw-platforms platforms index)
+  (if (null? platforms)
+      nil
+      (begin
+        (editor-draw-world-rect (car platforms) 83 104 138 255 1)
+        (if (= index (entity-get editor-state "selected"))
+            (editor-draw-world-rect (car platforms) 180 205 255 255 0))
+        (editor-draw-platforms (cdr platforms) (+ index 1)))))
+
+(define (editor-draw-goals goals index)
+  (if (null? goals)
+      nil
+      (begin
+        (editor-draw-world-rect (car goals) 255 210 70 255 1)
+        (editor-draw-goals (cdr goals) (+ index 1)))))
+
+(define (editor-draw-spawn)
+  (let ((spawn (level-spawn (editor-level)))
+        (cam (editor-camera)))
+    (let ((p (camera2d-world-to-screen cam (nth 0 spawn) (nth 1 spawn))))
+      (let ((sx (+ CANVAS-X (nth 0 p)))
+            (sy (+ CANVAS-Y (nth 1 p))))
+        (renderer-draw-rect (- sx 8) (- sy 8) 16 16 76 220 140 255 1)
+        (renderer-draw-rect (- sx 2) (- sy 2) 4 4 20 30 34 255 1)
+        (ui-draw-label (+ sx 12) (- sy 12) "spawn" 100 22 "left" 0.7 #f)))))
+
+(define (editor-draw-drag)
+  (let ((drag (entity-get editor-state "drag")))
+    (if (and drag (equal? (nth 0 drag) "platform"))
+        (let ((rect (editor-normalize-rect (nth 1 drag) (nth 2 drag)
+                                           (nth 3 drag) (nth 4 drag))))
+          (editor-draw-world-rect rect 120 190 255 180 0)
+          (editor-draw-world-rect rect 180 220 255 255 0)))))
+
+(define (editor-draw-button x y w h label active)
+  (renderer-draw-rect x y w h
+                      (if active 62 40) (if active 81 48) (if active 110 62) 255 1)
+  (if active
+      (renderer-draw-rect x y w h 180 205 255 255 0))
+  (ui-draw-label (+ x 8) (+ y 4) label (- w 12) (- h 8) "left" 0.75 #f))
+
+(define (editor-draw-panel)
+  (renderer-draw-rect 0 0 PANEL-W SCREEN-H 20 24 34 255 1)
+  (renderer-draw-rect 0 0 SCREEN-W 40 26 31 44 255 1)
+  (ui-draw-label 16 8 "BlueFountainEngine — Level Editor (BEAL)" 600 26 "left" 0.85 #f)
+  (ui-draw-label PANEL-W 8
+    "Canvas: 1 Select  2 Platform  3 Spawn  4 Goal  5 Erase"
+    780 24 "left" 0.72 #f)
+  (ui-draw-label 16 58 "Tools" 220 22 "left" 0.8 #f)
+  (editor-draw-button 16 84 112 32 "1 Select"
+                      (equal? (entity-get editor-state "tool") "select"))
+  (editor-draw-button 138 84 112 32 "2 Platform"
+                      (equal? (entity-get editor-state "tool") "platform"))
+  (editor-draw-button 16 122 112 32 "3 Spawn"
+                      (equal? (entity-get editor-state "tool") "spawn"))
+  (editor-draw-button 138 122 112 32 "4 Goal"
+                      (equal? (entity-get editor-state "tool") "goal"))
+  (editor-draw-button 16 160 234 32 "5 Erase"
+                      (equal? (entity-get editor-state "tool") "erase"))
+  (ui-draw-label 16 208 "Level file path" 220 22 "left" 0.8 #f)
+  (edit-draw (editor-path-field) 16 232 234 32 0.7
+             (entity-get editor-state "focus"))
+  (editor-draw-button 16 274 112 32 "Save (S)" #f)
+  (editor-draw-button 138 274 112 32 "Load (L)" #f)
+  (editor-draw-button 16 314 234 32 "Reset camera (R)" #f)
+  (ui-draw-label 16 366 "Mouse wheel: zoom at pointer" 230 22 "left" 0.68 #f)
+  (ui-draw-label 16 390 "Middle/right drag: pan camera" 230 22 "left" 0.68 #f)
+  (ui-draw-label 16 414 "Delete: remove selected platform" 230 22 "left" 0.68 #f)
+  (let ((level (editor-level)))
+    (ui-draw-label 16 454
+      (string-append "Level: " (level-name level))
+      234 22 "left" 0.75 #f)
+    (ui-draw-label 16 478
+      (string-append "Platforms: "
+                     (write-to-string (length (level-platforms level)))
+                     "   Goals: "
+                     (write-to-string (length (level-goals level))))
+      234 22 "left" 0.75 #f))
+  (ui-draw-label 16 522
+    (string-append "Camera: "
+                   (write-to-string (floor (entity-get (editor-camera) "x")))
+                   ", "
+                   (write-to-string (floor (entity-get (editor-camera) "y")))
+                   " zoom "
+                   (write-to-string (entity-get (editor-camera) "zoom")))
+    234 22 "left" 0.72 #f)
+  (ui-draw-label 16 560 (entity-get editor-state "status")
+                 238 60 "left" 0.7 #f)
+  (ui-draw-label 16 640 "BEAL on native runtime (Lisp core + engine prelude)"
+                 236 22 "left" 0.62 #f))
+
+(define (editor-draw-canvas)
+  (renderer-draw-rect CANVAS-X CANVAS-Y CANVAS-W CANVAS-H 24 32 54 255 1)
+  (let ((level (editor-level)))
+    (let ((world (level-world level)))
+      (let ((cam (editor-camera))
+            (view-left (entity-get (editor-camera) "x"))
+            (view-top (entity-get (editor-camera) "y")))
+        (let ((view-w (/ CANVAS-W (entity-get cam "zoom")))
+              (view-h (/ CANVAS-H (entity-get cam "zoom"))))
+          (editor-draw-grid-lines-x
+            (* 100 (floor (/ view-left 100))) (+ view-left view-w))
+          (editor-draw-grid-lines-y
+            (* 100 (floor (/ view-top 100))) (+ view-top view-h))
+          (editor-draw-world-rect (list 0 (- (nth 1 world) 100)
+                                        (nth 0 world) 100)
+                                  52 74 58 255 1)
+          (editor-draw-platforms (level-platforms level) 0)
+          (editor-draw-goals (level-goals level) 0)
+          (editor-draw-spawn)
+          (editor-draw-drag)
+          (editor-draw-world-rect (list 0 0 (nth 0 world) (nth 1 world))
+                                  180 205 255 80 0))))))
+
+; ---------------------------- input handlers ----------------------------
+
+(define (editor-sidebar-click mx my)
+  (cond
+    ((ui-hit? 16 84 112 32 mx my) (editor-set-tool "select") #t)
+    ((ui-hit? 138 84 112 32 mx my) (editor-set-tool "platform") #t)
+    ((ui-hit? 16 122 112 32 mx my) (editor-set-tool "spawn") #t)
+    ((ui-hit? 138 122 112 32 mx my) (editor-set-tool "goal") #t)
+    ((ui-hit? 16 160 234 32 mx my) (editor-set-tool "erase") #t)
+    ((ui-hit? 16 232 234 32 mx my)
+     (if (entity-get editor-state "focus")
+         (begin (editor-focus-field #f) nil)
+         (begin (editor-focus-field #t)
+                (let ((field (editor-path-field)))
+                  (let ((offset (edit-hit-offset field 16 234 0.7 mx)))
+                    (edit-select field offset offset)))
+                #t)))
+    ((ui-hit? 16 274 112 32 mx my) (editor-save) #t)
+    ((ui-hit? 138 274 112 32 mx my) (editor-load) #t)
+    ((ui-hit? 16 314 234 32 mx my)
+     (camera2d-center-on (editor-camera) (/ (nth 0 (level-world (editor-level))) 2)
+                         (/ (nth 1 (level-world (editor-level))) 2))
+     #t)
+    (else #f)))
+
+(define (editor-canvas-press-left mx my)
+  (let ((world (editor-canvas-mouse mx my))
+        (tool (entity-get editor-state "tool")))
+    (let ((wx (nth 0 world)) (wy (nth 1 world)))
+      (cond
+        ((equal? tool "platform")
+         (entity-set editor-state "drag"
+                     (list "platform" wx wy wx wy))
+         (entity-set editor-state "status" "Drag to size platform"))
+        ((equal? tool "select")
+         (let ((hit (editor-find-platform-index
+                      (level-platforms (editor-level)) wx wy 0)))
+           (entity-set editor-state "selected" hit)
+           (if hit
+               (let ((rect (nth hit (level-platforms (editor-level)))))
+                 (entity-set editor-state "drag"
+                             (list "move" hit wx wy
+                                   (nth 0 rect) (nth 1 rect)))
+                 (entity-set editor-state "status" "Dragging platform"))
+               (entity-set editor-state "status" "No platform selected"))))
+        ((equal? tool "spawn")
+         (editor-set-spawn (list wx wy))
+         (entity-set editor-state "status" "Spawn moved"))
+        ((equal? tool "goal")
+         (editor-set-goals
+           (append (level-goals (editor-level))
+                   (list (list wx wy 80 80))))
+         (entity-set editor-state "status" "Goal added"))
+        ((equal? tool "erase")
+         (let ((goal-index (editor-find-goal-index
+                             (level-goals (editor-level)) wx wy 0)))
+           (if goal-index
+               (begin
+                 (editor-set-goals
+                   (editor-remove (level-goals (editor-level)) goal-index))
+                 (entity-set editor-state "status" "Goal erased"))
+               (let ((platform-index
+                       (editor-find-platform-index
+                         (level-platforms (editor-level)) wx wy 0)))
+                 (if platform-index
+                     (begin
+                       (entity-set editor-state "selected" nil)
+                       (editor-set-platforms
+                         (editor-remove (level-platforms (editor-level))
+                                        platform-index))
+                       (entity-set editor-state "status" "Platform erased"))
+                     (entity-set editor-state "status" "Nothing to erase"))))))))))
+
+(define (on-mouse-button-pressed button mx my)
+  (cond
+    ((and (= button MOUSE-LEFT) (editor-sidebar-click mx my)) nil)
+    ((and (= button MOUSE-LEFT) (editor-in-canvas? mx my))
+     (if (entity-get editor-state "focus") (editor-focus-field #f) nil)
+     (editor-canvas-press-left mx my))
+    ((and (or (= button MOUSE-MIDDLE) (= button MOUSE-RIGHT))
+          (editor-in-canvas? mx my))
+     (entity-set editor-state "pan"
+       (list mx my
+             (entity-get (editor-camera) "x")
+             (entity-get (editor-camera) "y"))))
+    (else nil)))
+
+(define (on-mouse-button-released button mx my)
+  (let ((drag (entity-get editor-state "drag"))
+        (pan (entity-get editor-state "pan")))
+    (if (and (= button MOUSE-LEFT) drag)
+        (begin
+          (if (equal? (nth 0 drag) "platform")
+              (let ((rect (editor-normalize-rect (nth 1 drag) (nth 2 drag)
+                                                 (nth 3 drag) (nth 4 drag))))
+                (if (and (>= (nth 2 rect) 8) (>= (nth 3 rect) 8))
+                    (begin
+                      (editor-set-platforms
+                        (append (level-platforms (editor-level))
+                                (list rect)))
+                      (entity-set editor-state "status" "Platform added"))
+                    (entity-set editor-state "status" "Platform too small"))))
+          (entity-set editor-state "drag" nil)))
+    (if (and (or (= button MOUSE-MIDDLE) (= button MOUSE-RIGHT)) pan)
+        (entity-set editor-state "pan" nil))))
+
+(define (editor-move-drag drag world)
+  (if (equal? (nth 0 drag) "platform")
+      (entity-set editor-state "drag"
+        (list "platform" (nth 1 drag) (nth 2 drag)
+              (nth 0 world) (nth 1 world)))
+      (if (equal? (nth 0 drag) "move")
+          (let ((dx (- (nth 0 world) (nth 2 drag)))
+                (dy (- (nth 1 world) (nth 3 drag))))
+            (let ((index (nth 1 drag)))
+              (let ((old (nth index (level-platforms (editor-level)))))
+                (let ((rect (list (+ (nth 4 drag) dx)
+                                  (+ (nth 5 drag) dy)
+                                  (nth 2 old) (nth 3 old))))
+                  (editor-set-platforms
+                    (editor-replace (level-platforms (editor-level)) index rect)))))))))
+
+(define (on-mouse-move mx my)
+  (let ((pan (entity-get editor-state "pan"))
+        (drag (entity-get editor-state "drag")))
+    (let ((zoom (entity-get (editor-camera) "zoom")))
+      (if pan
+          (let ((dx (/ (- mx (nth 0 pan)) zoom))
+                (dy (/ (- my (nth 1 pan)) zoom)))
+            (entity-set (editor-camera) "x" (- (nth 2 pan) dx))
+            (entity-set (editor-camera) "y" (- (nth 3 pan) dy))
+            (camera2d-clamp (editor-camera)))
+          nil))
+    (if drag
+        (editor-move-drag drag (editor-canvas-mouse mx my))
+        nil)))
+
+(define (on-mouse-wheel dx dy)
+  (let ((mouse (renderer-mouse-pos)))
+    (if (editor-in-canvas? (nth 0 mouse) (nth 1 mouse))
+        (let ((cam (editor-camera))
+              (zoom (entity-get (editor-camera) "zoom")))
+          (let ((next-zoom (* zoom (if (> dy 0) 1.15 (if (< dy 0) (/ 1 1.15) 1)))))
+            (camera2d-zoom-at cam
+                              (- (nth 0 mouse) CANVAS-X)
+                              (- (nth 1 mouse) CANVAS-Y)
+                              next-zoom))))))
+
+(define (on-key-pressed key)
+  (if (entity-get editor-state "focus")
+      (let ((field (editor-path-field)))
+        (if (= key KEY-ENTER)
+            (begin (editor-load) (editor-focus-field #f))
+            (if (= key KEY-ESCAPE)
+                (editor-focus-field #f)
+                (edit-handle-key field key))))
+      (cond
+        ((= key KEY-1) (editor-set-tool "select"))
+        ((= key KEY-2) (editor-set-tool "platform"))
+        ((= key KEY-3) (editor-set-tool "spawn"))
+        ((= key KEY-4) (editor-set-tool "goal"))
+        ((= key KEY-5) (editor-set-tool "erase"))
+        ((= key KEY-S) (editor-save))
+        ((= key KEY-L) (editor-load))
+        ((= key KEY-DELETE)
+         (let ((selected (entity-get editor-state "selected")))
+           (if selected
+               (begin
+                 (editor-set-platforms
+                   (editor-remove (level-platforms (editor-level)) selected))
+                 (entity-set editor-state "selected" nil)
+                 (entity-set editor-state "status" "Platform deleted")))))
+        ((= key KEY-R)
+         (camera2d-center-on (editor-camera)
+                             (/ (nth 0 (level-world (editor-level))) 2)
+                             (/ (nth 1 (level-world (editor-level))) 2))))))
+
+(define (on-text-input text)
+  (if (entity-get editor-state "focus")
+      (edit-handle-text (editor-path-field) text)))
+
+(define (editor-pan-keys dt)
+  (if (not (entity-get editor-state "focus"))
+      (let ((speed (/ 420 (entity-get (editor-camera) "zoom")))
+            (dx (if (or (key-held? KEY-A) (key-held? KEY-LEFT)) (- speed) 0))
+            (dy (if (or (key-held? KEY-W) (key-held? KEY-UP)) (- speed) 0)))
+        (let ((dx (+ dx (if (or (key-held? KEY-D) (key-held? KEY-RIGHT)) speed 0)))
+              (dy (+ dy (if (or (key-held? KEY-S) (key-held? KEY-DOWN)) speed 0))))
+          (if (or (not (= dx 0)) (not (= dy 0)))
+              (camera2d-pan (editor-camera) (* dx dt) (* dy dt)))))))
+
+(define (update dt)
+  (editor-pan-keys dt))
+
+(define (render)
+  (renderer-clear 18 22 30 255)
+  (editor-draw-canvas)
+  (editor-draw-panel))

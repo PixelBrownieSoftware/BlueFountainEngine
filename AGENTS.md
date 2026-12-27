@@ -1,0 +1,336 @@
+# BlueFountainEngine — agent instructions
+
+Read this file before changing the repository. It applies to human and AI
+contributors. `CLAUDE.md` points here.
+
+## Core rules
+
+1. **BEAL owns behavior and content.** All runtime logic, UI/game policy,
+   project content, configuration, manifests and structured data are `.beal`
+   files. Exceptions: C engine/platform code, binary assets/formats (PNG,
+   fonts, models, `.besvsl`), and non-runtime repository tooling/docs (CMake
+   files, Markdown, license, CI/tooling scripts).
+2. **The engine repository is public and engine-only.** Never commit game/world
+   projects, story content, private design notes, personal paths or private
+   assets here. Real game worlds live in external folders configured by
+   `BFE_WORLDS_DIR`. Never hardcode a personal absolute path in committed
+   engine files.
+3. **Use reusable modules; keep entry files thin.** Put shared models/helpers
+   under `beal/` or `examples/lib/` and keep game/world-specific wiring in the
+   world folder. Treat `main.beal` (and project entry files) as a thin
+   wiring/manifest/startup layer, not a dumping ground: split substantial
+   features into focused files by responsibility (state/model, rendering,
+   input/editing, persistence) and list them in load order in `manifest.beal`.
+   Reuse or extend existing modules before creating new ones; only keep code
+   in `main.beal` when it is genuinely entry-point wiring or a tiny
+   self-contained example.
+4. **Ask before destructive or ambiguous changes.** Preserve user work and
+   existing local changes. Prefer best practices and explain tradeoffs when a
+   decision affects architecture, licensing or public release.
+5. **Do not modify RedFountainEngine or external world projects as part of BFE work.**
+   They are reference sibling projects; read/copy selectively with provenance.
+6. **Numeric editor controls: number field by default; slider for percentages
+   and bounded ranges.** When the user asks for a number in an editor or
+   inspector, default to a direct numeric text field that the user clicks and
+   types into. Never implement `+`/`-` stepper buttons. When the value is a
+   percentage, normalized ratio, or bounded range (for example 0–100%, 0–1,
+   -1..+1, or 0–360 degrees), default to a slider/scrubber with the real
+   minimum, maximum, step and a visible numeric value; allow direct numeric
+   entry where practical. Honor an explicit user request for a specific
+   control type. Bind the control directly to the authoritative BEAL
+   variable/entity field and clamp/normalize through its normal helper; reuse
+   existing widgets such as `examples/lib/editable-field.beal`,
+   `examples/lib/text-ui.beal` and `beal/runtime/ui.beal` where they fit.
+7. **Treat BEAL like a Lisp image with live reload.** `.beal` files are
+   interactive image code, not batch-only source. Prefer editing watched files
+   in a running game — saving triggers in-place reload while persistent state
+   stays alive — and use the engine's reload hooks for incremental checks.
+   Rebuild/relaunch the engine only when native C/platform/compiler runtime
+   code or host wiring changes, not for ordinary `.beal` edits. Never restart,
+   rebuild or kill-and-relaunch the engine merely to apply a `.beal` change;
+   that destroys the Lisp-image workflow and persistent state.
+8. **Edit BEAL variables and structured records directly, not text blobs.**
+   In editors, debug panels and UI, bind each control or field to the actual
+   variable/entity field/structured record (direct numeric fields or sliders,
+   toggles, selectors, individual list rows). Do not replace structured editing
+   with a packed text mini-language that is parsed on Apply — e.g.
+   `mood:player:calm_excited:0.03;trait:player:kiki:nasty_nice:0.05;...` or a
+   combined `effects` string standing in for real fields. Text is for genuine
+   free-form content or explicit import/export formats, not the editing
+   representation of live state. Modify the authoritative fields directly
+   through their normal helpers so dependent state stays consistent.
+9. **File-based tools default to BEAL.** Converters, parsers, generators,
+   editors, importers, data transforms and other file-based tools should be
+   written in BEAL (`file-read`, `string-byte-*`, `read-data-file`,
+   `write-data`, `file-write`, etc.) rather than adding Python or another
+   language implementation, unless the user explicitly approves another
+   language or it is genuinely build/CI/repository-only plumbing (CMake,
+   shell/Python CI scripts, etc.) that is not part of the engine workflow.
+   Python remains acceptable for tests, reference/parity checks or justified
+   build/packaging plumbing.
+
+## Lisp-style live workflow
+
+- The interactive host watches the manifest, its listed project files and the
+  engine bootstrap files. Saving a `.beal` change reloads the project/bootstrap
+  in place; do not restart, rebuild or relaunch the engine for `.beal`-only
+  edits, and avoid launching competing game instances just to test a reloadable
+  change. Saving the watched file is the normal apply step.
+- For newly inserted BEAL code, use Blue Stone Forge as a pre-flight smoke check
+  when practical before touching the live watched file: stage the change in a
+  temporary BEAL file or a temporary copy of the project, run
+  `./build/linux-headless-release/bin/bluestone --project <dir>` and/or
+  `./build/linux-headless-release/bin/bluestone --asm --project <dir> <out.s>`
+  (or `--elf --project <dir> <out>` when the native target supports that code),
+  then apply the complete edit to the watched file atomically in one
+  save/rename. Keep the staging context and manifest load order matching the
+  project. This compile smoke check is not a substitute for BEAL runtime tests,
+  and a standalone native compile may report expected unsupported host bindings
+  for engine/world APIs; in that case rely on the live reload and headless BEAL
+  tests rather than restarting the engine.
+- Use the F1 global command overlay, project reload hooks and headless tests for
+  expression-level iteration. Top-level forms are re-evaluated on reload, so
+  keep reloadable top-level code idempotent and put one-shot side effects behind
+  persistent guards or inside `update`/`render` callbacks.
+- `define-persistent` bindings and entities survive reloads and their
+  initializers do not re-run; ordinary `define` and other top-level forms do.
+  Use `define-persistent` for live session state and long-lived runtime
+  resources that must survive an in-place reload — for example state entities
+  (`(define-persistent editor-state (entity-create "editor-state"))`),
+  selection/focus/open-panel state, object pools, loaded-resource registries
+  and runtime caches. Keep the persistent initializer focused on creating the
+  container or empty state; guard one-shot setup with a separate persistent
+  flag (e.g. `(define-persistent foo-init (begin ... #t))`) or inside
+  `update`/`render`. Do not use `define-persistent` for function definitions
+  or pure constants/derived values that should pick up edits on reload — use
+  ordinary `define` for those. Persistent state is live memory only; write
+  durable game progress through the vessel save API rather than assuming
+  `define-persistent` survives a process restart.
+- Keep fast checks callable from tests and the global command overlay
+  (`try-eval`, headless BEAL tests). Rebuild the native engine with CMake or
+  `./build.sh` (and Blue Stone Forge when compiler/host code changes) only after
+  changing compiler/runtime/host code; keep BEAL behavior in `.beal` and C
+  limited to thin platform/render/OS primitives.
+
+## Build and test pipeline
+
+CMake is the canonical public build pipeline (`CMakePresets.json` provides
+Linux/macOS/Windows/headless presets). `./build.sh test` remains a convenient
+local wrapper and runs the full test suite.
+
+```sh
+cmake --preset linux-debug
+cmake --build --preset linux-debug --parallel
+ctest --test-dir build/linux-debug --output-on-failure
+./build/linux-debug/game
+```
+
+Other presets: `linux-release`, `linux-headless` (no SDL),
+`linux-headless-release` (no SDL, Release; convenient for Blue Stone Forge),
+`macos-debug`, `macos-release`, `windows-msvc`. SDL3 and SDL3_ttf are
+resolved with CMake FetchContent at pinned versions when not found locally.
+
+On Linux x86-64 the game executable runs the in-process native BEAL runtime
+(`bluestone-runtime-native`, built from `beal/runtime/runtime_native.beal` with
+Blue Stone Forge). The C engine layer owns platform services and host bindings;
+all evaluation/project loading/runtime behavior lives in `.beal` files under
+`beal/runtime/` and `compiler/bluestoneforge/`.
+
+Blue Stone Forge (the BEAL compiler) lives in `compiler/bluestoneforge/`.
+On Linux x86-64 CMake bootstraps it with a REAL stage-0 compiler
+(`BFE_STAGE0_REDSTONE`; default: the checked-in `seed/redstone` and
+`seed/bluestone-stage0`) followed by a double BEAL self-host fixed point
+(`tools/bootstrap_beal_compiler.sh`); build and smoke-test it with:
+
+```sh
+cmake --build --preset linux-headless-release --target bluestone --parallel
+sh test/bluestone_cli_test.sh build/linux-headless-release/bin/bluestone
+sh test/bluestone_parity_test.sh build/linux-headless-release/game build/linux-headless-release/bin/bluestone
+```
+
+Set `-DBFE_BUILD_BLUESTONE=ON` to add `BlueStoneCliTest` and
+`BlueStoneParityTest` to CTest. Keep compiler-facing BEAL semantics in
+sync with `BEAL_REFERENCE.md` and `docs/BEAL.md`.
+
+Before adding a dependency, tell the user what will be downloaded, why, the
+exact version/commit, license and build impact, and wait for approval. Keep
+third-party license files and `THIRD_PARTY_NOTICES.md` synchronized.
+
+## World/project workflow
+
+- **BFW = Blue Fountain World.** A BFW is one self-contained game/world
+  project folder stored outside the BlueFountainEngine repository. A typical
+  setup keeps many BFW project folders together under a shared worlds folder
+  configured by `BFE_WORLDS_DIR`. Each BFW has its own `manifest.beal`, entry
+  `main.beal`, project-local sources/assets/tests and save namespace.
+- **New games are new external BFW/world projects, not changes to
+  BlueFountainEngine.** When the user asks to create or start a new game or
+  world, create a new BFW folder with its own `manifest.beal`, entry
+  `main.beal`, and project-local files/assets/tests, and register/launch it
+  via `BFE_WORLDS_DIR` or `--project DIR`. Do not put game-specific content
+  into the engine repository's `anima/`, `beal/`, `examples/`, or other
+  engine directories (existing experimental/demo projects live under
+  `BEAL demos/`). If the game needs reusable
+  behavior, add a genuinely world-agnostic module under `beal/` or
+  `examples/lib/` and wire it from the BFW; never leak BFW-specific names,
+  paths or assets into the engine.
+- Worlds live in external folders configured by `BFE_WORLDS_DIR` (colon list
+  on Linux/macOS, semicolon on Windows). Each world folder contains
+  `manifest.beal`:
+
+```lisp
+(project
+  (id "my-game")
+  (title "My Game")
+  (version "0.1.0")
+  (entry "main.beal")
+  (files ("lib.beal" "main.beal"))
+  (save (schema 1)))
+```
+
+- `id` is a safe identifier (`A-Z`, `a-z`, `0-9`, `-`, `_`) used for saves.
+- `files` lists project-relative source files in load order.
+- Engine files keep engine-root-relative paths, e.g.
+  `(load-file "examples/lib/text-ui.beal")`.
+- Project-local data and assets resolve relative to the project folder:
+  `(project-file "areas.beal")`, `(project-file "assets/hero.png")`.
+- Launch a world with `./build/game --project /path/to/world` (a directory or
+  `manifest.beal` path), or set `BFE_WORLDS_DIR` and use the launcher.
+- Save game state through the native vessel API (`vessel-save`, `vessel-load`,
+  `vessel-exists?`, `vessel-delete`, `vessel-path`, `vessel-list`) or the
+  `examples/lib/save.beal` wrapper into `.besvsl` files. Never replace vessels
+  with plaintext save files. `.besvsl` is a portable keylock against casual
+  editing, not DRM.
+- ARC console mode (`--cli`/`--arc`) runs a project's `(console-main)` with
+  `(console-write ...)` / `(console-read-line ...)`.
+- Standalone exports use
+  `./build/game --build --project DIR --mode windowed|arc --output FILE`; the
+  resulting Linux ELF embeds the BSF runtime image, engine bootstrap sources
+  and project in an uncompressed inspectable bundle (`--bundle-list`,
+  `--bundle-extract DIR`).
+- Settings and keybindings are stored under the platform user-data directory
+  (use `(user-data-path "name.beal")`); `BFE_USER_DIR` overrides it for tests.
+  `BFE_SAVE_DIR` overrides the vessel save root.
+
+## Borrowing features and dependencies
+
+Research and reuse are encouraged; blind copy-paste is not. Before
+implementing a substantial feature:
+
+1. Search engine modules first (`beal/`, `examples/lib/`, `anima/`,
+   `beal/runtime/`). If a module fits, reuse or extend it.
+2. Treat external game/world content as private unless the user says
+   otherwise. Never let one world's hardcoded names/paths become engine
+   requirements.
+3. Check license compatibility with the MIT engine. GPL, unknown-license or
+   private/unlicensed assets are a hard stop requiring explicit user approval.
+   Preserve upstream license/NOTICE files and record borrowed features in
+   `THIRD_PARTY_NOTICES.md`, `ASSET_PROVENANCE.md` or README/docs.
+4. Borrowed application features should remain `.beal` unless they are native
+   platform code or an approved third-party library. Don't paste large native
+   code or binary dumps into the engine without discussing tradeoffs and
+   alternatives.
+5. Dependencies use CMake: prefer pinned FetchContent tags/commits or an
+   explicitly documented system package. Add tests for borrowed behavior and
+   keep cross-platform presets working.
+
+## Format conversion and porting guidance
+
+Converters are an assisted migration tool, not a guarantee of lossless
+translation. Data conversions should preserve a documented mapping and have
+round-trip tests where the format allows it. Code conversions are best-effort:
+inspect calls into engine/library/project-specific functions and ask the user
+what ambiguous functions do rather than guessing.
+
+### Godot and Unity assets to BEAL
+
+- Treat the source Godot/Unity project as an external read-only input. Never
+  edit it or commit its raw assets/private content into the engine repository;
+  convert into the target BFW (or a genuinely world-agnostic helper under
+  `beal/` or `examples/lib/`).
+- Converted scenes, prefabs, levels, materials, animation and dialogue data
+  belong in passive BEAL data files (`.beal`) as structured records, or in
+  supported binary asset formats such as `.glb`, PNG and GLSL. Do not dump raw
+  `.tscn`, `.tres`, `.godot`/`project.godot`, Unity YAML (`.unity`, `.prefab`,
+  `.asset`, `.mat`), `.meta`/GUID dumps or packed text blobs into runtime BEAL.
+  Resolve resource/GUID references explicitly and preserve source paths and
+  format version metadata in the converted file.
+- **Godot:** use the existing `.tscn` -> `bfe-tscn-v1` pipeline first:
+  the pure BEAL `tools/tscn_to_beal.beal` + `examples/lib/tscn-convert.beal`
+  is the primary converter (no Python required); `tools/tscn_to_beal.py` is
+  an optional Python reference/offline CLI kept in parity by
+  `test/tscn_convert_parity_test.py`. For CameraAnimation/.dialogue cutscene
+  export, the pure BEAL `examples/lib/tscn-cutscene-export.beal` +
+  `tools/tscn_cutscene_export.beal` is primary, with
+  `tools/tscn_cutscene_export.py` kept only as optional Python
+  reference/parity tooling (`test/tscn_cutscene_export_parity_test.py`).
+  Also use `examples/lib/tscn.beal` and `examples/lib/tscn-viewer.beal`.
+  Convert shaders to GLSL under `beal/runtime/shaders/` or project shader
+  files, and export models/textures as `.glb`/PNG as appropriate. If a scene
+  depends on Godot-only runtime behavior, ask the user how it should map to
+  BEAL instead of guessing.
+- **Unity:** Unity scene/prefab/material/animation files are YAML/data plus
+  model/texture/shader assets. Parse and convert them with a documented
+  converter under `tools/` (or BEAL) into structured BEAL records plus
+  `.glb`/PNG/GLSL; map transforms, hierarchy, components, materials and
+  references explicitly. Document unsupported components/scripts and ask the
+  user about ambiguous behavior. Do not read Unity YAML directly at runtime in
+  BEAL.
+- Add tests/fixtures for each supported source construct and round-trip where
+  possible; keep converter limitations in `README.md`, `BEAL_REFERENCE.md`
+  and/or `docs/BEAL.md`.
+- **Ask before running Unity or Godot tooling.** Do not launch the Unity or
+  Godot editor, headless CLI, build/import/export pipeline, package manager,
+  or any script/executable from a Unity/Godot project without explicit user
+  permission for that run. Explain the command and why it is needed, then wait
+  for approval. Reading and converting source asset files directly with the
+  repository's converters does not require running those engines; if a
+  conversion needs Godot/Unity itself (import cache, binary export, script
+  evaluation, etc.), ask first. Never modify an external Godot/Unity project
+  unless the user explicitly asks and permits it.
+
+### Source scripts and web files to BEAL
+
+- **Do not embed source-language interpreters or raw scripts in runtime code.**
+  `.gd`, `.cs`, `.py`, `.html`, `.js` (and similar source files) are migration
+  inputs, not runtime formats. Do not copy them into BEAL as opaque text blobs
+  or try to execute them with an embedded interpreter/browser. Translate their
+  behavior into idiomatic BEAL modules using entities/state, `update`/`render`
+  callbacks and engine event handlers; keep converter/source metadata out of
+  live behavior (document source paths/versions in tooling docs/tests).
+- **`.gd` (GDScript) and `.cs` (Unity C#):** map scripts and MonoBehaviour/
+  Node classes to BEAL module functions, persistent state/entities and event
+  handlers. Translate signals/messages, timers, input, movement, animation and
+  UI logic into BEAL equivalents; map Godot/Unity engine APIs to BFE/BEAL
+  bindings where they exist. Do not guess at framework semantics (physics,
+  lifecycle, script execution order, serialization, coroutines/async); list
+  unsupported APIs and ask the user how ambiguous behavior should map.
+- **`.py` (Python):** for game/runtime behavior or file-based tools/
+  converters, port the logic to BEAL (see rule 9). Do not shell out to Python
+  from BEAL or embed Python for runtime behavior. Python remains permitted for
+  tests, parity/reference oracles and justified build/CI plumbing; if a Python
+  script is only a migration reference, keep it optional and add BEAL parity
+  tests where practical.
+- **`.html` / `.js` (and `.ts`/web frontends):** convert data/state and
+  UI/interaction behavior into BEAL UI models (see `beal/runtime/ui.beal`,
+  `examples/lib/text-ui.beal`) and game logic; do not embed a browser, DOM or
+  JavaScript engine, and do not treat HTML/JS as runtime assets. Web-only APIs
+  and styling that have no BFE equivalent should be documented as unsupported
+  and discussed with the user before inventing a replacement.
+- **General rules:** convert structured data to passive BEAL records (and
+  assets to supported `.glb`/PNG/GLSL formats), not concatenated source text;
+  preserve a documented mapping; add tests/fixtures for each supported source
+  construct; and ask the user when framework-specific calls or behavior are
+  ambiguous. Never modify the external source project unless explicitly asked
+  and permitted.
+
+## Public repository hygiene
+
+- Do not commit `HANDOFF.md`, `OPENCODE_HANDOFF.md`, `DEV_DIARY.md`, private
+  design notes, personal asset dumps, local worlds, generated saves or logs.
+  They are local/ignored.
+- Audit for private project names, personal paths and hardcoded world names
+  before committing.
+- Keep API changes synchronized with `README.md`, `BEAL_REFERENCE.md`,
+  `docs/BEAL.md` and this file.
+- Keep `LICENSE`, `THIRD_PARTY_NOTICES.md` and `ASSET_PROVENANCE.md` current.

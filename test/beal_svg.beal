@@ -1,0 +1,44 @@
+; BEAL-owned SVG parser and vector shape builder checks.
+(load-file "beal/core.beal")
+(load-file "beal/prelude.beal")
+
+(define svg-fixture "test/fixtures/svg/icon.svg")
+
+(define (update dt)
+  (assert (svg-path? svg-fixture))
+  (assert (svg-path? "ICON.SVG"))
+  (assert (not (svg-path? "icon.png")))
+  (assert-equal (renderer-image-size svg-fixture) (list 32 24))
+  (let* ((text (file-read svg-fixture))
+         (doc (svg-parse-document text))
+         (shapes (nth 4 doc))
+         (shape0 (nth 0 shapes))
+         (shape1 (nth 1 shapes))
+         (shape2 (nth 2 shapes))
+         (shape3 (nth 3 shapes)))
+    (assert-equal (list (nth 0 doc) (nth 1 doc) (nth 2 doc) (nth 3 doc))
+                  (list 32 24 1 1))
+    (assert-equal (length shapes) 4)
+    (assert-equal (nth 0 shape0) 1)
+    (assert (< (abs (- (nth 1 shape0) (/ 128 255))) 0.0001))
+    (assert-equal (nth 2 shape0) 0)
+    (assert (< (abs (- (nth 3 shape0) 0.8)) 0.0001))
+    (assert-equal (nth 8 shape0) 1.5)
+    (assert-equal (nth 1 (car (nth 9 shape0))) (list 2 3 14 3 14 13 2 13))
+    ; Circle: 48 flattened segments, fill white, stroke #336699.
+    (assert-equal (nth 0 shape1) 1)
+    (assert-equal (length (nth 1 (car (nth 9 shape1)))) 96)
+    (assert (< (abs (- (nth 4 shape1) 0.2)) 0.0001))
+    ; Path: M + 18 cubic + 18 smooth cubic + 14 quadratic + 14 smooth quad = 65 points.
+    (assert-equal (nth 3 shape2) 0)
+    (assert-equal (length (nth 1 (car (nth 9 shape2)))) 130)
+    ; Relative path with lowercase m/h/v/z is closed and transformed correctly.
+    (assert-equal (nth 0 (car (nth 9 shape3))) #t)
+    (assert-equal (nth 1 (car (nth 9 shape3))) (list 20 2 24 2 24 6 20 6))
+    (assert-equal (car (svg-stage-document shapes)) 4)
+    ; Raster size downscales large viewBoxes preserving aspect ratio.
+    (let ((large (svg-parse-document "<svg viewBox=\"0 0 4096 1024\"></svg>")))
+      (assert-equal (list (nth 0 large) (nth 1 large)) (list 2048 512))))
+  (print "SVG parser tests passed"))
+
+(define (render) nil)

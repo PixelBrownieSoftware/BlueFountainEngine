@@ -1,0 +1,8 @@
+<svg viewBox="0 0 32 24">
+  <!-- comment <rect/> -->
+  <rect x="2" y="3" width="12" height="10" fill="#ff8000" stroke="#000000" stroke-width="1.5" opacity="0.8"/>
+  <circle cx="22" cy="12" r="7" fill="#ffffff" stroke="#336699" stroke-width="2" transform="translate(1 0) scale(1.1)"/>
+  <path d="M3 18 C 5 10, 12 22, 16 18 S 24 10, 28 18 Q 26 22 20 22 T 8 22 Z"
+        fill="none" stroke="#00ff00" stroke-width="2"/>
+  <path d="m20 2 h4 v4 h-4 z" fill="#aabbcc"/>
+</svg>

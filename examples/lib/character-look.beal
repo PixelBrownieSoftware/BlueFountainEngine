@@ -1,0 +1,198 @@
+; Character look format reader and renderer helper.
+; Supports the character editor's "character-look-v3", legacy v2, and
+; "character-model-v1" linked models. A parsed look is (list layers swaps),
+; where each layer is (kind source variant x y flip-x flip-y width height).
+; Swap entries are (from-r from-g from-b to-r to-g to-b).
+
+(define (cl-list? value)
+  (or (null? value) (and (pair? value) (cl-list? (cdr value)))))
+
+; (name cell-width cell-height columns) matching BEAL demos/character-editor/main.beal.
+(define cl-parts
+  (list (list "legs" 41 64 3)
+        (list "torso" 41 64 4)
+        (list "head" 41 64 3)
+        (list "hair" 41 64 4)
+        (list "arms" 41 64 3)
+        (list "facial_hair" 41 64 3)))
+
+(define (cl-integer-between? value low high)
+  (and (integer? value) (>= value low) (<= value high)))
+
+(define (cl-valid-swap? swap)
+  (and (cl-list? swap) (= (length swap) 6)
+       (cl-integer-between? (nth 0 swap) 0 255)
+       (cl-integer-between? (nth 1 swap) 0 255)
+       (cl-integer-between? (nth 2 swap) 0 255)
+       (cl-integer-between? (nth 3 swap) 0 255)
+       (cl-integer-between? (nth 4 swap) 0 255)
+       (cl-integer-between? (nth 5 swap) 0 255)))
+
+(define (cl-valid-swaps? swaps)
+  (if (null? swaps)
+      #t
+      (and (<= (length swaps) 64)
+           (cl-valid-swap? (car swaps))
+           (cl-valid-swaps? (cdr swaps)))))
+
+(define (cl-valid-layer? layer)
+  (and (cl-list? layer) (= (length layer) 9)
+       (or (and (equal? (nth 0 layer) "part")
+                (cl-integer-between? (nth 1 layer) 0 (- (length cl-parts) 1))
+                (cl-integer-between? (nth 2 layer) 0 1000)
+                (= (nth 7 layer) 41) (= (nth 8 layer) 64))
+           (and (equal? (nth 0 layer) "image")
+                (string? (nth 1 layer))
+                (> (string-byte-length (nth 1 layer)) 0)
+                (= (nth 2 layer) 0)
+                (> (nth 7 layer) 0) (> (nth 8 layer) 0)))
+       (cl-integer-between? (nth 3 layer) -99999 99999)
+       (cl-integer-between? (nth 4 layer) -99999 99999)
+       (or (equal? (nth 5 layer) #t) (equal? (nth 5 layer) #f))
+       (or (equal? (nth 6 layer) #t) (equal? (nth 6 layer) #f))))
+
+(define (cl-valid-layers? layers)
+  (if (null? layers)
+      #t
+      (and (<= (length layers) 64)
+           (cl-valid-layer? (car layers))
+           (cl-valid-layers? (cdr layers)))))
+
+(define (cl-valid-v3? data)
+  (and (cl-list? data) (= (length data) 3)
+       (equal? (car data) "character-look-v3")
+       (cl-valid-layers? (nth 1 data))
+       (cl-valid-swaps? (nth 2 data))))
+
+(define (cl-valid-v2? data)
+  (and (cl-list? data) (= (length data) 4)
+       (equal? (car data) "character-look-v2")
+       (cl-list? (nth 1 data)) (= (length (nth 1 data)) (length cl-parts))
+       (cl-valid-swaps? (nth 2 data))
+       (cl-list? (nth 3 data)) (= (length (nth 3 data)) (length cl-parts))))
+
+(define (cl-valid-model? data)
+  (and (cl-list? data) (= (length data) 4)
+       (equal? (car data) "character-model-v1")
+       (string? (nth 1 data))
+       (> (string-byte-length (nth 1 data)) 0)
+       (<= (string-byte-length (nth 1 data)) 1024)
+       (cl-valid-layers? (nth 2 data))
+       (cl-valid-swaps? (nth 3 data))))
+
+(define (cl-v2-layers indices transforms index)
+  (if (null? indices)
+      nil
+      (let ((transform (car transforms)))
+        (cons (list "part" index (car indices)
+                    (nth 0 transform) (nth 1 transform)
+                    (nth 2 transform) (nth 3 transform) 41 64)
+              (cl-v2-layers (cdr indices) (cdr transforms) (+ index 1))))))
+
+(define (cl-swap-source swap)
+  (list (nth 0 swap) (nth 1 swap) (nth 2 swap)))
+
+(define (cl-without-source swaps source)
+  (if (null? swaps)
+      nil
+      (if (equal? (cl-swap-source (car swaps)) source)
+          (cl-without-source (cdr swaps) source)
+          (cons (car swaps) (cl-without-source (cdr swaps) source)))))
+
+(define (cl-merge-swaps overrides base)
+  (if (null? overrides)
+      base
+      (let ((swap (car overrides)))
+        (cons swap
+              (cl-merge-swaps (cdr overrides)
+                              (cl-without-source base (cl-swap-source swap)))))))
+
+(define (cl-parse-look-data data)
+  (cond
+    ((cl-valid-v3? data)
+     (list (nth 1 data) (nth 2 data)))
+    ((cl-valid-v2? data)
+     (list (cl-v2-layers (nth 1 data) (nth 3 data) 0) (nth 2 data)))
+    ((cl-valid-model? data)
+     (let ((base (cl-try-read-look (nth 1 data))))
+       (if base
+           (list (append (car base) (nth 2 data))
+                 (cl-merge-swaps (nth 3 data) (nth 1 base)))
+           nil)))
+    (else nil)))
+
+(define (cl-try-read-look path)
+  (if (not (file-exists? path))
+      nil
+      (let ((data (read-data-file path)))
+        (if data (cl-parse-look-data data) nil))))
+
+(define (cl-read-look path)
+  (let ((look (cl-try-read-look path)))
+    (if look
+        look
+        (error (string-append "Character look: invalid or missing look file: " path)))))
+
+(define (cl-layer-path layer)
+  (if (equal? (nth 0 layer) "part")
+      (string-append "BEAL demos/character-editor/assets/"
+                     (car (nth (nth 1 layer) cl-parts)) ".png")
+      (nth 1 layer)))
+
+(define (cl-free-textures textures)
+  (if (null? textures)
+      nil
+      (begin
+        (renderer-free-texture (car textures))
+        (cl-free-textures (cdr textures)))))
+
+(define (cl-load-textures layers swaps)
+  (if (null? layers)
+      nil
+      (let ((texture (renderer-load-palette-texture (cl-layer-path (car layers)) swaps)))
+        (if texture
+            (cons texture (cl-load-textures (cdr layers) swaps))
+            (error (string-append "Character look: could not load "
+                                  (cl-layer-path (car layers))))))))
+
+(define (cl-draw-layer layer texture origin-x origin-y face-left scale)
+  (let ((offset-x (nth 3 layer))
+        (offset-y (nth 4 layer))
+        (flip-x (nth 5 layer))
+        (flip-y (nth 6 layer))
+        (width (nth 7 layer))
+        (height (nth 8 layer)))
+    (let ((dest-x (if face-left
+                      (- origin-x (* offset-x scale))
+                      (+ origin-x (* offset-x scale))))
+          (dest-y (+ origin-y (* offset-y scale)))
+          (render-flip-x (if face-left (not flip-x) flip-x)))
+      (if (equal? (nth 0 layer) "part")
+          (let ((part (nth (nth 1 layer) cl-parts))
+                (variant (nth 2 layer)))
+            (let ((cols (nth 3 part))
+                  (cell-w (nth 1 part))
+                  (cell-h (nth 2 part)))
+              (let ((row (floor (/ variant cols)))
+                    (col (- variant (* (floor (/ variant cols)) cols))))
+                (renderer-draw-texture-region
+                  texture
+                  (* col cell-w) (* row cell-h) cell-w cell-h
+                  dest-x dest-y (* cell-w scale) (* cell-h scale)
+                  render-flip-x flip-y))))
+          (renderer-draw-texture-region
+            texture 0 0 width height
+            dest-x dest-y (* width scale) (* height scale)
+            render-flip-x flip-y)))))
+
+(define (cl-draw-layers layers textures origin-x origin-y face-left scale)
+  (if (null? layers)
+      nil
+      (begin
+        (cl-draw-layer (car layers) (car textures) origin-x origin-y face-left scale)
+        (cl-draw-layers (cdr layers) (cdr textures) origin-x origin-y face-left scale))))
+
+; Draw a parsed look at screen position x/y. origin is the top-left of the
+; 41x64 character canvas; face-left mirrors layers around the canvas.
+(define (cl-draw layers textures x y face-left scale)
+  (cl-draw-layers layers textures x y face-left scale))

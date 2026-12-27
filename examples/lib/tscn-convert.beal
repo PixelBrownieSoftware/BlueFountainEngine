@@ -1,0 +1,871 @@
+; examples/lib/tscn-convert.beal
+; Pure BEAL Godot .tscn text-scene converter.
+; Reads Godot's TSCN text format and produces bfe-tscn-v1 data (the same
+; schema as tools/tscn_to_beal.py) plus optional runnable BFE project files.
+;
+; Public entry points:
+;   (tscn-convert-file input-path [source-name]) -> bfe-tscn-v1 data
+;   (tscn-convert-text text [source-name])       -> bfe-tscn-v1 data
+;   (tscn-convert-write path data)               -> #t/#f
+;   (tscn-convert-project dir input source data id title version res-root) -> project info
+;
+; The parser keeps source position in globals and always slices by byte
+; offsets so large scenes stay linear instead of repeatedly dropping string
+; prefixes. Numbers/strings/constructors/dictionaries/arrays map to the
+; tagged lists documented in examples/lib/tscn.beal.
+
+(define tscn-src "")
+(define tscn-src-len 0)
+(define tscn-pos 0)
+(define tscn-long-string-chunk 3000)
+
+(define tscn-ascii-table
+  (string-append
+    " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    "[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"))
+
+; ------------------------------------------------------------------ helpers
+
+(define (tscn-ws-code? c)
+  (or (= c 32) (= c 9) (= c 10) (= c 13)))
+
+(define (tscn-upper-code? c)
+  (and (>= c 65) (<= c 90)))
+
+(define (tscn-lower-code? c)
+  (and (>= c 97) (<= c 122)))
+
+(define (tscn-letter-code? c)
+  (or (tscn-upper-code? c) (tscn-lower-code? c)))
+
+(define (tscn-digit-code? c)
+  (and (>= c 48) (<= c 57)))
+
+(define (tscn-ident-start-code? c)
+  (or (tscn-letter-code? c) (= c 95)))
+
+(define (tscn-ident-code? c)
+  (or (tscn-ident-start-code? c) (tscn-digit-code? c)))
+
+(define (tscn-delimiter-code? c)
+  (or (tscn-ws-code? c)
+      (= c 40) (= c 41) (= c 44) (= c 58) (= c 59)
+      (= c 91) (= c 93) (= c 123) (= c 125)
+      (= c 34) (= c 61)))
+
+(define (tscn-peek)
+  (if (< tscn-pos tscn-src-len)
+      (string-byte-code tscn-src tscn-pos)
+      nil))
+
+(define (tscn-prefix? text offset)
+  (let ((n (string-byte-length text)))
+    (and (<= (+ offset n) tscn-src-len)
+         (equal? (string-byte-slice tscn-src offset (+ offset n)) text))))
+
+(define (tscn-line-column offset index line column)
+  (if (or (>= index offset) (>= index tscn-src-len))
+      (list line column)
+      (if (= (string-byte-code tscn-src index) 10)
+          (tscn-line-column offset (+ index 1) (+ line 1) 1)
+          (tscn-line-column offset (+ index 1) line (+ column 1)))))
+
+(define (tscn-error message)
+  (let ((where (tscn-line-column tscn-pos 0 1 1)))
+    (error (string-append "tscn converter: line "
+                          (write-to-string (nth 0 where)) ": " message))))
+
+(define (tscn-skip-comment)
+  (if (and (< tscn-pos tscn-src-len)
+           (not (= (string-byte-code tscn-src tscn-pos) 10)))
+      (begin
+        (set! tscn-pos (+ tscn-pos 1))
+        (tscn-skip-comment))
+      #t))
+
+(define (tscn-skip-ws)
+  (if (< tscn-pos tscn-src-len)
+      (let ((c (string-byte-code tscn-src tscn-pos)))
+        (cond
+          ((tscn-ws-code? c)
+           (set! tscn-pos (+ tscn-pos 1))
+           (tscn-skip-ws))
+          ((= c 59)
+           (tscn-skip-comment)
+           (tscn-skip-ws))
+          (else #t)))
+      #t))
+
+(define (tscn-consume-byte expected)
+  (let ((c (tscn-peek)))
+    (if (and (number? c) (= c expected))
+        (begin (set! tscn-pos (+ tscn-pos 1)) #t)
+        (tscn-error (string-append "expected byte " (write-to-string expected))))))
+
+(define (tscn-join-strings items)
+  (if (null? items)
+      ""
+      (if (null? (cdr items))
+          (car items)
+          (string-append (car items) (tscn-join-strings (cdr items))))))
+
+(define (tscn-trim-left text start end)
+  (if (< start end)
+      (let ((c (string-byte-code text start)))
+        (if (tscn-ws-code? c)
+            (tscn-trim-left text (+ start 1) end)
+            (string-byte-slice text start end)))
+      ""))
+
+(define (tscn-trim-right text start end)
+  (if (> end start)
+      (let ((c (string-byte-code text (- end 1))))
+        (if (tscn-ws-code? c)
+            (tscn-trim-right text start (- end 1))
+            (string-byte-slice text start end)))
+      ""))
+
+(define (tscn-trim text)
+  (tscn-trim-left text 0 (string-byte-length text)))
+
+(define (tscn-chunk-loop text pos length chunks)
+  (if (>= pos length)
+      (cons "long-string" (reverse chunks))
+      (let ((end (min length (+ pos tscn-long-string-chunk))))
+        (tscn-chunk-loop text end length
+          (cons (string-byte-slice text pos end) chunks)))))
+
+(define (tscn-chunk-string text)
+  (let ((n (string-byte-length text)))
+    (if (<= n tscn-long-string-chunk)
+        text
+        (tscn-chunk-loop text 0 n nil))))
+
+; -------------------------------------------------------------- string parse
+
+(define (tscn-hex-digit code)
+  (cond
+    ((and (>= code 48) (<= code 57)) (- code 48))
+    ((and (>= code 65) (<= code 70)) (+ (- code 65) 10))
+    ((and (>= code 97) (<= code 102)) (+ (- code 97) 10))
+    (else nil)))
+
+(define (tscn-hex-escape digits)
+  (letrec
+    ((loop (lambda (index value)
+             (if (>= index (string-byte-length digits))
+                 value
+                 (let ((digit (tscn-hex-digit (string-byte-code digits index))))
+                   (if digit
+                       (loop (+ index 1) (+ (* value 16) digit))
+                       nil))))))
+    (loop 0 0)))
+
+(define (tscn-codepoint-string cp)
+  (cond
+    ((and (>= cp 32) (<= cp 126))
+     (string-byte-slice tscn-ascii-table (- cp 32) (- cp 31)))
+    ((= cp 9) "\t")
+    ((= cp 10) "\n")
+    ((= cp 13) "\r")
+    (else "?")))
+
+(define (tscn-parse-escape)
+  (if (>= tscn-pos tscn-src-len)
+      (tscn-error "unterminated escape"))
+  (let ((c (string-byte-code tscn-src tscn-pos)))
+    (set! tscn-pos (+ tscn-pos 1))
+    (cond
+      ((= c 110) "\n")
+      ((= c 114) "\r")
+      ((= c 116) "\t")
+      ((= c 98) "")
+      ((= c 102) "")
+      ((= c 34) "\"")
+      ((= c 92) "\\")
+      ((= c 47) "/")
+      ((= c 39) "'")
+      ((= c 10) "")
+      ((= c 117)
+       (if (<= (+ tscn-pos 4) tscn-src-len)
+           (let* ((digits (string-byte-slice tscn-src tscn-pos (+ tscn-pos 4)))
+                  (cp (tscn-hex-escape digits)))
+             (set! tscn-pos (+ tscn-pos 4))
+             (if cp (tscn-codepoint-string cp) "?"))
+           (tscn-error "short \\u escape")))
+      ((= c 85)
+       (if (<= (+ tscn-pos 8) tscn-src-len)
+           (let* ((digits (string-byte-slice tscn-src tscn-pos (+ tscn-pos 8)))
+                  (cp (tscn-hex-escape digits)))
+             (set! tscn-pos (+ tscn-pos 8))
+             (if cp (tscn-codepoint-string cp) "?"))
+           (tscn-error "short \\U escape")))
+      (else (string-byte-slice tscn-src (- tscn-pos 1) tscn-pos)))))
+
+(define (tscn-parse-string-loop start parts)
+  (if (>= tscn-pos tscn-src-len)
+      (tscn-error "unterminated string")
+      (let ((c (string-byte-code tscn-src tscn-pos)))
+        (cond
+          ((= c 34)
+           (let* ((end tscn-pos)
+                  (piece (if (> end start)
+                             (string-byte-slice tscn-src start end)
+                             ""))
+                  (all (if (> (string-byte-length piece) 0)
+                           (cons piece parts)
+                           parts)))
+             (set! tscn-pos (+ tscn-pos 1))
+             (tscn-chunk-string (tscn-join-strings (reverse all)))))
+          ((= c 92)
+           (let* ((end tscn-pos)
+                  (piece (if (> end start)
+                             (string-byte-slice tscn-src start end)
+                             ""))
+                  (all (if (> (string-byte-length piece) 0)
+                           (cons piece parts)
+                           parts)))
+             (set! tscn-pos (+ tscn-pos 1))
+             (let ((escaped (tscn-parse-escape)))
+               (tscn-parse-string-loop tscn-pos
+                 (if (> (string-byte-length escaped) 0)
+                     (cons escaped all)
+                     all)))))
+          (else
+           (set! tscn-pos (+ tscn-pos 1))
+           (tscn-parse-string-loop start parts))))))
+
+(define (tscn-parse-triple-string)
+  (let ((start (+ tscn-pos 3)))
+    (letrec
+      ((find-end (lambda (index)
+                   (if (> (+ index 2) (- tscn-src-len 1))
+                       (begin
+                         (set! tscn-pos tscn-src-len)
+                         (tscn-error "unterminated triple-quoted string"))
+                       (if (and (= (string-byte-code tscn-src index) 34)
+                                (= (string-byte-code tscn-src (+ index 1)) 34)
+                                (= (string-byte-code tscn-src (+ index 2)) 34))
+                           (begin
+                             (set! tscn-pos (+ index 3))
+                             (tscn-chunk-string
+                               (string-byte-slice tscn-src start index)))
+                           (find-end (+ index 1)))))))
+      (find-end start))))
+
+(define (tscn-parse-string)
+  (if (and (<= (+ tscn-pos 2) (- tscn-src-len 1))
+           (tscn-prefix? "\"\"\"" tscn-pos))
+      (tscn-parse-triple-string)
+      (begin
+        (tscn-consume-byte 34)
+        (tscn-parse-string-loop tscn-pos nil))))
+
+; ---------------------------------------------------------------- token scans
+
+(define (tscn-scan-identifier)
+  (let ((start tscn-pos))
+    (letrec
+      ((loop (lambda ()
+               (if (< tscn-pos tscn-src-len)
+                   (let ((c (string-byte-code tscn-src tscn-pos)))
+                     (if (tscn-ident-code? c)
+                         (begin
+                           (set! tscn-pos (+ tscn-pos 1))
+                           (loop))
+                         #t))
+                   #t))))
+      (loop)
+      (if (= start tscn-pos)
+          (tscn-error "expected identifier")
+          (string-byte-slice tscn-src start tscn-pos)))))
+
+(define (tscn-scan-key)
+  (let ((start tscn-pos))
+    (letrec
+      ((loop (lambda ()
+               (if (< tscn-pos tscn-src-len)
+                   (let ((c (string-byte-code tscn-src tscn-pos)))
+                     (if (or (tscn-ws-code? c) (= c 61) (= c 93))
+                         #t
+                         (begin
+                           (set! tscn-pos (+ tscn-pos 1))
+                           (loop))))
+                   #t))))
+      (loop)
+      (if (= start tscn-pos)
+          (tscn-error "expected name")
+          (string-byte-slice tscn-src start tscn-pos)))))
+
+(define (tscn-number-char? c)
+  (or (tscn-digit-code? c) (= c 46) (= c 43) (= c 45)
+      (= c 101) (= c 69)))
+
+(define (tscn-parse-number)
+  (let ((start tscn-pos))
+    (letrec
+      ((loop (lambda ()
+               (if (< tscn-pos tscn-src-len)
+                   (let ((c (string-byte-code tscn-src tscn-pos)))
+                     (if (tscn-number-char? c)
+                         (begin
+                           (set! tscn-pos (+ tscn-pos 1))
+                           (loop))
+                         #t))
+                   #t))))
+      (loop)
+      (let ((token (string-byte-slice tscn-src start tscn-pos)))
+        (let ((value (string->number token)))
+          (if value
+              value
+              (tscn-error (string-append "invalid number: " token))))))))
+
+; ---------------------------------------------------------------- kebab case
+
+(define (tscn-char-lower code)
+  (if (tscn-upper-code? code) (+ code 32) code))
+
+(define (tscn-kebab-loop name index length result)
+  (if (>= index length)
+      result
+      (let* ((code (string-byte-code name index))
+             (prev (if (> index 0) (string-byte-code name (- index 1)) 0))
+             (next (if (< (+ index 1) length)
+                       (string-byte-code name (+ index 1))
+                       0))
+             (upper (tscn-upper-code? code))
+             (need-dash (and upper (> index 0)
+                             (or (tscn-lower-code? prev)
+                                 (and (tscn-upper-code? prev)
+                                      (tscn-lower-code? next)))))
+             (out-code (cond
+                         ((= code 95) 45)
+                         (upper (tscn-char-lower code))
+                         (else code)))
+             (piece (string-byte-slice name index (+ index 1)))
+             (out (if (= out-code code)
+                      piece
+                      (tscn-char-string out-code))))
+        (tscn-kebab-loop name (+ index 1) length
+          (if need-dash
+              (string-append result "-" out)
+              (string-append result out))))))
+
+(define (tscn-char-string code)
+  (if (and (>= code 32) (<= code 126))
+      (string-byte-slice tscn-ascii-table (- code 32) (- code 31))
+      "?"))
+
+(define (tscn-kebab-case name)
+  (tscn-kebab-loop name 0 (string-byte-length name) ""))
+
+; ------------------------------------------------------------------- values
+
+(define (tscn-parse-type-args)
+  (tscn-consume-byte 91)
+  (let ((start tscn-pos)
+        (depth 1))
+    (letrec
+      ((loop (lambda ()
+               (if (>= tscn-pos tscn-src-len)
+                   (tscn-error "unterminated type arguments")
+                   (let ((c (string-byte-code tscn-src tscn-pos)))
+                     (cond
+                       ((= c 91)
+                        (set! depth (+ depth 1))
+                        (set! tscn-pos (+ tscn-pos 1))
+                        (loop))
+                       ((= c 93)
+                        (set! depth (- depth 1))
+                        (if (= depth 0)
+                            (let ((text (string-byte-slice tscn-src start tscn-pos)))
+                              (set! tscn-pos (+ tscn-pos 1))
+                              (tscn-trim text))
+                            (begin
+                              (set! tscn-pos (+ tscn-pos 1))
+                              (loop))))
+                       (else
+                        (set! tscn-pos (+ tscn-pos 1))
+                        (loop))))))))
+      (loop))))
+
+(define (tscn-parse-array-loop acc)
+  (tscn-skip-ws)
+  (if (= (tscn-peek) 93)
+      (begin
+        (set! tscn-pos (+ tscn-pos 1))
+        (cons "array" (reverse acc)))
+      (let ((value (tscn-parse-value)))
+        (tscn-skip-ws)
+        (let ((c (tscn-peek)))
+          (cond
+            ((= c 44)
+             (set! tscn-pos (+ tscn-pos 1))
+             (tscn-skip-ws)
+             (if (= (tscn-peek) 93)
+                 (begin
+                   (set! tscn-pos (+ tscn-pos 1))
+                   (cons "array" (reverse (cons value acc))))
+                 (tscn-parse-array-loop (cons value acc))))
+            ((= c 93)
+             (set! tscn-pos (+ tscn-pos 1))
+             (cons "array" (reverse (cons value acc))))
+            (else (tscn-error "expected ',' or ']' in array")))))))
+
+(define (tscn-parse-array)
+  (tscn-consume-byte 91)
+  (tscn-parse-array-loop nil))
+
+(define (tscn-parse-dict-loop acc)
+  (tscn-skip-ws)
+  (if (= (tscn-peek) 125)
+      (begin
+        (set! tscn-pos (+ tscn-pos 1))
+        (cons "dict" (reverse acc)))
+      (let* ((key (tscn-parse-value))
+             (_ignored (tscn-skip-ws)))
+        (tscn-consume-byte 58)
+        (let* ((value (tscn-parse-value))
+               (pair (list "pair" key value))
+               (_ignored2 (tscn-skip-ws)))
+          (let ((c (tscn-peek)))
+            (cond
+              ((= c 44)
+               (set! tscn-pos (+ tscn-pos 1))
+               (tscn-skip-ws)
+               (if (= (tscn-peek) 125)
+                   (begin
+                     (set! tscn-pos (+ tscn-pos 1))
+                     (cons "dict" (reverse (cons pair acc))))
+                   (tscn-parse-dict-loop (cons pair acc))))
+              ((= c 125)
+               (set! tscn-pos (+ tscn-pos 1))
+               (cons "dict" (reverse (cons pair acc))))
+              (else (tscn-error "expected ',' or '}' in dictionary"))))))))
+
+(define (tscn-parse-dict)
+  (tscn-consume-byte 123)
+  (tscn-parse-dict-loop nil))
+
+(define (tscn-parse-call-args acc)
+  (tscn-skip-ws)
+  (if (= (tscn-peek) 41)
+      (begin
+        (set! tscn-pos (+ tscn-pos 1))
+        (reverse acc))
+      (let ((value
+              (let ((saved tscn-pos))
+                (let ((c (tscn-peek)))
+                  (if (and c (tscn-ident-start-code? c))
+                      (let ((name (tscn-scan-identifier)))
+                        (tscn-skip-ws)
+                        (if (= (tscn-peek) 61)
+                            (begin
+                              (set! tscn-pos (+ tscn-pos 1))
+                              (list "kwarg" name (tscn-parse-value)))
+                            (begin
+                              (set! tscn-pos saved)
+                              (tscn-parse-value))))
+                      (tscn-parse-value))))))
+        (tscn-skip-ws)
+        (let ((c (tscn-peek)))
+          (cond
+            ((= c 44)
+             (set! tscn-pos (+ tscn-pos 1))
+             (tscn-skip-ws)
+             (if (= (tscn-peek) 41)
+                 (begin
+                   (set! tscn-pos (+ tscn-pos 1))
+                   (reverse (cons value acc)))
+                 (tscn-parse-call-args (cons value acc))))
+            ((= c 41)
+             (set! tscn-pos (+ tscn-pos 1))
+             (reverse (cons value acc)))
+            (else (tscn-error "expected ',' or ')' in call")))))))
+
+(define (tscn-build-call name type-arg args)
+  (let ((count (length args)))
+    (cond
+      ((and (equal? name "ExtResource") (= count 1))
+       (list "ext-resource" (car args)))
+      ((and (equal? name "SubResource") (= count 1))
+       (list "sub-resource" (car args)))
+      ((and (equal? name "NodePath") (= count 1))
+       (list "node-path" (car args)))
+      ((and (equal? name "Array") (string? type-arg) (= count 1)
+            (pair? (car args)) (equal? (car (car args)) "array"))
+       (cons "typed-array" (cons type-arg (cdr (car args)))))
+      (else
+        (let ((tag (tscn-kebab-case name)))
+          (if type-arg
+              (cons tag (cons (list "type-args" type-arg) args))
+              (cons tag args)))))))
+
+(define (tscn-parse-call name type-arg)
+  (tscn-consume-byte 40)
+  (tscn-build-call name type-arg (tscn-parse-call-args nil)))
+
+(define (tscn-parse-identifier-value)
+  (let ((name (tscn-scan-identifier)))
+    (cond
+      ((equal? name "true") #t)
+      ((equal? name "false") #f)
+      ((equal? name "null") nil)
+      (else
+        (tscn-skip-ws)
+        (let ((type-arg (if (and (tscn-peek) (= (tscn-peek) 91))
+                            (tscn-parse-type-args)
+                            nil)))
+          (tscn-skip-ws)
+          (if (and (tscn-peek) (= (tscn-peek) 40))
+              (tscn-parse-call name type-arg)
+              (if type-arg
+                  (tscn-error "expected '(' after type arguments")
+                  (string->symbol name))))))))
+
+(define (tscn-parse-value)
+  (tscn-skip-ws)
+  (let ((c (tscn-peek)))
+    (cond
+      ((not (number? c))
+       (tscn-error "unexpected end of file while reading value"))
+      ((= c 34) (tscn-parse-string))
+      ((and (= c 38)
+            (<= (+ tscn-pos 1) (- tscn-src-len 1))
+            (= (string-byte-code tscn-src (+ tscn-pos 1)) 34))
+       (set! tscn-pos (+ tscn-pos 1))
+       (list "string-name" (tscn-parse-string)))
+      ((and (= c 94)
+            (<= (+ tscn-pos 1) (- tscn-src-len 1))
+            (= (string-byte-code tscn-src (+ tscn-pos 1)) 34))
+       (set! tscn-pos (+ tscn-pos 1))
+       (list "node-path" (tscn-parse-string)))
+      ((= c 91) (tscn-parse-array))
+      ((= c 123) (tscn-parse-dict))
+      ((= c 40)
+       (tscn-consume-byte 40)
+       (let ((value (tscn-parse-value)))
+         (tscn-skip-ws)
+         (tscn-consume-byte 41)
+         value))
+      ((or (tscn-digit-code? c)
+           (and (or (= c 43) (= c 45) (= c 46))
+                (<= (+ tscn-pos 1) (- tscn-src-len 1))
+                (tscn-number-char? (string-byte-code tscn-src (+ tscn-pos 1)))))
+       (tscn-parse-number))
+      ((tscn-ident-start-code? c)
+       (tscn-parse-identifier-value))
+      (else (tscn-error "unexpected character in value")))))
+
+; ----------------------------------------------------------------- sections
+
+(define (tscn-parse-header-attrs acc)
+  (tscn-skip-ws)
+  (if (= (tscn-peek) 93)
+      (begin
+        (set! tscn-pos (+ tscn-pos 1))
+        (reverse acc))
+      (let ((key (tscn-scan-key)))
+        (tscn-skip-ws)
+        (tscn-consume-byte 61)
+        (let ((value (tscn-parse-value)))
+          (tscn-parse-header-attrs (cons (list key value) acc))))))
+
+(define (tscn-parse-properties acc)
+  (tscn-skip-ws)
+  (let ((c (tscn-peek)))
+    (if (or (not (number? c)) (= c 91))
+        (reverse acc)
+        (let ((key (tscn-scan-key)))
+          (tscn-skip-ws)
+          (tscn-consume-byte 61)
+          (let ((value (tscn-parse-value)))
+            (tscn-parse-properties (cons (list key value) acc)))))))
+
+(define (tscn-parse-sections acc)
+  (tscn-skip-ws)
+  (if (>= tscn-pos tscn-src-len)
+      (reverse acc)
+      (if (= (tscn-peek) 91)
+          (begin
+            (set! tscn-pos (+ tscn-pos 1))
+            (tscn-skip-ws)
+            (let* ((tag (tscn-scan-key))
+                   (attrs (tscn-parse-header-attrs nil))
+                   (props (tscn-parse-properties nil)))
+              (tscn-parse-sections
+                (cons (list tag attrs props) acc))))
+          (tscn-error "expected '[' section header"))))
+
+; --------------------------------------------------------------- conversion
+
+(define (tscn-convert-sections sections source)
+  (letrec
+    ((loop
+       (lambda (rest gd-scene ext sub nodes connections editables)
+         (if (null? rest)
+             (list "bfe-tscn-v1"
+                   (list "source" source)
+                   (list "gd_scene" gd-scene)
+                   (list "ext_resources" (reverse ext))
+                   (list "sub_resources" (reverse sub))
+                   (list "nodes" (reverse nodes))
+                   (list "connections" (reverse connections))
+                   (list "editables" (reverse editables)))
+             (let* ((section (car rest))
+                    (tag (nth 0 section))
+                    (attrs (nth 1 section))
+                    (props (nth 2 section)))
+               (cond
+                 ((equal? tag "gd_scene")
+                  (loop (cdr rest) (append gd-scene attrs) ext sub
+                        nodes connections editables))
+                 ((equal? tag "ext_resource")
+                  (loop (cdr rest) gd-scene (cons attrs ext) sub
+                        nodes connections editables))
+                 ((equal? tag "sub_resource")
+                  (loop (cdr rest) gd-scene ext
+                        (cons (append attrs
+                                      (list (list "properties" props))) sub)
+                        nodes connections editables))
+                 ((equal? tag "node")
+                  (loop (cdr rest) gd-scene ext sub
+                        (cons (append attrs
+                                      (list (list "properties" props))) nodes)
+                        connections editables))
+                 ((equal? tag "connection")
+                  (loop (cdr rest) gd-scene ext sub nodes
+                        (cons attrs connections) editables))
+                 ((equal? tag "editable")
+                  (loop (cdr rest) gd-scene ext sub nodes connections
+                        (cons attrs editables)))
+                 (else
+                  (tscn-error (string-append "unsupported section [" tag "]")))))))))
+    (loop sections nil nil nil nil nil nil)))
+
+(define (tscn-parse-text-sections text)
+  (set! tscn-src text)
+  (set! tscn-src-len (string-byte-length text))
+  (set! tscn-pos 0)
+  (tscn-parse-sections nil))
+
+(define (tscn-parse-file-sections path)
+  (let ((text (file-read path)))
+    (if (not (string? text))
+        (error (string-append "tscn converter: cannot read " path))
+        (tscn-parse-text-sections text))))
+
+(define (tscn-convert-text text source)
+  (tscn-convert-sections (tscn-parse-text-sections text) source))
+
+(define (tscn-convert-file path source)
+  (let ((text (file-read path)))
+    (if (not (string? text))
+        (error (string-append "tscn converter: cannot read " path))
+        (tscn-convert-text text source))))
+
+(define (tscn-convert-write path data)
+  (file-write path (string-append (write-data data) "\n")))
+
+; --------------------------------------------------------- project generation
+
+(define (tscn-escape-beal-string text)
+  (letrec
+    ((loop (lambda (index acc)
+             (if (>= index (string-byte-length text))
+                 (string-append "\"" acc "\"")
+                 (let ((c (string-byte-code text index)))
+                   (cond
+                     ((= c 34) (loop (+ index 1) (string-append acc "\\\"")))
+                     ((= c 92) (loop (+ index 1) (string-append acc "\\\\")))
+                     ((= c 10) (loop (+ index 1) (string-append acc "\\n")))
+                     ((= c 9) (loop (+ index 1) (string-append acc "\\t")))
+                     ((= c 13) (loop (+ index 1) (string-append acc "\\r")))
+                     (else
+                      (loop (+ index 1)
+                            (string-append acc
+                              (string-byte-slice text index (+ index 1)))))))))))
+    (loop 0 "")))
+
+(define (tscn-path-dirname path)
+  (letrec
+    ((find (lambda (index)
+             (cond
+               ((< index 0) ".")
+               ((or (= (string-byte-code path index) 47)
+                    (= (string-byte-code path index) 92))
+                (if (= index 0) "/" (string-byte-slice path 0 index)))
+               (else (find (- index 1)))))))
+    (find (- (string-byte-length path) 1))))
+
+(define (tscn-path-basename path)
+  (letrec
+    ((find (lambda (index)
+             (cond
+               ((< index 0) path)
+               ((or (= (string-byte-code path index) 47)
+                    (= (string-byte-code path index) 92))
+                (string-byte-slice path (+ index 1)
+                  (string-byte-length path)))
+               (else (find (- index 1)))))))
+    (find (- (string-byte-length path) 1))))
+
+(define (tscn-path-stem path)
+  (let ((base (tscn-path-basename path)))
+    (let ((n (string-byte-length base)))
+      (letrec
+        ((find-dot (lambda (index)
+                     (cond
+                       ((< index 0) base)
+                       ((= (string-byte-code base index) 46)
+                        (string-byte-slice base 0 index))
+                       (else (find-dot (- index 1)))))))
+        (find-dot (- n 1))))))
+
+(define (tscn-mkdir-p path)
+  (cond
+    ((or (not (string? path)) (= (string-byte-length path) 0)) #f)
+    ((file-directory? path) #t)
+    (else
+      (let ((parent (tscn-path-dirname path)))
+        (if (and (not (equal? parent path))
+                 (not (equal? parent ".")))
+            (tscn-mkdir-p parent)
+            #t)
+        (if (file-directory? path)
+            #t
+            (mkdir path))))))
+
+(define (tscn-sanitize-id-loop text index length acc)
+  (if (>= index length)
+      acc
+      (let* ((c (string-byte-code text index))
+             (keep (or (tscn-letter-code? c) (tscn-digit-code? c)
+                       (= c 45) (= c 95)))
+             (piece (if keep (string-byte-slice text index (+ index 1)) "-")))
+        (tscn-sanitize-id-loop text (+ index 1) length
+          (string-append acc piece)))))
+
+(define (tscn-sanitize-id text fallback)
+  (if (not (string? text))
+      fallback
+      (let ((value (tscn-sanitize-id-loop text 0 (string-byte-length text) "")))
+        (if (> (string-byte-length value) 0) value fallback))))
+
+(define (tscn-default-project-title input)
+  (let ((stem (tscn-path-stem input)))
+    (string-append
+      (if (> (string-byte-length stem) 0) stem "Godot Scene")
+      " - TSCN Scene")))
+
+(define (tscn-project-main scene-rel title res-root)
+  (let ((q-scene (tscn-escape-beal-string scene-rel))
+        (q-title (tscn-escape-beal-string title))
+        (res-line
+          (if (and (string? res-root) (> (string-byte-length res-root) 0))
+              (string-append "(tscn-viewer-set-res-root "
+                             (tscn-escape-beal-string res-root) ")\n")
+              "")))
+    (string-append
+      "; Generated TSCN scene project entry (examples/lib/tscn-convert.beal).\n"
+      "(load-file \"examples/lib/tscn-viewer.beal\")\n"
+      res-line
+      "; Project-local asset resolvers/overrides can live in project_objects.beal.\n"
+      "(if (file-exists? (project-file \"project_objects.beal\"))\n"
+      "    (load-file (project-file \"project_objects.beal\"))\n"
+      "    #t)\n\n"
+      "(define tscn-project-opened #f)\n"
+      "(define (tscn-project-ensure-open)\n"
+      "  (if (not tscn-project-opened)\n"
+      "      (begin\n"
+      "        (set! tscn-project-opened\n"
+      "          (tscn-viewer-open (project-file " q-scene ") " q-title "))\n"
+      "        #t)\n"
+      "      #t))\n\n"
+      "(define (update dt)\n"
+      "  (tscn-project-ensure-open)\n"
+      "  (tscn-viewer-update dt))\n"
+      "(define (render) (tscn-viewer-render))\n"
+      "(define (on-mouse-button-pressed button mx my)\n"
+      "  (tscn-viewer-on-mouse-button-pressed button mx my))\n"
+      "(define (on-mouse-button-released button mx my)\n"
+      "  (tscn-viewer-on-mouse-button-released button mx my))\n"
+      "(define (on-mouse-move mx my)\n"
+      "  (tscn-viewer-on-mouse-move mx my))\n"
+      "(define (on-mouse-wheel dx dy)\n"
+      "  (tscn-viewer-on-mouse-wheel dx dy))\n"
+      "(define (on-key-pressed key)\n"
+      "  (tscn-viewer-on-key-pressed key))\n")))
+
+(define (tscn-project-smoke scene-rel source title res-root)
+  (let ((q-scene (tscn-escape-beal-string scene-rel))
+        (q-source (tscn-escape-beal-string source))
+        (q-title (tscn-escape-beal-string title))
+        (res-lines
+          (string-append
+            (if (and (string? res-root) (> (string-byte-length res-root) 0))
+                (string-append "(tscn-viewer-set-res-root "
+                               (tscn-escape-beal-string res-root) ")\n")
+                "")
+            "(if (file-exists? (project-file \"project_objects.beal\"))\n"
+            "    (load-file (project-file \"project_objects.beal\"))\n"
+            "    #t)\n")))
+    (string-append
+      "; Generated smoke test for the converted TSCN project.\n"
+      "(load-file \"examples/lib/tscn.beal\")\n"
+      "(load-file \"examples/lib/tscn-viewer.beal\")\n"
+      res-lines "\n"
+      "(define (check condition message)\n"
+      "  (if condition #t (error message)))\n\n"
+      "(define (update dt)\n"
+      "  (let ((scene (tscn-read-safe (project-file " q-scene "))))\n"
+      "    (check scene \"converted scene missing or invalid\")\n"
+      "    (check (equal? (tscn-source scene) " q-source ")\n"
+      "           \"converted scene source mismatch\")\n"
+      "    (check (> (length (tscn-nodes scene)) 0)\n"
+      "           \"converted scene has no nodes\")\n"
+      "    (check (tscn-viewer-open (project-file " q-scene ") " q-title ")\n"
+      "           \"scene viewer could not open converted scene\")\n"
+      "    (check (equal? (entity-get tscn-viewer-state \"source\")\n"
+      "                   " q-source ")\n"
+      "           \"viewer scene source mismatch\")\n"
+      "    (check (number? (entity-get tscn-viewer-state \"item-count\"))\n"
+      "           \"viewer item count missing\"))\n"
+      "  (print \"TSCN project smoke test passed\"))\n\n"
+      "(define (render) nil)\n")))
+
+(define (tscn-convert-project project-dir input source data
+                           project-id project-title project-version
+                           res-root)
+  (let* ((stem (tscn-sanitize-id (tscn-path-stem input) "scene"))
+         (scene-rel (string-append "scenes/" stem ".beal"))
+         (id (if (string? project-id)
+                 (tscn-sanitize-id project-id "tscn-project")
+                 (tscn-sanitize-id (tscn-path-basename project-dir)
+                                   "tscn-project")))
+         (title (if (string? project-title)
+                    project-title
+                    (tscn-default-project-title input)))
+         (version (if (string? project-version)
+                      project-version
+                      "0.1.0"))
+         (manifest
+           (string-append
+             "; Generated by examples/lib/tscn-convert.beal\n"
+             "(project\n"
+             "  (id " (tscn-escape-beal-string id) ")\n"
+             "  (title " (tscn-escape-beal-string title) ")\n"
+             "  (version " (tscn-escape-beal-string version) ")\n"
+             "  (entry \"main.beal\")\n"
+             "  (files (\"main.beal\"))\n"
+             "  (save (schema 1)))\n")))
+    (tscn-mkdir-p project-dir)
+    (tscn-mkdir-p (string-append project-dir "/scenes"))
+    (tscn-mkdir-p (string-append project-dir "/tests"))
+    (tscn-convert-write (string-append project-dir "/" scene-rel) data)
+    (file-write (string-append project-dir "/manifest.beal") manifest)
+    (file-write (string-append project-dir "/main.beal")
+                (tscn-project-main scene-rel title res-root))
+    (file-write (string-append project-dir "/tests/smoke.beal")
+                (tscn-project-smoke scene-rel source title res-root))
+    (list project-dir scene-rel id title version)))

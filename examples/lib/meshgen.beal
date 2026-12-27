@@ -1,0 +1,714 @@
+; examples/lib/meshgen.beal
+; Procedural mesh recipes in pure BEAL (inspired by .kkrieger/.werkkzeug3
+; GenMesh operator stacks, reimplemented from concepts in BEAL).
+;
+; A mesh is ("bfe-mesh-v1" vertices faces):
+;   vertex: (x y z u v)
+;   face:   list of vertex indices (triangles, quads or convex n-gons), CCW
+; Normals are generated from face winding; quads/n-gons are fan-triangulated.
+; `mesh-write-glb` serializes the result as a self-contained glTF 2.0 binary
+; (.glb), optionally embedding a PNG texture byte list, so the existing
+; renderer3d loader can display generated meshes with no C changes.
+;
+; Primitive/modifier recipe example:
+;   (define (pillar w h)
+;     (mesh-translate
+;       (mesh-subdivide (mesh-cylinder 0.4 h 12))
+;       0 (/ h 2) 0))
+;   (mesh-write-glb path (pillar 1 2) nil)
+
+(require "examples/lib/png-write.beal")
+
+(define mesh-pi 3.141592653589793)
+(define mesh-tag "bfe-mesh-v1")
+
+(define (mesh-make vertices faces)
+  (list mesh-tag vertices faces))
+
+(define (mesh-vertices mesh) (nth 1 mesh))
+(define (mesh-faces mesh) (nth 2 mesh))
+
+(define (mesh-vertex x y z u v) (list x y z u v))
+
+(define (mesh-vx vertex) (nth 0 vertex))
+(define (mesh-vy vertex) (nth 1 vertex))
+(define (mesh-vz vertex) (nth 2 vertex))
+(define (mesh-vu vertex) (nth 3 vertex))
+(define (mesh-vv vertex) (nth 4 vertex))
+
+; --- primitives ------------------------------------------------------------
+
+(define (mesh-add-quad mesh p0 p1 p2 p3)
+  (let* ((vertices (mesh-vertices mesh))
+         (faces (mesh-faces mesh))
+         (base (length vertices)))
+    (mesh-make (append vertices (list p0 p1 p2 p3))
+               (append faces (list (list base (+ base 1) (+ base 2) (+ base 3)))))))
+
+(define (mesh-box width height depth)
+  (let* ((x (/ width 2.0))
+         (y (/ height 2.0))
+         (z (/ depth 2.0))
+         (mx (- x))
+         (my (- y))
+         (mz (- z))
+         (mesh (mesh-make nil nil)))
+    ; +Z, -Z, +X, -X, +Y, -Y (UV origin top-left)
+    (let* ((mesh (mesh-add-quad mesh
+                    (mesh-vertex mx my z 0 1) (mesh-vertex x my z 1 1)
+                    (mesh-vertex x y z 1 0) (mesh-vertex mx y z 0 0)))
+           (mesh (mesh-add-quad mesh
+                    (mesh-vertex x my mz 0 1) (mesh-vertex mx my mz 1 1)
+                    (mesh-vertex mx y mz 1 0) (mesh-vertex x y mz 0 0)))
+           (mesh (mesh-add-quad mesh
+                    (mesh-vertex x my z 0 1) (mesh-vertex x my mz 1 1)
+                    (mesh-vertex x y mz 1 0) (mesh-vertex x y z 0 0)))
+           (mesh (mesh-add-quad mesh
+                    (mesh-vertex mx my mz 0 1) (mesh-vertex mx my z 1 1)
+                    (mesh-vertex mx y z 1 0) (mesh-vertex mx y mz 0 0)))
+           (mesh (mesh-add-quad mesh
+                    (mesh-vertex mx y z 0 0) (mesh-vertex x y z 1 0)
+                    (mesh-vertex x y mz 1 1) (mesh-vertex mx y mz 0 1)))
+           (mesh (mesh-add-quad mesh
+                    (mesh-vertex mx my mz 0 0) (mesh-vertex x my mz 1 0)
+                    (mesh-vertex x my z 1 1) (mesh-vertex mx my z 0 1))))
+      mesh)))
+
+; Subdivided horizontal plane in XZ (normal +Y).
+(define (mesh-grid width depth nx nz)
+  (letrec ((row (lambda (j cols acc)
+                  (if (<= cols 0)
+                      (reverse acc)
+                      (let* ((i (- cols 1))
+                             (x (+ (- (/ width 2.0)) (* width (/ i nx))))
+                             (z (+ (- (/ depth 2.0)) (* depth (/ j nz))))
+                             (vertex (mesh-vertex x 0 z (/ i nx) (- 1 (/ j nz)))))
+                        (row j (- cols 1) (cons vertex acc))))))
+           (rows (lambda (j acc)
+                   (if (> j nz)
+                       (reverse acc)
+                       (rows (+ j 1) (cons (row j (+ nx 1) nil) acc)))))
+           (face-rows (lambda (j acc)
+                        (if (>= j nz)
+                            (reverse acc)
+                            (letrec ((faces (lambda (i f-acc)
+                                              (if (>= i nx)
+                                                  f-acc
+                                                  (let* ((a (+ (* j (+ nx 1)) i))
+                                                         (b (+ a 1))
+                                                         (d (+ (* (+ j 1) (+ nx 1)) i))
+                                                         (c (+ d 1)))
+                                                    (faces (+ i 1)
+                                                           (cons (list a d c b) f-acc)))))))
+                              (face-rows (+ j 1) (faces 0 acc)))))))
+    (mesh-make (apply append (rows 0 nil))
+               (face-rows 0 nil))))
+
+(define (mesh-cylinder radius height segments)
+  (let* ((half (/ height 2.0))
+         (cols (+ segments 1))
+         (ring (lambda (y v-sign)
+                 (letrec ((loop (lambda (i acc)
+                                  (if (> i segments)
+                                      (reverse acc)
+                                      (let* ((theta (* 2.0 mesh-pi (/ i segments)))
+                                             (x (* radius (cos theta)))
+                                             (z (* radius (sin theta))))
+                                        (loop (+ i 1)
+                                              (cons (mesh-vertex x y z
+                                                                 (/ i segments) v-sign)
+                                                    acc)))))))
+                   (loop 0 nil))))
+         (top-row (ring half 0))
+         (bottom-row (ring (- half) 1))
+         (top-center (mesh-vertex 0 half 0 (/ 1 2) (/ 1 2)))
+         (bottom-center (mesh-vertex 0 (- half) 0 (/ 1 2) (/ 1 2)))
+         (vertex-count (+ (* 2 cols) 2))
+         (center-top-index (- vertex-count 2))
+         (center-bottom-index (- vertex-count 1))
+         (side-faces
+           (letrec ((loop (lambda (j i acc)
+                            (cond
+                              ((>= j 1) (reverse acc))
+                              ((>= i segments)
+                               (loop (+ j 1) 0 acc))
+                              (else
+                               (let* ((tl (+ (* j cols) i))
+                                      (tr (+ tl 1))
+                                      (br (+ (* (+ j 1) cols) i 1))
+                                      (bl (+ (* (+ j 1) cols) i)))
+                                 (loop j (+ i 1)
+                                       (cons (list tl tr br bl) acc))))))))
+             (loop 0 0 nil)))
+         (top-cap-faces
+           (letrec ((loop (lambda (i acc)
+                            (if (>= i segments)
+                                (reverse acc)
+                                (let* ((a (+ (* 0 cols) i))
+                                       (b (+ (* 0 cols) i 1)))
+                                  (loop (+ i 1)
+                                        (cons (list center-top-index b a) acc)))))))
+             (loop 0 nil)))
+         (bottom-cap-faces
+           (letrec ((loop (lambda (i acc)
+                            (if (>= i segments)
+                                (reverse acc)
+                                (let* ((j 1)
+                                       (a (+ (* j cols) i))
+                                       (b (+ (* j cols) i 1)))
+                                  (loop (+ i 1)
+                                        (cons (list center-bottom-index a b) acc)))))))
+             (loop 0 nil))))
+    (mesh-make (append top-row bottom-row (list top-center bottom-center))
+               (append side-faces top-cap-faces bottom-cap-faces))))
+
+(define (mesh-sphere radius slices stacks)
+  (let* ((cols (+ slices 1))
+         (rows (+ stacks 1))
+         (row-vertices
+           (letrec ((row (lambda (j i acc)
+                           (if (> i slices)
+                               (reverse acc)
+                               (let* ((phi (* mesh-pi (/ j stacks)))
+                                      (theta (* 2.0 mesh-pi (/ i slices)))
+                                      (ring (* radius (sin phi)))
+                                      (x (* ring (cos theta)))
+                                      (y (* radius (cos phi)))
+                                      (z (* ring (sin theta))))
+                                 (row j (+ i 1)
+                                      (cons (mesh-vertex x y z
+                                                         (/ i slices)
+                                                         (/ j stacks))
+                                            acc))))))
+                    (stack-loop (lambda (j acc)
+                                  (if (> j stacks)
+                                      (reverse acc)
+                                      (stack-loop (+ j 1) (cons (row j 0 nil) acc))))))
+             (stack-loop 0 nil)))
+         (faces
+           (letrec ((quad-rows (lambda (j i acc)
+                                 (cond
+                                   ((>= j stacks) (reverse acc))
+                                   ((>= i slices) (quad-rows (+ j 1) 0 acc))
+                                   (else
+                                    (let* ((a (+ (* j cols) i))
+                                           (b (+ a 1))
+                                           (d (+ (* (+ j 1) cols) i))
+                                           (c (+ d 1)))
+                                      (quad-rows j (+ i 1)
+                                                 (cons (list a b c d) acc))))))))
+             (quad-rows 0 0 nil))))
+    (mesh-make (apply append row-vertices) faces)))
+
+; Combine two meshes into one (second mesh indices offset).
+(define (mesh-merge first second)
+  (let* ((offset (length (mesh-vertices first)))
+         (second-faces (map (lambda (face)
+                              (map (lambda (index) (+ index offset)) face))
+                            (mesh-faces second))))
+    (mesh-make (append (mesh-vertices first) (mesh-vertices second))
+               (append (mesh-faces first) second-faces))))
+
+; --- vertex modifiers ------------------------------------------------------
+
+(define (mesh-map-vertices mesh fn)
+  (letrec ((loop (lambda (vs acc)
+                   (if (null? vs)
+                       (reverse acc)
+                       (let* ((v (car vs))
+                              (out (fn (nth 0 v) (nth 1 v) (nth 2 v)
+                                       (nth 3 v) (nth 4 v))))
+                         (cond
+                           ((null? out)
+                            (loop (cdr vs) (cons v acc)))
+                           ((= (length out) 3)
+                            (loop (cdr vs)
+                                  (cons (mesh-vertex (nth 0 out) (nth 1 out) (nth 2 out)
+                                                     (nth 3 v) (nth 4 v))
+                                        acc)))
+                           (else
+                            (loop (cdr vs)
+                                  (cons (mesh-vertex (nth 0 out) (nth 1 out) (nth 2 out)
+                                                     (nth 3 out) (nth 4 out))
+                                        acc)))))))))
+    (mesh-make (loop (mesh-vertices mesh) nil) (mesh-faces mesh))))
+
+(define (mesh-translate mesh dx dy dz)
+  (mesh-map-vertices mesh
+    (lambda (x y z u v) (list (+ x dx) (+ y dy) (+ z dz) u v))))
+
+(define (mesh-scale mesh sx sy sz)
+  (mesh-map-vertices mesh
+    (lambda (x y z u v) (list (* x sx) (* y sy) (* z sz) u v))))
+
+(define (mesh-rotate-x mesh degrees)
+  (let* ((radians (* degrees (/ mesh-pi 180.0)))
+         (c (cos radians))
+         (s (sin radians)))
+    (mesh-map-vertices mesh
+      (lambda (x y z u v)
+        (list x (- (* y c) (* z s)) (+ (* y s) (* z c)) u v)))))
+
+(define (mesh-rotate-y mesh degrees)
+  (let* ((radians (* degrees (/ mesh-pi 180.0)))
+         (c (cos radians))
+         (s (sin radians)))
+    (mesh-map-vertices mesh
+      (lambda (x y z u v)
+        (list (+ (* x c) (* z s)) y (- (* z c) (* x s)) u v)))))
+
+(define (mesh-rotate-z mesh degrees)
+  (let* ((radians (* degrees (/ mesh-pi 180.0)))
+         (c (cos radians))
+         (s (sin radians)))
+    (mesh-map-vertices mesh
+      (lambda (x y z u v)
+        (list (- (* x c) (* y s)) (+ (* x s) (* y c)) z u v)))))
+
+; Twist around Y and taper toward the top, normalized across the mesh's Y span.
+(define (mesh-twist-taper mesh twist taper)
+  (let* ((vertices (mesh-vertices mesh))
+         (bounds (mesh-bounds vertices))
+         (min-y (nth 1 bounds))
+         (max-y (nth 4 bounds))
+         (span (max 0.0001 (- max-y min-y))))
+    (mesh-map-vertices mesh
+      (lambda (x y z u v)
+        (let* ((t (/ (- y min-y) span))
+               (factor (- 1.0 (* taper t)))
+               (radians (* twist t (/ mesh-pi 180.0)))
+               (c (cos radians))
+               (s (sin radians)))
+          (list (* (- (* x c) (* z s)) factor)
+                y
+                (* (+ (* x s) (* z c)) factor)
+                u v))))))
+
+; Symmetric sinusoidal displacement (bump/rock) in all axes.
+(define (mesh-displace mesh amount frequency)
+  (mesh-map-vertices mesh
+    (lambda (x y z u v)
+      (let ((scale (+ 1.0 (* amount
+                              (sin (* frequency x))
+                              (cos (* frequency z))
+                              (sin (+ (* frequency y) 1.3))))))
+        (list (* x scale) (* y scale) (* z scale) u v)))))
+
+; Copy a mesh count times, translating each copy by i*(dx dy dz).
+(define (mesh-array mesh count dx dy dz)
+  (if (<= count 0)
+      mesh
+      (letrec ((loop (lambda (i acc)
+                       (if (>= i count)
+                           acc
+                           (loop (+ i 1)
+                                 (mesh-merge acc
+                                   (mesh-translate mesh (* i dx) (* i dy) (* i dz))))))))
+        (loop 1 mesh))))
+
+; --- linear subdivision (one step, Catmull-Clark topology) -----------------
+
+(define (mesh-vertex-midpoint first second)
+  (mesh-vertex
+    (/ (+ (nth 0 first) (nth 0 second)) 2.0)
+    (/ (+ (nth 1 first) (nth 1 second)) 2.0)
+    (/ (+ (nth 2 first) (nth 2 second)) 2.0)
+    (/ (+ (nth 3 first) (nth 3 second)) 2.0)
+    (/ (+ (nth 4 first) (nth 4 second)) 2.0)))
+
+(define (mesh-face-center-vertex vertices face)
+  (letrec ((loop (lambda (indices sx sy sz su sv count)
+                   (if (null? indices)
+                       (mesh-vertex (/ sx count) (/ sy count) (/ sz count)
+                                    (/ su count) (/ sv count))
+                       (let ((v (nth (car indices) vertices)))
+                         (loop (cdr indices)
+                               (+ sx (nth 0 v)) (+ sy (nth 1 v)) (+ sz (nth 2 v))
+                               (+ su (nth 3 v)) (+ sv (nth 4 v))
+                               (+ count 1)))))))
+    (loop face 0 0 0 0 0 0)))
+
+(define (mesh-face-edge-pairs face)
+  (if (or (null? face) (null? (cdr face)))
+      nil
+      (letrec ((loop (lambda (rest first prev acc)
+                       (if (null? rest)
+                           (append (reverse acc) (list (list prev first)))
+                           (loop (cdr rest) first (car rest)
+                                 (cons (list prev (car rest)) acc))))))
+        (loop (cdr face) (car face) (car face) nil))))
+
+(define (mesh-edge-midpoint a b vertices count edges)
+  (let* ((key (if (< a b) (list a b) (list b a)))
+         (entry (assoc key edges)))
+    (if entry
+        (list vertices count edges (nth 1 entry))
+        (let ((mid (mesh-vertex-midpoint (nth a vertices) (nth b vertices))))
+          (list (append vertices (list mid))
+                (+ count 1)
+                (cons (list key count) edges)
+                count)))))
+
+; Process one face, threading (vertices count edges face-acc).
+(define (mesh-subdivide-face state face)
+  (let* ((vertices (nth 0 state))
+         (count (nth 1 state))
+         (edges (nth 2 state))
+         (faces (nth 3 state))
+         (center (mesh-face-center-vertex vertices face))
+         (center-index count)
+         (with-center (append vertices (list center)))
+         (pairs (mesh-face-edge-pairs face)))
+    (letrec ((mid-loop (lambda (ps verts vcount edge-list mids)
+                         (if (null? ps)
+                             (list verts vcount edge-list (reverse mids))
+                             (let* ((pair (car ps))
+                                    (a (nth 0 pair))
+                                    (b (nth 1 pair))
+                                    (result (mesh-edge-midpoint a b verts vcount edge-list)))
+                               (mid-loop (cdr ps)
+                                         (nth 0 result) (nth 1 result) (nth 2 result)
+                                         (cons (nth 3 result) mids)))))))
+      (let* ((mid-result (mid-loop pairs with-center (+ count 1) edges nil))
+             (verts2 (nth 0 mid-result))
+             (count2 (nth 1 mid-result))
+             (edges2 (nth 2 mid-result))
+             (mids (nth 3 mid-result))
+             (last-mid (letrec ((tail (lambda (xs)
+                                        (if (null? (cdr xs)) (car xs) (tail (cdr xs))))))
+                         (tail mids))))
+        (letrec ((fan (lambda (corners mid-list prev-mid acc)
+                        (if (null? corners)
+                            acc
+                            (let* ((c (car corners))
+                                   (m (car mid-list))
+                                   (quad (list c m center-index prev-mid)))
+                              (fan (cdr corners) (cdr mid-list) m (cons quad acc)))))))
+          (list verts2 count2 edges2
+                (fan face mids last-mid faces)))))))
+
+(define (mesh-subdivide mesh)
+  (letrec ((loop (lambda (fs state)
+                   (if (null? fs)
+                       state
+                       (loop (cdr fs) (mesh-subdivide-face state (car fs)))))))
+    (let* ((vertices (mesh-vertices mesh))
+           (count (length vertices))
+           (state (list vertices count nil nil))
+           (done (loop (mesh-faces mesh) state)))
+      (mesh-make (nth 0 done)
+                 (reverse (nth 3 done))))))
+
+; --- normals / triangulation ------------------------------------------------
+
+(define (mesh-newell-step nx ny nz a b)
+  (let ((ax (nth 0 a)) (ay (nth 1 a)) (az (nth 2 a))
+        (bx (nth 0 b)) (by (nth 1 b)) (bz (nth 2 b)))
+    (list (+ nx (* (- ay by) (+ az bz)))
+          (+ ny (* (- az bz) (+ ax bx)))
+          (+ nz (* (- ax bx) (+ ay by))))))
+
+(define (mesh-face-normal vertices face)
+  (if (or (null? face) (null? (cdr face)))
+      (list 0 1 0)
+      (let ((points (map (lambda (index) (nth index vertices)) face)))
+        (letrec ((loop (lambda (rest first prev n)
+                         (if (null? rest)
+                             (let ((closing (mesh-newell-step (nth 0 n) (nth 1 n) (nth 2 n)
+                                                              prev first)))
+                               closing)
+                             (let ((next (mesh-newell-step (nth 0 n) (nth 1 n) (nth 2 n)
+                                                           prev (car rest))))
+                               (loop (cdr rest) first (car rest) next))))))
+          (loop (cdr points) (car points) (car points) (list 0 0 0))))))
+
+(define (mesh-normalize n)
+  (let* ((x (nth 0 n))
+         (y (nth 1 n))
+         (z (nth 2 n))
+         (length (sqrt (+ (* x x) (* y y) (* z z)))))
+    (if (< length 0.0000001)
+        (list 0 1 0)
+        (list (/ x length) (/ y length) (/ z length)))))
+
+; Smooth vertex normals: accumulate each face normal in the engine's
+; string-keyed entity map (C hash table) so the BEAL loop only visits each
+; face corner once instead of scanning all faces per vertex.
+(define (mesh-normals mesh)
+  (let* ((vertices (mesh-vertices mesh))
+         (store (entity-create "meshgen-normal-store")))
+    (for-each
+      (lambda (face)
+        (let ((normal (mesh-face-normal vertices face)))
+          (for-each
+            (lambda (index)
+              (let* ((key (write-to-string index))
+                     (old (entity-get store key)))
+                (if old
+                    (entity-set store key
+                      (list (+ (nth 0 old) (nth 0 normal))
+                            (+ (nth 1 old) (nth 1 normal))
+                            (+ (nth 2 old) (nth 2 normal))))
+                    (entity-set store key
+                      (list (nth 0 normal) (nth 1 normal) (nth 2 normal))))))
+            face)))
+      (mesh-faces mesh))
+    (letrec ((loop (lambda (index acc)
+                     (if (< index 0)
+                         acc
+                         (let ((normal (entity-get store (write-to-string index))))
+                           (loop (- index 1)
+                                 (cons (mesh-normalize
+                                         (if normal normal (list 0 1 0)))
+                                       acc)))))))
+      (loop (- (length vertices) 1) nil))))
+
+(define (mesh-face-triangles face)
+  (if (< (length face) 3)
+      nil
+      (letrec ((fan (lambda (anchor rest acc)
+                      (if (or (null? rest) (null? (cdr rest)))
+                          (reverse acc)
+                          (fan anchor (cdr rest)
+                               (cons (list anchor (car rest) (car (cdr rest))) acc))))))
+        (fan (car face) (cdr face) nil))))
+
+(define (mesh-indices mesh)
+  (letrec ((triangles (lambda (faces acc)
+                        (if (null? faces)
+                            (reverse acc)
+                            (triangles (cdr faces)
+                                       (append (mesh-face-triangles (car faces)) acc)))))
+           (loop (lambda (tris acc)
+                   (if (null? tris)
+                       (reverse acc)
+                       (loop (cdr tris)
+                             (append (reverse (car tris)) acc))))))
+    (loop (triangles (mesh-faces mesh) nil) nil)))
+
+; --- float32 / GLB serialization -------------------------------------------
+
+(define (mesh-f32-bytes value)
+  (if (or (= value 0) (< (abs value) 0.00000000000000000000000000000000000001))
+      (if (< value 0)
+          (list 0 0 0 128)
+          (list 0 0 0 0))
+      (let* ((negative (< value 0))
+             (magnitude (abs value))
+             (normalized
+               (letrec ((loop (lambda (x e)
+                                (cond
+                                  ((>= x 2.0) (loop (/ x 2.0) (+ e 1)))
+                                  ((< x 1.0) (loop (* x 2.0) (- e 1)))
+                                  (else (list x e))))))
+                 (loop magnitude 0)))
+             (mantissa-real (* (- (nth 0 normalized) 1.0) 8388608.0))
+             (rounded (floor (+ mantissa-real 0.5)))
+             (mantissa (if (>= rounded 8388608.0) 0 rounded))
+             (exponent (+ (nth 1 normalized) 127 (if (>= rounded 8388608.0) 1 0))))
+        (if (> exponent 254)
+            (if negative (list 0 0 128 255) (list 0 0 128 127))
+            (if (< exponent 1)
+                (list 0 0 0 0)
+                (let ((bits (+ (if negative 2147483648 0)
+                               (bit-shl exponent 23)
+                               mantissa)))
+                  (list (bit-and bits 255)
+                        (bit-and (bit-shr bits 8) 255)
+                        (bit-and (bit-shr bits 16) 255)
+                        (bit-and (bit-shr bits 24) 255))))))))
+
+(define (mesh-reverse-group bytes acc)
+  (if (null? bytes)
+      acc
+      (mesh-reverse-group (cdr bytes)
+                          (cons (car bytes) acc))))
+
+; Returns reversed byte list (caller reverses once at the end).
+(define (mesh-f32-rev value acc)
+  (let* ((b (mesh-f32-bytes value))
+         (b0 (nth 0 b)) (b1 (nth 1 b)) (b2 (nth 2 b)) (b3 (nth 3 b)))
+    (cons b3 (cons b2 (cons b1 (cons b0 acc))))))
+
+(define (mesh-u32-rev value acc)
+  (let* ((b0 (bit-and value 255))
+         (b1 (bit-and (bit-shr value 8) 255))
+         (b2 (bit-and (bit-shr value 16) 255))
+         (b3 (bit-and (bit-shr value 24) 255)))
+    (cons b3 (cons b2 (cons b1 (cons b0 acc))))))
+
+(define (mesh-u16-rev value acc)
+  (let* ((b0 (bit-and value 255))
+         (b1 (bit-and (bit-shr value 8) 255)))
+    (cons b1 (cons b0 acc))))
+
+(define (mesh-float-bytes values)
+  (reverse (foldl (lambda (acc value) (mesh-f32-rev value acc)) nil values)))
+
+(define (mesh-u16-bytes values)
+  (reverse (foldl (lambda (acc value) (mesh-u16-rev value acc)) nil values)))
+
+(define (mesh-u32-bytes values)
+  (reverse (foldl (lambda (acc value) (mesh-u32-rev value acc)) nil values)))
+
+(define (mesh-flat-values groups)
+  (reverse (foldl (lambda (acc group) (append (reverse group) acc)) nil groups)))
+
+(define (mesh-pad-bytes bytes align pad-byte)
+  (let ((remainder (mod (length bytes) align)))
+    (if (= remainder 0)
+        bytes
+        (append bytes (map (lambda (i) pad-byte)
+                           (letrec ((loop (lambda (n acc)
+                                            (if (= n 0) acc
+                                                (loop (- n 1) (cons n acc))))))
+                             (loop (- align remainder) nil)))))))
+
+(define (mesh-join-parts parts)
+  (if (null? parts)
+      ""
+      (if (null? (cdr parts))
+          (car parts)
+          (string-append (car parts) (mesh-join-parts (cdr parts))))))
+
+(define (mesh-glb-json args)
+  (let* ((vertex-count (nth 0 args))
+         (index-count (nth 1 args))
+         (index-component (nth 2 args))
+         (pos-len (nth 3 args))
+         (nrm-len (nth 4 args))
+         (uv-len (nth 5 args))
+         (idx-len (nth 6 args))
+         (image-offset (nth 7 args))
+         (image-len (nth 8 args))
+         (bin-len (nth 9 args))
+         (has-texture (nth 10 args))
+         (min-x (nth 11 args))
+         (min-y (nth 12 args))
+         (min-z (nth 13 args))
+         (max-x (nth 14 args))
+         (max-y (nth 15 args))
+         (max-z (nth 16 args))
+         (pos-string (write-to-string pos-len))
+         (nrm-offset-string (write-to-string pos-len))
+         (uv-offset-string (write-to-string (+ pos-len nrm-len)))
+         (idx-offset-string (write-to-string (+ pos-len nrm-len uv-len)))
+         (vc (write-to-string vertex-count))
+         (ic (write-to-string index-count))
+         (min-string (mesh-join-parts
+                       (list (write-to-string min-x) ","
+                             (write-to-string min-y) ","
+                             (write-to-string min-z))))
+         (max-string (mesh-join-parts
+                       (list (write-to-string max-x) ","
+                             (write-to-string max-y) ","
+                             (write-to-string max-z)))))
+    (mesh-join-parts
+      (list
+        "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+        "\"nodes\":[{\"mesh\":0}],"
+        "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3"
+        (if has-texture ",\"material\":0" "")
+        ",\"mode\":4}]}],"
+        "\"buffers\":[{\"byteLength\":" (write-to-string bin-len) "}],"
+        "\"bufferViews\":["
+        "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":" pos-string ",\"target\":34962},"
+        "{\"buffer\":0,\"byteOffset\":" nrm-offset-string ",\"byteLength\":" (write-to-string nrm-len) ",\"target\":34962},"
+        "{\"buffer\":0,\"byteOffset\":" uv-offset-string ",\"byteLength\":" (write-to-string uv-len) ",\"target\":34962},"
+        "{\"buffer\":0,\"byteOffset\":" idx-offset-string ",\"byteLength\":" (write-to-string idx-len) ",\"target\":34963}"
+        (if has-texture
+            (mesh-join-parts
+              (list ",{\"buffer\":0,\"byteOffset\":" (write-to-string image-offset)
+                    ",\"byteLength\":" (write-to-string image-len) "}"))
+            "")
+        "],\"accessors\":["
+        "{\"bufferView\":0,\"componentType\":5126,\"count\":" vc
+        ",\"type\":\"VEC3\",\"min\":[" min-string "],\"max\":[" max-string "]},"
+        "{\"bufferView\":1,\"componentType\":5126,\"count\":" vc ",\"type\":\"VEC3\"},"
+        "{\"bufferView\":2,\"componentType\":5126,\"count\":" vc ",\"type\":\"VEC2\"},"
+        "{\"bufferView\":3,\"componentType\":" (write-to-string index-component)
+        ",\"count\":" ic ",\"type\":\"SCALAR\"}]"
+        (if has-texture
+            ",\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},\"metallicFactor\":0,\"roughnessFactor\":1}}],\"textures\":[{\"source\":0}],\"images\":[{\"bufferView\":4,\"mimeType\":\"image/png\"}]"
+            "")
+        "}"))))
+
+(define (mesh-bounds vertices)
+  ; bounds list (min-x min-y min-z max-x max-y max-z)
+  (if (null? vertices)
+      (list 0 0 0 0 0 0)
+      (let* ((first (car vertices))
+             (start (list (nth 0 first) (nth 1 first) (nth 2 first)
+                          (nth 0 first) (nth 1 first) (nth 2 first))))
+        (foldl (lambda (b v)
+                 (let ((x (nth 0 v)) (y (nth 1 v)) (z (nth 2 v)))
+                   (list (min (nth 0 b) x) (min (nth 1 b) y) (min (nth 2 b) z)
+                         (max (nth 3 b) x) (max (nth 4 b) y) (max (nth 5 b) z))))
+               start
+               (cdr vertices)))))
+
+; Serialize a mesh to .glb bytes. png-bytes is optional; when present it is
+; embedded as the baseColorTexture of a default material.
+(define (mesh-glb-bytes mesh &optional png-bytes)
+  (let* ((vertices (mesh-vertices mesh))
+         (faces (mesh-faces mesh))
+         (vertex-count (length vertices))
+         (normals (mesh-normals mesh))
+         (indices (mesh-indices mesh))
+         (index-count (length indices))
+         (max-index (if (null? indices) 0
+                        (foldl (lambda (acc i) (max acc i)) 0 indices)))
+         (index-component (if (<= max-index 65535) 5123 5125))
+         (positions-flat (mesh-flat-values
+                           (map (lambda (v) (list (nth 0 v) (nth 1 v) (nth 2 v)))
+                                vertices)))
+         (normals-flat (mesh-flat-values
+                         (map (lambda (n) (list (nth 0 n) (nth 1 n) (nth 2 n)))
+                              normals)))
+         (uvs-flat (mesh-flat-values
+                     (map (lambda (v) (list (nth 3 v) (nth 4 v))) vertices)))
+         (pos-bytes (mesh-float-bytes positions-flat))
+         (nrm-bytes (mesh-float-bytes normals-flat))
+         (uv-bytes (mesh-float-bytes uvs-flat))
+         (idx-bytes (if (= index-component 5123)
+                        (mesh-u16-bytes indices)
+                        (mesh-u32-bytes indices)))
+         (pos-len (length pos-bytes))
+         (nrm-len (length nrm-bytes))
+         (uv-len (length uv-bytes))
+         (idx-len (length idx-bytes))
+         (idx-padded (mesh-pad-bytes idx-bytes 4 0))
+         (has-texture (and png-bytes (> (length png-bytes) 0)))
+         (image-bytes (if has-texture png-bytes nil))
+         (padded-image (if has-texture (mesh-pad-bytes image-bytes 4 0) nil))
+         (image-offset (+ pos-len nrm-len uv-len (length idx-padded)))
+         (bin-bytes (append pos-bytes nrm-bytes uv-bytes idx-padded
+                            (if has-texture padded-image nil)))
+         (bounds (mesh-bounds vertices))
+         (json-text (mesh-glb-json
+                      (list vertex-count index-count index-component
+                            pos-len nrm-len uv-len idx-len
+                            image-offset (length image-bytes)
+                            (length bin-bytes) has-texture
+                            (nth 0 bounds) (nth 1 bounds) (nth 2 bounds)
+                            (nth 3 bounds) (nth 4 bounds) (nth 5 bounds))))
+         (json-bytes (png-ascii-bytes json-text))
+         (json-padded (mesh-pad-bytes json-bytes 4 32))
+         (bin-padded (mesh-pad-bytes bin-bytes 4 0))
+         (total-length (+ 12 8 (length json-padded) 8 (length bin-padded))))
+    (unless (and (> vertex-count 0) (> index-count 0))
+      (error "mesh-glb-bytes: mesh has no vertices or faces"))
+    (unless (= (mod index-count 3) 0)
+      (error "mesh-glb-bytes: triangulated index count is not a multiple of 3"))
+    (append (list 103 108 84 70)              ; "glTF"
+            (png-u32-le 2)
+            (png-u32-le total-length)
+            (png-u32-le (length json-padded))
+            (list 74 83 79 78)                ; "JSON"
+            json-padded
+            (png-u32-le (length bin-padded))
+            (list 66 73 78 0)                 ; "BIN\0"
+            bin-padded)))
+
+(define (mesh-write-glb path mesh &optional png-bytes)
+  (file-write-bytes path (mesh-glb-bytes mesh png-bytes)))

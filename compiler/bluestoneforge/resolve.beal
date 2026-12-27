@@ -1,0 +1,223 @@
+; BEAL compiler bsfrg binding resolver.
+;
+; Runs on the core AST produced by compiler/bluestoneforge/core.beal and resolves variable
+; references to lexical addresses, global slots, or external/runtime names.
+;
+; Resolved data annotations:
+;   var         (local name depth index) | (global name index) | (external name)
+;   set!        (binding-descriptor value-ast)
+;   define      (global-index name expression-ast)
+;   define-persistent (global-index name expression-ast)
+;   lambda      (params body-ast)  ; params remain names in positional order
+;   other kinds unchanged.
+
+(define (bsfrg-resolve-fail message source file)
+  (throw 'bsfrg-resolve-error
+         (list message
+               (bsfrg-ast-line source)
+               (bsfrg-ast-column source)
+               (bsfrg-ast-start source)
+               file)))
+
+(define (bsfrg-resolve-global-find name globals)
+  (if (null? globals)
+      nil
+      (if (equal? name (nth 0 (car globals)))
+          (car globals)
+          (bsfrg-resolve-global-find name (cdr globals)))))
+
+(define (bsfrg-resolve-collect-globals asts file globals index)
+  (if (null? asts)
+      globals
+      (let ((ast (car asts)))
+        (let ((kind (bsfrg-ast-kind ast)))
+          (if (or (equal? kind 'define)
+                  (equal? kind 'define-persistent))
+              (let* ((data (bsfrg-ast-data ast))
+                     (name (nth 0 data)))
+                (if (not (null? (bsfrg-resolve-global-find name globals)))
+                    (bsfrg-resolve-fail
+                      (string-append "duplicate global: "
+                                     (write-to-string name))
+                      ast file)
+                    (bsfrg-resolve-collect-globals
+                      (cdr asts) file
+                      (append globals (list (list name index)))
+                      (+ index 1))))
+              (bsfrg-resolve-collect-globals (cdr asts) file globals index))))))
+
+(define (bsfrg-resolve-name-index name names index)
+  (cond
+    ((null? names) #f)
+    ((equal? name (car names)) index)
+    (else (bsfrg-resolve-name-index name (cdr names) (+ index 1)))))
+
+(define (bsfrg-resolve-local-lookup name frames depth)
+  (if (null? frames)
+      #f
+      (let ((index (bsfrg-resolve-name-index name (car frames) 0)))
+        (if index
+            (list 'local name depth index)
+            (bsfrg-resolve-local-lookup name (cdr frames) (+ depth 1))))))
+
+(define (bsfrg-resolve-lookup name frames globals)
+  (let ((local (bsfrg-resolve-local-lookup name frames 0)))
+    (if local
+        local
+        (let ((global (bsfrg-resolve-global-find name globals)))
+          (if (not (null? global))
+              (list 'global name (nth 1 global))
+              (list 'external name))))))
+
+(define (bsfrg-resolve-expr-list-loop asts frames globals file acc)
+  (if (null? asts)
+      (reverse acc)
+      (bsfrg-resolve-expr-list-loop (cdr asts) frames globals file
+        (cons (bsfrg-resolve-expr (car asts) frames globals file) acc))))
+
+(define (bsfrg-resolve-expr-list asts frames globals file)
+  (bsfrg-resolve-expr-list-loop asts frames globals file nil))
+
+(define (bsfrg-resolve-binding-dump binding)
+  (cond
+    ((equal? (car binding) 'local)
+     (list 'local (nth 1 binding) (nth 2 binding) (nth 3 binding)))
+    ((equal? (car binding) 'global)
+     (list 'global (nth 1 binding) (nth 2 binding)))
+    (else (list 'external (nth 1 binding)))))
+
+(define (bsfrg-resolve-expr ast frames globals file)
+  (let ((kind (bsfrg-ast-kind ast))
+        (data (bsfrg-ast-data ast)))
+    (cond
+      ((or (equal? kind 'literal) (equal? kind 'quote))
+       ast)
+      ((equal? kind 'var)
+       (bsfrg-ast 'var (bsfrg-resolve-lookup data frames globals) ast))
+      ((equal? kind 'lambda)
+       (let* ((params (nth 0 data))
+              (body (nth 1 data))
+              (frames2 (cons params frames)))
+         (bsfrg-ast 'lambda
+                 (list params (bsfrg-resolve-expr body frames2 globals file))
+                 ast)))
+      ((equal? kind 'if)
+       (bsfrg-ast 'if
+               (list (bsfrg-resolve-expr (nth 0 data) frames globals file)
+                     (bsfrg-resolve-expr (nth 1 data) frames globals file)
+                     (bsfrg-resolve-expr (nth 2 data) frames globals file))
+               ast))
+      ((equal? kind 'begin)
+       (bsfrg-ast 'begin
+               (bsfrg-resolve-expr-list data frames globals file)
+               ast))
+      ((equal? kind 'set!)
+       (let* ((name (nth 0 data))
+              (value (nth 1 data))
+              (binding (bsfrg-resolve-lookup name frames globals)))
+         (if (equal? (car binding) 'external)
+             (bsfrg-resolve-fail
+               (string-append "set! on unbound variable: "
+                              (write-to-string name))
+               ast file)
+             (bsfrg-ast 'set!
+                     (list binding
+                           (bsfrg-resolve-expr value frames globals file))
+                     ast))))
+      ((equal? kind 'call)
+       (let* ((operator (bsfrg-resolve-expr (car data) frames globals file))
+              (args (bsfrg-resolve-expr-list (cdr data) frames globals file)))
+         (bsfrg-ast 'call (cons operator args) ast)))
+      ((or (equal? kind 'define) (equal? kind 'define-persistent))
+       (bsfrg-resolve-fail "define is only allowed at top level" ast file))
+      (else
+       (bsfrg-resolve-fail "unknown core AST kind" ast file)))))
+
+(define (bsfrg-resolve-top ast globals file)
+  (let ((kind (bsfrg-ast-kind ast))
+        (data (bsfrg-ast-data ast)))
+    (if (or (equal? kind 'define)
+            (equal? kind 'define-persistent))
+        (let* ((name (nth 0 data))
+               (expr (nth 1 data))
+               (global (bsfrg-resolve-global-find name globals)))
+          (if (null? global)
+              (bsfrg-resolve-fail "internal resolver error: missing global"
+                               ast file)
+              (bsfrg-ast kind
+                      (list (nth 1 global)
+                            name
+                            (bsfrg-resolve-expr expr nil globals file))
+                      ast)))
+        (bsfrg-resolve-expr ast nil globals file))))
+
+(define (bsfrg-resolve-program-loop asts globals file reversed)
+  (if (null? asts)
+      (reverse reversed)
+      (bsfrg-resolve-program-loop (cdr asts) globals file
+        (cons (bsfrg-resolve-top (car asts) globals file) reversed))))
+
+(define (bsfrg-resolve-program-list asts globals file)
+  (bsfrg-resolve-program-loop asts globals file nil))
+
+(define (bsfrg-resolve-program-result asts file)
+  (let ((caught
+          (catch-result 'bsfrg-resolve-error
+            (lambda ()
+              (let ((globals
+                      (bsfrg-resolve-collect-globals asts file nil 0)))
+                (bsfrg-resolve-program-list asts globals file))))))
+    (if (nth 0 caught)
+        (list #t (nth 1 caught))
+        (let ((info (nth 1 caught)))
+          (list #f
+                (nth 0 info)
+                "resolve"
+                (nth 4 info)
+                (nth 1 info)
+                (nth 2 info)
+                (nth 3 info))))))
+
+(define (bsfrg-resolve-program asts file)
+  (let ((result (bsfrg-resolve-program-result asts file)))
+    (if (nth 0 result)
+        (nth 1 result)
+        (error (nth 1 result)))))
+
+(define (bsfrg-resolve-dump-list asts)
+  (if (null? asts)
+      nil
+      (cons (bsfrg-resolve-dump (car asts))
+            (bsfrg-resolve-dump-list (cdr asts)))))
+
+(define (bsfrg-resolve-dump ast)
+  (let ((kind (bsfrg-ast-kind ast))
+        (data (bsfrg-ast-data ast)))
+    (cond
+      ((equal? kind 'literal) (list 'literal data))
+      ((equal? kind 'quote) (list 'quote data))
+      ((equal? kind 'var) (list 'var (bsfrg-resolve-binding-dump data)))
+      ((equal? kind 'define)
+       (list 'define (nth 0 data) (nth 1 data)
+             (bsfrg-resolve-dump (nth 2 data))))
+      ((equal? kind 'define-persistent)
+       (list 'define-persistent (nth 0 data) (nth 1 data)
+             (bsfrg-resolve-dump (nth 2 data))))
+      ((equal? kind 'lambda)
+       (list 'lambda (nth 0 data) (bsfrg-resolve-dump (nth 1 data))))
+      ((equal? kind 'if)
+       (list 'if
+             (bsfrg-resolve-dump (nth 0 data))
+             (bsfrg-resolve-dump (nth 1 data))
+             (bsfrg-resolve-dump (nth 2 data))))
+      ((equal? kind 'begin)
+       (cons 'begin (bsfrg-resolve-dump-list data)))
+      ((equal? kind 'set!)
+       (list 'set!
+             (bsfrg-resolve-binding-dump (nth 0 data))
+             (bsfrg-resolve-dump (nth 1 data))))
+      ((equal? kind 'call)
+       (cons 'call
+             (cons (bsfrg-resolve-dump (car data))
+                   (bsfrg-resolve-dump-list (cdr data)))))
+      (else (list 'unknown kind)))))

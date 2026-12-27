@@ -1,0 +1,200 @@
+; BEAL-owned built-in primitive mesh geometry for renderer3d.
+;
+; C keeps only the generic model/mesh backend. BEAL resolves primitive kinds
+; (including aliases), builds the cube/plane/pyramid/sphere geometry and caches
+; the created backend model ids.
+
+(define renderer3d-primitive-cache nil)
+(define renderer3d-pi 3.14159265358979323846)
+
+(define (renderer3d-vertex position normal uv)
+  (append (append position normal) uv))
+
+(define renderer3d-quad-uvs
+  (list (list 0 0) (list 1 0) (list 1 1) (list 0 1)))
+
+(define renderer3d-cube-faces
+  (list (list 0 0 1) (list 0 0 -1) (list 1 0 0)
+        (list -1 0 0) (list 0 1 0) (list 0 -1 0)))
+
+(define renderer3d-cube-corners
+  (list
+    (list (list -0.5 -0.5 0.5) (list 0.5 -0.5 0.5)
+          (list 0.5 0.5 0.5) (list -0.5 0.5 0.5))
+    (list (list 0.5 -0.5 -0.5) (list -0.5 -0.5 -0.5)
+          (list -0.5 0.5 -0.5) (list 0.5 0.5 -0.5))
+    (list (list 0.5 -0.5 0.5) (list 0.5 -0.5 -0.5)
+          (list 0.5 0.5 -0.5) (list 0.5 0.5 0.5))
+    (list (list -0.5 -0.5 -0.5) (list -0.5 -0.5 0.5)
+          (list -0.5 0.5 0.5) (list -0.5 0.5 -0.5))
+    (list (list -0.5 0.5 0.5) (list 0.5 0.5 0.5)
+          (list 0.5 0.5 -0.5) (list -0.5 0.5 -0.5))
+    (list (list -0.5 -0.5 -0.5) (list 0.5 -0.5 -0.5)
+          (list 0.5 -0.5 0.5) (list -0.5 -0.5 0.5))))
+
+(define (renderer3d-cube-loop face vertices indices)
+  (if (>= face 6)
+      (list vertices indices)
+      (let* ((corners (nth face renderer3d-cube-corners))
+             (normal (nth face renderer3d-cube-faces))
+             (v0 (renderer3d-vertex (nth 0 corners) normal
+                                    (nth 0 renderer3d-quad-uvs)))
+             (v1 (renderer3d-vertex (nth 1 corners) normal
+                                    (nth 1 renderer3d-quad-uvs)))
+             (v2 (renderer3d-vertex (nth 2 corners) normal
+                                    (nth 2 renderer3d-quad-uvs)))
+             (v3 (renderer3d-vertex (nth 3 corners) normal
+                                    (nth 3 renderer3d-quad-uvs)))
+             (face-vertices (append v0 (append v1 (append v2 v3))))
+             (base (* face 4))
+             (face-indices (list base (+ base 1) (+ base 2)
+                                 base (+ base 2) (+ base 3))))
+        (renderer3d-cube-loop (+ face 1)
+                              (append vertices face-vertices)
+                              (append indices face-indices)))))
+
+(define (renderer3d-cube-geometry)
+  (renderer3d-cube-loop 0 nil nil))
+
+(define (renderer3d-plane-geometry)
+  (list
+    (list -0.5 0 -0.5 0 1 0 0 0
+          0.5 0 -0.5 0 1 0 1 0
+          0.5 0 0.5 0 1 0 1 1
+          -0.5 0 0.5 0 1 0 0 1)
+    (list 0 1 2 0 2 3)))
+
+(define renderer3d-pyramid-apex (list 0 0.5 1))
+
+(define renderer3d-pyramid-base
+  (list (list -0.5 -0.5 0.5) (list 0.5 -0.5 0.5)
+        (list 0.5 -0.5 -0.5) (list -0.5 -0.5 -0.5)))
+
+(define (renderer3d-cross a b)
+  (list (- (* (nth 1 a) (nth 2 b)) (* (nth 2 a) (nth 1 b)))
+        (- (* (nth 2 a) (nth 0 b)) (* (nth 0 a) (nth 2 b)))
+        (- (* (nth 0 a) (nth 1 b)) (* (nth 1 a) (nth 0 b)))))
+
+(define (renderer3d-sub3 a b)
+  (list (- (nth 0 b) (nth 0 a))
+        (- (nth 1 b) (nth 1 a))
+        (- (nth 2 b) (nth 2 a))))
+
+(define (renderer3d-normalize v)
+  (let ((length (sqrt (+ (+ (* (nth 0 v) (nth 0 v))
+                              (* (nth 1 v) (nth 1 v)))
+                           (* (nth 2 v) (nth 2 v))))))
+    (if (> length 0.000000000001)
+        (list (/ (nth 0 v) length)
+              (/ (nth 1 v) length)
+              (/ (nth 2 v) length))
+        (list 0 0 1))))
+
+(define (renderer3d-pyramid-side-loop face vertices indices)
+  (if (>= face 4)
+      (list vertices indices)
+      (let* ((a (nth face renderer3d-pyramid-base))
+             (b (nth (if (= face 3) 0 (+ face 1)) renderer3d-pyramid-base))
+             (normal (renderer3d-normalize
+                       (renderer3d-cross (renderer3d-sub3 a b)
+                                         (renderer3d-sub3 a renderer3d-pyramid-apex))))
+             (base (* face 3))
+             (v0 (renderer3d-vertex a normal (list 0 1)))
+             (v1 (renderer3d-vertex renderer3d-pyramid-apex normal (list 0.5 0)))
+             (v2 (renderer3d-vertex b normal (list 1 1)))
+             (face-vertices (append v0 (append v1 v2)))
+             (face-indices (list base (+ base 1) (+ base 2))))
+        (renderer3d-pyramid-side-loop (+ face 1)
+          (append vertices face-vertices)
+          (append indices face-indices)))))
+
+(define (renderer3d-pyramid-base-loop k vertices)
+  (if (>= k 4)
+      vertices
+      (let ((uv (nth k renderer3d-quad-uvs))
+            (point (nth k renderer3d-pyramid-base)))
+        (renderer3d-pyramid-base-loop (+ k 1)
+          (append vertices (renderer3d-vertex point (list 0 -1 0) uv))))))
+
+(define (renderer3d-pyramid-geometry)
+  (let* ((sides (renderer3d-pyramid-side-loop 0 nil nil))
+         (vertices (renderer3d-pyramid-base-loop 0 (nth 0 sides)))
+         (indices (append (nth 1 sides) (list 12 14 13 12 15 14))))
+    (list vertices indices)))
+
+(define (renderer3d-sphere-vertex-loop stack slice vertices)
+  (if (> stack 12)
+      vertices
+      (if (> slice 16)
+          (renderer3d-sphere-vertex-loop (+ stack 1) 0 vertices)
+          (let* ((v (/ stack 12))
+                 (phi (* v renderer3d-pi))
+                 (u (/ slice 16))
+                 (theta (* (* u 2) renderer3d-pi))
+                 (sin-phi (sin phi))
+                 (x (* sin-phi (cos theta) 0.5))
+                 (y (* (cos phi) 0.5))
+                 (z (* sin-phi (sin theta) 0.5))
+                 (length (sqrt (+ (+ (* x x) (* y y)) (* z z))))
+                 (normal (if (> length 0.000000000001)
+                             (list (/ x length) (/ y length) (/ z length))
+                             (list 0 1 0)))
+                 (vertex (renderer3d-vertex (list x y z) normal
+                                            (list u (- 1 v)))))
+            (renderer3d-sphere-vertex-loop
+              stack (+ slice 1) (append vertices vertex))))))
+
+(define (renderer3d-sphere-index-loop stack slice indices)
+  (if (>= stack 12)
+      indices
+      (if (>= slice 16)
+          (renderer3d-sphere-index-loop (+ stack 1) 0 indices)
+          (let* ((a (+ (* stack 17) slice))
+                 (b (+ a 17))
+                 (face (list a b (+ a 1) (+ a 1) b (+ b 1))))
+            (renderer3d-sphere-index-loop
+              stack (+ slice 1) (append indices face))))))
+
+(define (renderer3d-sphere-geometry)
+  (list (renderer3d-sphere-vertex-loop 0 0 nil)
+        (renderer3d-sphere-index-loop 0 0 nil)))
+
+(define (renderer3d-primitive-kind kind)
+  (if (not (string? kind))
+      #f
+      (cond
+        ((or (equal? kind "cube") (equal? kind "box")) 'cube)
+        ((or (equal? kind "plane") (equal? kind "quad")) 'plane)
+        ((equal? kind "pyramid") 'pyramid)
+        ((equal? kind "sphere") 'sphere)
+        (else #f))))
+
+(define (renderer3d-primitive-cache-find key entries)
+  (if (null? entries)
+      #f
+      (if (equal? key (car (car entries)))
+          (cdr (car entries))
+          (renderer3d-primitive-cache-find key (cdr entries)))))
+
+(define (renderer3d-primitive-geometry key)
+  (cond
+    ((equal? key 'cube) (renderer3d-cube-geometry))
+    ((equal? key 'plane) (renderer3d-plane-geometry))
+    ((equal? key 'pyramid) (renderer3d-pyramid-geometry))
+    (else (renderer3d-sphere-geometry))))
+
+(define (renderer3d-primitive-model-id kind)
+  (let ((key (renderer3d-primitive-kind kind)))
+    (if (not key)
+        nil
+        (let ((cached (renderer3d-primitive-cache-find
+                        key renderer3d-primitive-cache)))
+          (if cached
+              (if (> cached 0) cached nil)
+              (let* ((geometry (renderer3d-primitive-geometry key))
+                     (id (renderer3d-create-mesh
+                           (nth 0 geometry) (nth 1 geometry))))
+                (set! renderer3d-primitive-cache
+                      (cons (cons key (if id id 0))
+                            renderer3d-primitive-cache))
+                (if id id nil)))))))

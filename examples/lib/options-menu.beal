@@ -1,0 +1,970 @@
+; Reusable options menu: Video, Audio and Controls pages.
+;
+; Settings are a BEAL alist saved as ("bfe-options-v1" settings) with
+; write-data / read-data-file. Video and audio apply immediately through the
+; renderer/sound bindings; Controls edits the global engine-keybindings rail
+; from examples/config/keybindings.beal and saves through engine-bindings-save.
+;
+; Host contract:
+;   (define menu (options-menu-create))          ; defaults paths
+;   (options-menu-open menu)                     ; loads + applies saved settings
+;   (if (options-menu-update menu) ...)          ; consumes input while open
+;   (if (options-menu-open? menu) (options-menu-render menu))
+;   (options-menu-close menu)
+;
+; Keyboard/mouse/controller navigation uses engine actions: menu-up/down,
+; menu-left/right, menu-confirm, menu-cancel, menu-prev-tab/next-tab.
+; Escape/menu-cancel closes the menu (or cancels a binding capture).
+
+(require "beal/prelude.beal")
+(require "beal/runtime/ui.beal")
+(require "examples/lib/text-ui.beal")
+(require "examples/lib/input.beal")
+(require "examples/lib/input-actions.beal")
+
+(define options-default-path (user-data-path "options.beal"))
+(define options-default-bindings-path (user-data-path "keybindings.beal"))
+
+(define options-tabs (list "Video" "Audio" "Controls" "Back"))
+(define options-window-modes
+  (list "windowed" "fullscreen" "borderless" "borderless-fullscreen"))
+(define options-window-mode-labels
+  (list "Windowed" "Fullscreen" "Borderless" "Borderless Fullscreen"))
+(define options-resolution-ladder
+  (list (list 1152 648) (list 1280 720) (list 1366 768)
+        (list 1600 900) (list 1920 1080) (list 2560 1440)))
+
+; ---------------------------------------------------------------------------
+; Settings model / persistence
+; ---------------------------------------------------------------------------
+
+(define (options-proper-list? value)
+  (cond
+    ((null? value) #t)
+    ((pair? value) (options-proper-list? (cdr value)))
+    (else #f)))
+
+(define (options-list-index items value)
+  (cond
+    ((null? items) nil)
+    ((equal? (car items) value) 0)
+    (else
+     (let ((rest (options-list-index (cdr items) value)))
+       (if (null? rest) nil (+ rest 1))))))
+
+(define (options-wrap-index index count)
+  (if (<= count 0)
+      0
+      (let ((m (mod index count)))
+        (if (< m 0) (+ m count) m))))
+
+(define options-settings-keys
+  (list "video-mode" "video-width" "video-height" "vsync"
+        "master-volume" "music-volume" "sfx-volume"))
+
+(define (options-known-key? key)
+  (if (options-list-index options-settings-keys key) #t #f))
+
+(define (options-valid-setting-value? key value)
+  (cond
+    ((equal? key "video-mode")
+     (if (and (string? value)
+              (options-list-index options-window-modes value))
+         #t
+         #f))
+    ((equal? key "video-width")
+     (and (integer? value) (>= value 320) (<= value 7680)))
+    ((equal? key "video-height")
+     (and (integer? value) (>= value 240) (<= value 4320)))
+    ((equal? key "vsync") (if (equal? value #t) #t (equal? value #f)))
+    ((or (equal? key "master-volume")
+         (equal? key "music-volume")
+         (equal? key "sfx-volume"))
+     (and (number? value) (>= value 0) (<= value 1)))
+    (else #f)))
+
+(define (options-default-settings)
+  (list (list "video-mode" "windowed")
+        (list "video-width" 1280)
+        (list "video-height" 720)
+        (list "vsync" #t)
+        (list "master-volume" 0.8)
+        (list "music-volume" 0.8)
+        (list "sfx-volume" 1.0)))
+
+(define (options-setting-find settings key)
+  (cond
+    ((null? settings) nil)
+    ((and (options-proper-list? (car settings))
+          (= (length (car settings)) 2)
+          (equal? key (car (car settings))))
+     (car settings))
+    (else (options-setting-find (cdr settings) key))))
+
+(define (options-setting-get settings key)
+  (let ((entry (options-setting-find settings key)))
+    (if entry (nth 1 entry) nil)))
+
+(define (options-setting-set settings key value)
+  (cond
+    ((null? settings) (list (list key value)))
+    ((equal? key (car (car settings)))
+     (cons (list key value) (cdr settings)))
+    (else (cons (car settings)
+                (options-setting-set (cdr settings) key value)))))
+
+(define (options-settings-valid? settings)
+  (if (not (options-proper-list? settings))
+      #f
+      (options-settings-valid-loop settings nil)))
+
+(define (options-settings-valid-loop settings seen)
+  (cond
+    ((null? settings) #t)
+    ((not (and (options-proper-list? (car settings))
+               (= (length (car settings)) 2)
+               (string? (nth 0 (car settings)))
+               (options-known-key? (nth 0 (car settings)))
+               (options-valid-setting-value? (nth 0 (car settings))
+                                             (nth 1 (car settings)))))
+     #f)
+    ((if (options-list-index seen (nth 0 (car settings))) #t #f) #f)
+    (else
+     (options-settings-valid-loop (cdr settings)
+       (cons (nth 0 (car settings)) seen)))))
+
+(define (options-merge-defaults defaults overrides)
+  (if (null? defaults)
+      nil
+      (let* ((entry (car defaults))
+             (key (nth 0 entry))
+             (override (options-setting-find overrides key)))
+        (cons (list key (if override (nth 1 override) (nth 1 entry)))
+              (options-merge-defaults (cdr defaults) overrides)))))
+
+(define (options-normalize settings)
+  (if (options-settings-valid? settings)
+      (options-merge-defaults (options-default-settings) settings)
+      nil))
+
+(define (options-save settings path)
+  (if (not (string? path))
+      (error "Options: save path must be a string")
+      nil)
+  (if (not (options-settings-valid? settings))
+      (error "Options: refusing to save invalid settings")
+      nil)
+  (file-write path (write-data (list "bfe-options-v1" settings))))
+
+(define (options-load path)
+  (if (or (not (string? path)) (not (file-exists? path)))
+      nil
+      (let ((data (read-data-file path)))
+        (if (and (options-proper-list? data)
+                 (= (length data) 2)
+                 (equal? (car data) "bfe-options-v1"))
+            (options-normalize (nth 1 data))
+            nil))))
+
+; ---------------------------------------------------------------------------
+; Platform application (safe when headless platform bindings are absent)
+; ---------------------------------------------------------------------------
+
+(define (options-safe-call name args)
+  (let ((result (try-eval (cons name args))))
+    (if (nth 0 result) (nth 1 result) nil)))
+
+(define (options-renderer-ready?)
+  (let ((result (try-eval '(renderer-size))))
+    (if (nth 0 result) #t #f)))
+
+(define (options-apply-video settings)
+  (let ((mode (options-setting-get settings "video-mode"))
+        (width (options-setting-get settings "video-width"))
+        (height (options-setting-get settings "video-height"))
+        (vsync (options-setting-get settings "vsync")))
+    (options-safe-call 'renderer-set-window-mode (list mode))
+    (if (or (equal? mode "windowed") (equal? mode "borderless"))
+        (begin
+          (options-safe-call 'renderer-set-size (list width height))
+          (options-safe-call 'renderer-center-window nil))
+        nil)
+    (options-safe-call 'renderer-set-vsync (list vsync))
+    #t))
+
+(define (options-apply-audio settings)
+  (options-safe-call 'sound-set-master-volume
+    (list (options-setting-get settings "master-volume")))
+  (options-safe-call 'sound-set-channel-volume
+    (list "music" (options-setting-get settings "music-volume")))
+  (options-safe-call 'sound-set-channel-volume
+    (list "sfx" (options-setting-get settings "sfx-volume")))
+  #t)
+
+(define (options-apply-all settings)
+  (begin
+    (options-apply-video settings)
+    (options-apply-audio settings)
+    #t))
+
+; Apply saved settings at engine startup if the file exists. Safe in headless
+; mode because platform calls are optional and guarded.
+(define (options-apply-startup &optional (path options-default-path))
+  (let ((settings (options-load path)))
+    (if settings
+        (begin (options-apply-all settings) #t)
+        #f)))
+
+; ---------------------------------------------------------------------------
+; Menu model
+; ---------------------------------------------------------------------------
+
+(define (options-menu-create &optional
+          (settings-path options-default-path)
+          (bindings-path options-default-bindings-path))
+  (let ((menu (entity-create "options-menu")))
+    (entity-set menu "open" #f)
+    (entity-set menu "page" 0)
+    (entity-set menu "settings" (options-default-settings))
+    (entity-set menu "settings-path" settings-path)
+    (entity-set menu "bindings-path" bindings-path)
+    (entity-set menu "video-selected" 0)
+    (entity-set menu "audio-selected" 0)
+    (entity-set menu "controls-action" 0)
+    (entity-set menu "controls-binding" 0)
+    (entity-set menu "capturing" #f)
+    (entity-set menu "status" "Left/Right changes values; Esc or Back closes.")
+    menu))
+
+(define (options-menu-open? menu)
+  (if (entity-get menu "open") #t #f))
+
+(define (options-menu-open menu)
+  (let ((loaded (options-load (entity-get menu "settings-path"))))
+    (if loaded (entity-set menu "settings" loaded) nil))
+  (if (file-exists? (entity-get menu "bindings-path"))
+      (engine-bindings-load (entity-get menu "bindings-path"))
+      nil)
+  (entity-set menu "open" #t)
+  (entity-set menu "page" 0)
+  (entity-set menu "capturing" #f)
+  (entity-set menu "controls-binding" 0)
+  (entity-set menu "status" "Left/Right changes values; Esc or Back closes.")
+  (options-apply-all (entity-get menu "settings"))
+  menu)
+
+(define (options-menu-close menu)
+  (entity-set menu "open" #f)
+  (entity-set menu "capturing" #f)
+  #t)
+
+(define (options-menu-settings menu)
+  (entity-get menu "settings"))
+
+(define (options-menu-status menu)
+  (entity-get menu "status"))
+
+(define (options-menu-change-setting menu key value)
+  (entity-set menu "settings"
+    (options-setting-set (entity-get menu "settings") key value))
+  (options-save (entity-get menu "settings")
+                (entity-get menu "settings-path")))
+
+; ---------------------------------------------------------------------------
+; Video model
+; ---------------------------------------------------------------------------
+
+(define (options-size-equal? first second)
+  (and (= (nth 0 first) (nth 0 second))
+       (= (nth 1 first) (nth 1 second))))
+
+(define (options-size-in? sizes size)
+  (cond
+    ((null? sizes) #f)
+    ((options-size-equal? (car sizes) size) #t)
+    (else (options-size-in? (cdr sizes) size))))
+
+(define (options-size-label size)
+  (string-append (write-to-string (nth 0 size)) " x "
+                 (write-to-string (nth 1 size))))
+
+(define (options-display-max-size)
+  (let ((rect (options-safe-call 'renderer-display-usable-rect nil)))
+    (if rect
+        (list (nth 2 rect) (nth 3 rect))
+        (list 0 0))))
+
+(define (options-sizes-for-screen max-width max-height current)
+  (let ((fits (if (and (> max-width 0) (> max-height 0))
+                  (filter
+                    (lambda (size)
+                      (and (<= (nth 0 size) max-width)
+                           (<= (nth 1 size) max-height)))
+                    options-resolution-ladder)
+                  options-resolution-ladder)))
+    (let ((with-current (if (options-size-in? fits current)
+                            fits
+                            (append fits (list current)))))
+      (if (null? with-current)
+          (list (list 1280 720))
+          with-current))))
+
+(define (options-available-sizes menu)
+  (let ((max-size (options-display-max-size))
+        (settings (entity-get menu "settings")))
+    (options-sizes-for-screen
+      (nth 0 max-size) (nth 1 max-size)
+      (list (options-setting-get settings "video-width")
+            (options-setting-get settings "video-height")))))
+
+(define (options-mode-label mode)
+  (let ((index (options-list-index options-window-modes mode)))
+    (if index (nth index options-window-mode-labels) "Windowed")))
+
+(define (options-cycle-video-mode menu direction)
+  (let* ((settings (entity-get menu "settings"))
+         (current (options-setting-get settings "video-mode"))
+         (index (options-list-index options-window-modes current))
+         (base (if index index 0))
+         (next (options-wrap-index (+ base direction)
+                                   (length options-window-modes)))
+         (value (nth next options-window-modes)))
+    (options-menu-change-setting menu "video-mode" value)
+    (options-apply-video (entity-get menu "settings"))
+    (entity-set menu "status"
+      (string-append "Window mode: " (options-mode-label value)))
+    #t))
+
+(define (options-size-index sizes current index)
+  (cond
+    ((null? sizes) 0)
+    ((options-size-equal? (car sizes) current) index)
+    (else (options-size-index (cdr sizes) current (+ index 1)))))
+
+(define (options-cycle-resolution menu direction)
+  (let* ((settings (entity-get menu "settings"))
+         (sizes (options-available-sizes menu))
+         (current (list (options-setting-get settings "video-width")
+                        (options-setting-get settings "video-height")))
+         (index (options-size-index sizes current 0))
+         (next (options-wrap-index (+ index direction) (length sizes)))
+         (size (nth next sizes)))
+    (options-menu-change-setting menu "video-width" (nth 0 size))
+    (options-menu-change-setting menu "video-height" (nth 1 size))
+    (options-apply-video (entity-get menu "settings"))
+    (entity-set menu "status"
+      (string-append "Resolution: " (options-size-label size)))
+    #t))
+
+(define (options-toggle-vsync menu)
+  (let ((next (not (options-setting-get (entity-get menu "settings") "vsync"))))
+    (options-menu-change-setting menu "vsync" next)
+    (options-apply-video (entity-get menu "settings"))
+    (entity-set menu "status" (string-append "VSync: " (if next "On" "Off")))
+    #t))
+
+(define (options-video-activate menu row direction)
+  (cond
+    ((= row 0) (options-cycle-video-mode menu direction))
+    ((= row 1) (options-cycle-resolution menu direction))
+    ((= row 2) (if (= direction 0)
+                   (options-toggle-vsync menu)
+                   (options-toggle-vsync menu)))
+    (else #f)))
+
+; ---------------------------------------------------------------------------
+; Audio model
+; ---------------------------------------------------------------------------
+
+(define options-audio-rows
+  (list (list "Master" "master-volume")
+        (list "Music" "music-volume")
+        (list "SFX" "sfx-volume")))
+
+(define (options-audio-key row)
+  (nth 1 (nth row options-audio-rows)))
+
+(define (options-audio-label row)
+  (nth 0 (nth row options-audio-rows)))
+
+(define (options-volume-percent value)
+  (floor (+ 0.5 (* 100 value))))
+
+(define (options-adjust-volume menu row direction)
+  (let* ((key (options-audio-key row))
+         (current (options-setting-get (entity-get menu "settings") key))
+         (next (clamp (+ current (* direction 0.05)) 0 1)))
+    (options-menu-change-setting menu key next)
+    (options-apply-audio (entity-get menu "settings"))
+    (entity-set menu "status"
+      (string-append (options-audio-label row) ": "
+                     (write-to-string (options-volume-percent next)) "%"))
+    #t))
+
+; ---------------------------------------------------------------------------
+; Controls model
+; ---------------------------------------------------------------------------
+
+(define (options-controls-actions)
+  (ia-action-names engine-keybindings))
+
+(define (options-controls-action-name menu)
+  (let ((names (options-controls-actions))
+        (index (entity-get menu "controls-action")))
+    (if (null? names)
+        nil
+        (nth (options-wrap-index index (length names)) names))))
+
+(define (options-controls-clamp-binding menu)
+  (let* ((name (options-controls-action-name menu))
+         (count (if name (length (engine-action-bindings name)) 0))
+         (current (entity-get menu "controls-binding")))
+    (entity-set menu "controls-binding"
+      (if (<= count 0) 0 (min current count)))
+    (entity-get menu "controls-binding")))
+
+(define (options-controls-move menu direction)
+  (let* ((count (length (options-controls-actions)))
+         (next (ui-menu-move (entity-get menu "controls-action")
+                             count direction)))
+    (entity-set menu "controls-action" next)
+    (entity-set menu "controls-binding" 0)
+    (options-controls-clamp-binding menu)
+    (entity-set menu "status"
+      (string-append "Action: " (options-controls-action-name menu)))
+    #t))
+
+(define (options-controls-move-binding menu direction)
+  (let* ((name (options-controls-action-name menu))
+         (count (if name (length (engine-action-bindings name)) 0))
+         (slots (+ count 1)))
+    (let ((next (options-wrap-index
+                  (+ (entity-get menu "controls-binding") direction) slots)))
+      (entity-set menu "controls-binding" next)
+      (options-controls-clamp-binding menu)
+      (entity-set menu "status"
+        (if (= next count)
+            "New binding slot: Enter captures a binding"
+            (string-append "Binding " (write-to-string (+ next 1)) " of "
+                           (write-to-string count))))
+      #t)))
+
+(define (options-controls-start-capture menu)
+  (entity-set menu "capturing" #t)
+  (entity-set menu "status"
+    "Press a key, mouse button, gamepad button or stick direction (Esc cancels)")
+  #t)
+
+(define (options-controls-delete-binding menu)
+  (let* ((name (options-controls-action-name menu)))
+    (if name
+        (let* ((descriptors (engine-action-bindings name))
+               (index (options-controls-clamp-binding menu)))
+          (if (or (null? descriptors) (>= index (length descriptors)))
+              (begin (entity-set menu "status" "No binding to delete.") #t)
+              (begin
+                (engine-action-set-bindings name
+                  (ia-descriptors-remove descriptors index))
+                (engine-bindings-save (entity-get menu "bindings-path"))
+                (options-controls-clamp-binding menu)
+                (entity-set menu "status"
+                  (string-append "Cleared a binding for " name))
+                #t)))
+        #t)))
+
+(define (options-controls-reset menu)
+  (engine-bindings-reset)
+  (engine-bindings-save (entity-get menu "bindings-path"))
+  (entity-set menu "controls-action" 0)
+  (entity-set menu "controls-binding" 0)
+  (entity-set menu "status" "Bindings reset to defaults")
+  #t)
+
+(define (options-controls-apply-capture menu descriptor)
+  (let* ((name (options-controls-action-name menu))
+         (conflict (engine-bindings-conflict name descriptor)))
+    (cond
+      ((null? name)
+       (entity-set menu "capturing" #f)
+       (entity-set menu "status" "No action selected")
+       #t)
+      (conflict
+       (entity-set menu "capturing" #f)
+       (entity-set menu "status"
+         (string-append "In use by " conflict "; binding unchanged"))
+       #t)
+      (else
+       (let* ((bindings (engine-action-bindings name))
+              (index (options-controls-clamp-binding menu))
+              (next (ia-descriptors-set bindings index descriptor)))
+         (engine-action-set-bindings name next)
+         (engine-bindings-save (entity-get menu "bindings-path"))
+         (entity-set menu "capturing" #f)
+         (entity-set menu "status"
+           (string-append "Bound " name " to "
+                          (ia-describe-binding descriptor)))
+         #t)))))
+
+(define (options-capture-key-from code max-code)
+  (cond
+    ((> code max-code) #f)
+    ((key-pressed? code) (ia-key code))
+    (else (options-capture-key-from (+ code 1) max-code))))
+
+(define (options-capture-mouse-from button)
+  (cond
+    ((>= button 3) #f)
+    ((mouse-button-pressed? button) (ia-mouse button))
+    (else (options-capture-mouse-from (+ button 1)))))
+
+(define (options-capture-gamepad-button-loop pad button)
+  (cond
+    ((>= pad 4) #f)
+    ((not (gamepad-connected? pad))
+     (options-capture-gamepad-button-loop (+ pad 1) 0))
+    ((>= button 14)
+     (options-capture-gamepad-button-loop (+ pad 1) 0))
+    ((gamepad-button-pressed? pad button)
+     (ia-gamepad button))
+    (else
+     (options-capture-gamepad-button-loop pad (+ button 1)))))
+
+(define (options-capture-gamepad-axis-loop pad axis direction)
+  (cond
+    ((>= pad 4) #f)
+    ((not (gamepad-connected? pad))
+     (options-capture-gamepad-axis-loop (+ pad 1) 0 1))
+    ((>= axis 6) #f)
+    ((> direction 1)
+     (options-capture-gamepad-axis-loop pad (+ axis 1) 1))
+    ((gamepad-axis-pressed? pad axis direction 0.45)
+     (ia-axis axis direction 0.4))
+    ((< direction 0)
+     (options-capture-gamepad-axis-loop pad axis 2))
+    (else
+     (options-capture-gamepad-axis-loop pad axis -1))))
+
+(define (options-capture-descriptor)
+  (cond
+    ((key-pressed? KEY-ESCAPE) "cancel")
+    (else
+     (let ((key (options-capture-key-from 1 62)))
+       (if key
+           key
+           (let ((mouse (options-capture-mouse-from 0)))
+             (if mouse
+                 mouse
+                 (let ((button (options-capture-gamepad-button-loop 0 0)))
+                   (if button
+                       button
+                       (options-capture-gamepad-axis-loop 0 0 1))))))))))
+
+(define (options-handle-capture menu)
+  (let ((descriptor (options-capture-descriptor)))
+    (if (not descriptor)
+        #t
+        (if (equal? descriptor "cancel")
+            (begin
+              (entity-set menu "capturing" #f)
+              (entity-set menu "status" "Binding capture cancelled")
+              #t)
+            (options-controls-apply-capture menu descriptor)))))
+
+; ---------------------------------------------------------------------------
+; Layout / rendering
+; ---------------------------------------------------------------------------
+
+(define options-panel-width 760)
+(define options-panel-height 560)
+(define options-row-height 34)
+
+(define (options-panel-rect)
+  (let ((screen (renderer-size)))
+    (list (floor (/ (- (nth 0 screen) options-panel-width) 2))
+          (floor (/ (- (nth 1 screen) options-panel-height) 2))
+          options-panel-width options-panel-height)))
+
+(define (options-tab-rect x y index)
+  (list (+ x 24 (* index 128)) (+ y 58) 120 32))
+
+(define (options-tab-at mx my x y)
+  (options-tab-at-loop mx my x y 0))
+
+(define (options-tab-at-loop mx my x y index)
+  (if (>= index (length options-tabs))
+      nil
+      (let ((rect (options-tab-rect x y index)))
+        (if (ui-hit? (nth 0 rect) (nth 1 rect) (nth 2 rect) (nth 3 rect) mx my)
+            index
+            (options-tab-at-loop mx my x y (+ index 1))))))
+
+(define (options-row-rect x y index)
+  (list (+ x 32) (+ y 126 (* index options-row-height))
+        (- options-panel-width 64) options-row-height))
+
+(define (options-row-at mx my x y count)
+  (options-row-at-loop mx my x y 0 count))
+
+(define (options-row-at-loop mx my x y index count)
+  (if (>= index count)
+      nil
+      (let ((rect (options-row-rect x y index)))
+        (if (ui-hit? (nth 0 rect) (nth 1 rect) (nth 2 rect) (nth 3 rect) mx my)
+            index
+            (options-row-at-loop mx my x y (+ index 1) count)))))
+
+(define (options-draw-row x y index selected label value)
+  (let ((rect (options-row-rect x y index)))
+    (if selected
+        (renderer-draw-rect (nth 0 rect) (nth 1 rect) (nth 2 rect) (nth 3 rect)
+                            76 94 124 255 1)
+        nil)
+    (ui-draw-label (+ (nth 0 rect) 12) (nth 1 rect) label 240 34 "left" 1 #f)
+    (ui-draw-label (+ (nth 0 rect) 260) (nth 1 rect) value
+                   (- (nth 2 rect) 330) 34 "left" 1 #f)
+    (ui-draw-label (- (+ (nth 0 rect) (nth 2 rect)) 60)
+                   (nth 1 rect) "< >" 60 34 "right" 1 #f)))
+
+(define (options-slider-track-rect x y index)
+  (list (+ x 280) (+ y 126 (* index 64) 10) 360 16))
+
+(define (options-draw-audio-row menu x y index selected)
+  (let* ((rect (list (+ x 32) (+ y 126 (* index 64)) (- options-panel-width 64) 44))
+         (value (options-setting-get (entity-get menu "settings")
+                                     (options-audio-key index)))
+         (track (options-slider-track-rect x y index))
+         (ratio value)
+         (knob-x (+ (nth 0 track) (* (nth 2 track) ratio))))
+    (if selected
+        (renderer-draw-rect (nth 0 rect) (nth 1 rect) (nth 2 rect) (nth 3 rect)
+                            76 94 124 255 1)
+        nil)
+    (ui-draw-label (+ x 44) (+ y 126 (* index 64) 5)
+                   (options-audio-label index) 220 34 "left" 1 #f)
+    (renderer-draw-rect (nth 0 track) (+ (nth 1 track) 5) (nth 2 track) 6
+                        80 88 104 255 1)
+    (renderer-draw-rect (nth 0 track) (+ (nth 1 track) 5)
+                        (* (nth 2 track) ratio) 6
+                        235 170 80 255 1)
+    (renderer-draw-rect (- knob-x 7) (+ (nth 1 track) 1) 14 14
+                        (if selected 255 210) (if selected 200 190)
+                        (if selected 90 160) 255 1)
+    (ui-draw-label (+ (nth 0 track) (nth 2 track) 16)
+                   (+ y 126 (* index 64) 5)
+                   (string-append
+                     (write-to-string (options-volume-percent value)) "%")
+                   80 34 "left" 1 #f)
+    (ui-draw-label (- (+ x options-panel-width) 90)
+                   (+ y 126 (* index 64) 5) "L/R" 60 34 "right" 1 #f)))
+
+(define (options-draw-tabs menu page x y)
+  (options-draw-tabs-loop page x y 0))
+
+(define (options-draw-tabs-loop page x y index)
+  (if (>= index (length options-tabs))
+      nil
+      (let ((rect (options-tab-rect x y index))
+            (active (= index page)))
+        (renderer-draw-rect (nth 0 rect) (nth 1 rect) (nth 2 rect) (nth 3 rect)
+                            (if active 90 40) (if active 110 46)
+                            (if active 150 60) 255 1)
+        (if active
+            (renderer-draw-rect (nth 0 rect) (+ (nth 1 rect) (nth 3 rect) -3)
+                                (nth 2 rect) 3 235 170 80 255 1)
+            nil)
+        (ui-draw-label (nth 0 rect) (nth 1 rect) (nth index options-tabs)
+                       (nth 2 rect) 32 "center" 1 #f)
+        (options-draw-tabs-loop page x y (+ index 1)))))
+
+(define (options-render-video menu x y)
+  (let* ((settings (entity-get menu "settings"))
+         (selected (entity-get menu "video-selected"))
+         (mode (options-setting-get settings "video-mode"))
+         (sizes (options-available-sizes menu))
+         (size (list (options-setting-get settings "video-width")
+                     (options-setting-get settings "video-height")))
+         (vsync (options-setting-get settings "vsync")))
+    (options-draw-row x y 0 (= selected 0) "Window mode" (options-mode-label mode))
+    (options-draw-row x y 1 (= selected 1) "Resolution" (options-size-label size))
+    (options-draw-row x y 2 (= selected 2) "VSync" (if vsync "On" "Off"))
+    (ui-draw-label (+ x 32) (+ y 248)
+      (string-append "Available sizes for this display: "
+                     (write-to-string (length sizes)))
+      680 24 "left" 1 #f)))
+
+(define (options-render-audio menu x y)
+  (let ((selected (entity-get menu "audio-selected")))
+    (options-draw-audio-row menu x y 0 (= selected 0))
+    (options-draw-audio-row menu x y 1 (= selected 1))
+    (options-draw-audio-row menu x y 2 (= selected 2))))
+
+(define (options-render-controls menu x y)
+  (let* ((actions (options-controls-actions))
+         (selected (entity-get menu "controls-action"))
+         (bind-index (entity-get menu "controls-binding")))
+    (options-render-controls-loop menu actions y selected bind-index 0)
+    (let* ((action-name (options-controls-action-name menu))
+           (descriptor-count (if action-name
+                                 (length (engine-action-bindings action-name))
+                                 0)))
+      (ui-draw-label (+ x 32) (+ y 474)
+        (string-append "Selected binding "
+                       (if (>= bind-index descriptor-count)
+                           "new"
+                           (write-to-string (+ 1 bind-index)))
+                       "   Left/Right chooses, Enter rebinds, Delete clears, R resets")
+        700 24 "left" 1 #f))))
+
+(define (options-render-controls-loop menu actions y selected bind-index index)
+  (if (null? actions)
+      nil
+      (let* ((name (car actions))
+             (rect (list (+ 32 (nth 0 (options-panel-rect)))
+                         (+ y 112 (* index 30))
+                         (- options-panel-width 64) 30))
+             (descriptors (engine-action-bindings name))
+             (label (ia-describe-bindings descriptors))
+             (chosen? (= index selected)))
+        (if chosen?
+            (renderer-draw-rect (nth 0 rect) (nth 1 rect) (nth 2 rect) (nth 3 rect)
+                                76 94 124 255 1)
+            nil)
+        (ui-draw-label (+ (nth 0 rect) 10) (nth 1 rect) name 190 30 "left" 1 #f)
+        (ui-draw-label (+ (nth 0 rect) 200) (nth 1 rect)
+          (if (and chosen?
+                   (>= bind-index 0)
+                   (< bind-index (length descriptors)))
+              (string-append (ia-describe-binding (nth bind-index descriptors))
+                             "    | " label)
+              (if chosen? (string-append "New binding    | " label) label))
+          (- (nth 2 rect) 210) 30 "left" 1 #f)
+        (options-render-controls-loop menu (cdr actions) y selected
+                                      bind-index (+ index 1)))))
+
+(define (options-menu-render menu)
+  (if (not (options-menu-open? menu))
+      nil
+      (let* ((panel (options-panel-rect))
+             (x (nth 0 panel))
+             (y (nth 1 panel))
+             (w (nth 2 panel))
+             (h (nth 3 panel))
+             (page (entity-get menu "page"))
+             (capturing (entity-get menu "capturing")))
+        (renderer-draw-rect x y w h 24 27 35 255 1)
+        (renderer-draw-rect (+ x 2) (+ y 2) (- w 4) (- h 4) 60 70 92 255 0)
+        (ui-draw-label (+ x 24) (+ y 14) "Options" 300 32 "left" 1 #f)
+        (options-draw-tabs menu page x y)
+        (cond
+          ((= page 0) (options-render-video menu x y))
+          ((= page 1) (options-render-audio menu x y))
+          ((= page 2) (options-render-controls menu x y))
+          (else
+           (ui-draw-label (+ x 32) (+ y 140)
+             "Press Enter to close Options."
+             680 32 "left" 1 #f)))
+        (renderer-draw-rect (+ x 24) (- (+ y h) 72) (- w 48) 1
+                            60 70 92 255 1)
+        (ui-draw-label (+ x 24) (- (+ y h) 64)
+          (entity-get menu "status") (- w 48) 24 "left" 1 #f)
+        (ui-draw-label (+ x 24) (- (+ y h) 38)
+          (if capturing
+              "CAPTURING: press input; Esc cancels"
+              "Up/Down rows  Left/Right values  Enter activate  Q/E tabs  Esc close")
+          (- w 48) 22 "left" 1 #f))))
+
+; ---------------------------------------------------------------------------
+; Input handling
+; ---------------------------------------------------------------------------
+
+(define (options-handle-mouse menu x y page)
+  (let* ((pos (renderer-mouse-pos))
+         (clicked (mouse-button-pressed? MOUSE-LEFT))
+         (held (mouse-button-held? MOUSE-LEFT))
+         (mx (nth 0 pos))
+         (my (nth 1 pos))
+         (tab-hit (if clicked (options-tab-at mx my x y) nil)))
+    (cond
+      (tab-hit
+       (if (= tab-hit 3)
+           (begin (options-menu-close menu) #t)
+           (begin
+             (entity-set menu "page" tab-hit)
+             (entity-set menu "status" "Tab selected")
+             #t)))
+      ((= page 0)
+       (if clicked
+           (let ((row (options-row-at mx my x y 3)))
+             (if row
+                 (begin
+                   (entity-set menu "video-selected" row)
+                   (options-video-activate menu row 1)
+                   #t)
+                 #f))
+           #f))
+      ((= page 1)
+       (if (or clicked held)
+           (let ((row (options-audio-row-at my y)))
+             (if row
+                 (let* ((track (options-slider-track-rect x y row))
+                        (track-x (nth 0 track))
+                        (track-width (nth 2 track)))
+                   (if (and (>= mx (- track-x 8))
+                            (<= mx (+ track-x track-width 8)))
+                       (let* ((raw (clamp (/ (- mx track-x) track-width) 0 1))
+                              (quantized (/ (floor (+ 0.5 (* raw 20))) 20)))
+                         (entity-set menu "audio-selected" row)
+                         (options-menu-change-setting menu
+                           (options-audio-key row) quantized)
+                         (options-apply-audio (entity-get menu "settings"))
+                         (entity-set menu "status"
+                           (string-append (options-audio-label row) ": "
+                             (write-to-string
+                               (options-volume-percent quantized)) "%"))
+                         #t)
+                       #f))
+                 #f))
+           #f))
+      ((= page 2)
+       (if clicked
+           (let ((row (options-row-at-controls mx my y)))
+             (if row
+                 (begin
+                   (entity-set menu "controls-action" row)
+                   (entity-set menu "controls-binding" 0)
+                   (options-controls-clamp-binding menu)
+                   (entity-set menu "status"
+                     (string-append "Action: "
+                       (options-controls-action-name menu)))
+                   (options-controls-start-capture menu)
+                   #t)
+                 #f))
+           #f))
+      (else #f))))
+
+(define (options-audio-row-at my y)
+  (options-audio-row-at-loop my y 0))
+
+(define (options-audio-row-at-loop my y index)
+  (if (>= index 3)
+      nil
+      (let ((top (+ y 126 (* index 64))))
+        (if (and (>= my top) (< my (+ top 44)))
+            index
+            (options-audio-row-at-loop my y (+ index 1))))))
+
+(define (options-row-at-controls mx my y)
+  (let ((actions (options-controls-actions)))
+    (options-row-at-controls-loop mx my y actions 0)))
+
+(define (options-row-at-controls-loop mx my y actions index)
+  (if (null? actions)
+      nil
+      (let ((rect (list (+ 32 (nth 0 (options-panel-rect)))
+                        (+ y 112 (* index 30))
+                        (- options-panel-width 64) 30)))
+        (if (ui-hit? (nth 0 rect) (nth 1 rect) (nth 2 rect) (nth 3 rect) mx my)
+            index
+            (options-row-at-controls-loop mx my y (cdr actions) (+ index 1))))))
+
+(define (options-update-video menu direction)
+  (let ((selected (entity-get menu "video-selected")))
+    (cond
+      ((equal? direction "up")
+       (entity-set menu "video-selected" (ui-menu-move selected 3 "up")))
+      ((equal? direction "down")
+       (entity-set menu "video-selected" (ui-menu-move selected 3 "down")))
+      ((equal? direction "left")
+       (options-video-activate menu selected -1))
+      ((equal? direction "right")
+       (options-video-activate menu selected 1))
+      ((equal? direction "confirm")
+       (options-video-activate menu selected 1))
+      (else nil))
+    #t))
+
+(define (options-update-audio menu direction)
+  (let ((selected (entity-get menu "audio-selected")))
+    (cond
+      ((equal? direction "up")
+       (entity-set menu "audio-selected" (ui-menu-move selected 3 "up")))
+      ((equal? direction "down")
+       (entity-set menu "audio-selected" (ui-menu-move selected 3 "down")))
+      ((equal? direction "left")
+       (options-adjust-volume menu selected -1))
+      ((equal? direction "right")
+       (options-adjust-volume menu selected 1))
+      (else nil))
+    #t))
+
+(define (options-update-controls menu direction)
+  (if (and (not (equal? direction "confirm"))
+           (key-pressed? KEY-DELETE))
+      (options-controls-delete-binding menu)
+      nil)
+  (if (and (not (equal? direction "confirm"))
+           (key-pressed? KEY-R))
+      (options-controls-reset menu)
+      nil)
+  (cond
+    ((equal? direction "up") (options-controls-move menu "up"))
+    ((equal? direction "down") (options-controls-move menu "down"))
+    ((equal? direction "left") (options-controls-move-binding menu -1))
+    ((equal? direction "right") (options-controls-move-binding menu 1))
+    ((equal? direction "confirm") (options-controls-start-capture menu))
+    (else #t)))
+
+; ---------------------------------------------------------------------------
+; Update / navigation
+; ---------------------------------------------------------------------------
+
+(define (options-nav-direction)
+  (cond
+    ((engine-action-pressed? "menu-up") "up")
+    ((engine-action-pressed? "menu-down") "down")
+    ((engine-action-pressed? "menu-left") "left")
+    ((engine-action-pressed? "menu-right") "right")
+    ((engine-action-pressed? "menu-confirm") "confirm")
+    (else nil)))
+
+(define (options-menu-update menu)
+  (cond
+    ((not (options-menu-open? menu)) #f)
+    ((entity-get menu "capturing")
+     (options-handle-capture menu)
+     #t)
+    ((engine-action-pressed? "menu-cancel")
+     (options-menu-close menu)
+     #t)
+    (else
+     (let* ((panel (options-panel-rect))
+            (x (nth 0 panel))
+            (y (nth 1 panel))
+            (page (entity-get menu "page")))
+       (if (engine-action-pressed? "menu-prev-tab")
+           (begin
+             (entity-set menu "page" (options-wrap-index (- page 1) 4))
+             (entity-set menu "status" "Tab changed"))
+           nil)
+       (if (engine-action-pressed? "menu-next-tab")
+           (begin
+             (entity-set menu "page" (options-wrap-index (+ page 1) 4))
+             (entity-set menu "status" "Tab changed"))
+           nil)
+       (if (options-handle-mouse menu x y (entity-get menu "page"))
+           #t
+           (if (options-menu-open? menu)
+               (let ((direction (options-nav-direction))
+                     (current-page (entity-get menu "page")))
+                 (cond
+                   ((= current-page 0)
+                    (options-update-video menu direction))
+                   ((= current-page 1)
+                    (options-update-audio menu direction))
+                   ((= current-page 2)
+                    (options-update-controls menu direction))
+                   (else
+                    (if (equal? direction "confirm")
+                        (options-menu-close menu)
+                        #t))))
+               #t))))))

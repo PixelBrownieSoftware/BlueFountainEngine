@@ -1,0 +1,301 @@
+; BFE-owned interactive host loop for the native BEAL runtime.
+
+(define runtime-host-wait-ms 4)
+(define runtime-host-step-us 16667)
+(define runtime-host-max-steps 8)
+(define runtime-host-accum-us 0)
+(define runtime-host-last-us 0)
+(define runtime-host-frame-cap-us 0)
+(define runtime-host-frame-start-us 0)
+
+(define (runtime-host-config-value entries key fallback)
+  (cond
+    ((not (pair? entries)) fallback)
+    ((and (pair? (car entries))
+          (equal? (car (car entries)) key)
+          (pair? (cdr (car entries))))
+     (nth 1 (car entries)))
+    (else (runtime-host-config-value (cdr entries) key fallback))))
+
+(define (runtime-host-apply-frame-cap)
+  (let* ((config (read-data-file "examples/config/engine.beal"))
+         (window (runtime-host-config-value config 'window nil))
+         (cap (runtime-host-config-value window 'frame-cap 60)))
+    (if (and (number? cap) (> cap 0))
+        (set! runtime-host-frame-cap-us (floor (/ 1000000.0 cap)))
+        (set! runtime-host-frame-cap-us 0))
+    #t))
+
+(define (runtime-host-pace-frame)
+  (if (and (> runtime-host-frame-cap-us 0)
+           (> runtime-host-frame-start-us 0))
+      (let* ((now (host-now-us))
+             (elapsed (- now runtime-host-frame-start-us))
+             (remaining (- runtime-host-frame-cap-us elapsed)))
+        (if (> remaining 0) (host-sleep-us remaining) nil))
+      nil))
+(define runtime-host-bootstrap-file "blue_fountain_pull.beal")
+(define runtime-host-bootstrap-files
+  (list "blue_fountain_pull.beal"
+        "examples/config/keybindings.beal"
+        "examples/config/projects.beal"
+        "examples/lib/global_command.beal"
+        "examples/lib/options-menu.beal"))
+
+(define (runtime-host-path-suffix? path suffix)
+  (let ((n (string-byte-length path)) (m (string-byte-length suffix)))
+    (and (>= n m)
+         (equal? (string-byte-drop path (- n m)) suffix))))
+
+(define (runtime-host-path-prefix? path prefix)
+  (let ((n (string-byte-length path)) (m (string-byte-length prefix)))
+    (and (>= n m) (equal? (string-byte-take path m) prefix))))
+
+(define (runtime-host-contains? path needle)
+  (let ((n (string-byte-length path)) (m (string-byte-length needle)))
+    (if (> m n)
+        #f
+        (if (equal? (string-byte-take path m) needle)
+            #t
+            (runtime-host-contains? (string-byte-drop path 1) needle)))))
+
+(define (runtime-host-bootstrap-path-loop path files)
+  (cond
+    ((null? files) #f)
+    ((equal? path (car files)) #t)
+    ((runtime-host-path-suffix? path (string-append "/" (car files))) #t)
+    (else (runtime-host-bootstrap-path-loop path (cdr files)))))
+
+(define (runtime-host-engine-library-path? path)
+  (or (runtime-host-path-prefix? path "examples/lib/")
+      (runtime-host-path-prefix? path "./examples/lib/")
+      (runtime-host-contains? path "/examples/lib/")
+      (runtime-host-path-prefix? path "examples/config/")
+      (runtime-host-path-prefix? path "./examples/config/")
+      (runtime-host-contains? path "/examples/config/")
+      (runtime-host-path-prefix? path "beal/runtime/")
+      (runtime-host-path-prefix? path "./beal/runtime/")
+      (runtime-host-contains? path "/beal/runtime/")))
+
+(define (runtime-host-bootstrap-path? path)
+  (or (runtime-host-bootstrap-path-loop path runtime-host-bootstrap-files)
+      (runtime-host-engine-library-path? path)))
+
+(define (runtime-host-changes-have-bootstrap? changes)
+  (if (null? changes)
+      #f
+      (if (runtime-host-bootstrap-path? (car changes))
+          #t
+          (runtime-host-changes-have-bootstrap? (cdr changes)))))
+
+(define (runtime-host-changes-have-project? changes)
+  (if (null? changes)
+      #f
+      (if (runtime-host-bootstrap-path? (car changes))
+          (runtime-host-changes-have-project? (cdr changes))
+          #t)))
+
+(define (runtime-host-call-safe label form)
+  (let ((result (try-eval form)))
+    (if (nth 0 result)
+        #t
+        (begin
+          (print (string-append "[GAME] BEAL " label " failed: "
+                                (write-to-string (nth 1 result))))
+          #f))))
+
+(define (runtime-profile-mark)
+  (list (host-now-us) (host-runtime-heap-allocated)))
+
+(define (runtime-profile-finish-update start)
+  (profile-finish-update start))
+
+(define (runtime-host-render)
+  (let* ((start (runtime-profile-mark))
+         (beal-start (host-now-us)))
+    (host-render-frame-begin)
+    (if (engine-command-overlay-open?)
+        nil
+        (runtime-host-call-safe "render"
+          '(if (callable? render) (render) nil)))
+    (runtime-host-call-safe "engine-command-render" '(engine-command-render))
+    (let ((beal-end (host-now-us)))
+      (host-render-modules)
+      (host-render-frame-end)
+      (runtime-host-call-safe "present" '(host-present-frame))
+      (let* ((end (host-now-us))
+             (elapsed (- end (nth 0 start)))
+             (beal-elapsed (- beal-end beal-start))
+             (beal-clamped (if (> beal-elapsed elapsed) elapsed beal-elapsed))
+             (alloc0 (nth 1 start))
+             (alloc (host-runtime-heap-allocated))
+             (delta (if (> alloc alloc0) (- alloc alloc0) 1)))
+        (profile-finish-render elapsed beal-clamped delta)))))
+
+(define (runtime-host-reload-bootstrap)
+  (if (runtime-host-call-safe "shim-reload"
+        '(engine-load-file "beal/runtime/runtime_native_shims.beal"))
+      (if (runtime-host-call-safe "bootstrap-reload"
+            '(engine-load-file runtime-host-bootstrap-file))
+          (runtime-host-call-safe "runtime-bootstrap" '(runtime-bootstrap))
+          #f)
+      #f))
+
+(define (runtime-host-process-events)
+  (let ((events (input-events)))
+    (profile-count-events events)
+    (if (engine-command-overlay-open?)
+        nil
+        (engine-dispatch-input-events events))))
+
+(define (runtime-host-update-steps now-us)
+  (let* ((elapsed (if (= runtime-host-last-us 0)
+                      0
+                      (- now-us runtime-host-last-us)))
+         (clamped (if (> elapsed 250000) 250000 (if (< elapsed 0) 0 elapsed)))
+         (accum (+ runtime-host-accum-us clamped)))
+    (set! runtime-host-last-us now-us)
+    (let ((steps 0))
+      (if (and (> runtime-host-step-us 0)
+               (>= accum runtime-host-step-us)
+               (< steps runtime-host-max-steps))
+          (begin
+            (runtime-host-step-once)
+            (set! accum (- accum runtime-host-step-us))
+            (set! steps (+ steps 1))
+            (runtime-host-update-steps-loop now-us accum steps))
+          (set! runtime-host-accum-us accum)))))
+
+(define (runtime-host-update-steps-loop now-us accum steps)
+  (if (or (>= steps runtime-host-max-steps)
+          (< accum runtime-host-step-us)
+          (not (host-running?)))
+      (set! runtime-host-accum-us (if (>= steps runtime-host-max-steps) 0 accum))
+      (begin
+        (runtime-host-step-once)
+        (runtime-host-update-steps-loop now-us
+          (- accum runtime-host-step-us) (+ steps 1)))))
+
+(define (runtime-host-step-once)
+  (let* ((profile-start (runtime-profile-mark))
+         (overlay (engine-command-update))
+         (result (if (not overlay)
+                     (if (callable? update)
+                         (update (/ runtime-host-step-us 1000000.0))
+                         nil)
+                     nil)))
+    (runtime-profile-finish-update profile-start)
+    result))
+
+(define (runtime-host-loop-step)
+  (if (not (host-running?))
+      #f
+      (begin
+        (set! runtime-host-frame-start-us (host-now-us))
+        (runtime-native-gc-maybe)
+        (if (not (host-poll-events))
+            (host-wait-events runtime-host-wait-ms)
+            #t)
+        (runtime-host-process-events)
+        (let ((changes (host-poll-file-changes)))
+          (if (runtime-host-changes-have-bootstrap? changes)
+              (runtime-host-reload-bootstrap)
+              nil)
+          (if (runtime-host-changes-have-project? changes)
+              (begin
+                (host-pump-events)
+                (engine-reload-project)
+                (host-pump-events)
+                #t)
+              nil))
+        (if (host-running?)
+            (let ((now (host-now-us)))
+              (runtime-host-update-steps now)
+              (if (host-running?) (runtime-host-render) #t))
+            #f)
+        (runtime-host-pace-frame)
+        (runtime-host-loop-step))))
+
+(define (runtime-host-loop)
+  (runtime-host-apply-frame-cap)
+  (set! runtime-host-last-us (host-now-us))
+  (runtime-host-loop-step))
+
+; --------------------------------------------------------- headless runtime
+(define runtime-headless-step-us 16667)
+(define runtime-headless-ticks 1)
+(define runtime-headless-time-us 0)
+(define (simulation-time-us) runtime-headless-time-us)
+(define (simulation-step-us) runtime-headless-step-us)
+(define (engine-set-tick-rate hz) #t)
+
+(define (runtime-headless-env-int name fallback)
+  (let ((value (getenv name)))
+    (if (string? value)
+        (let ((number (string->number value)))
+          (if (number? number) number fallback))
+        fallback)))
+
+(define (runtime-headless-error tick reason)
+  (host-stderr (string-append "[GAME] Update failed on tick "
+                             (write-to-string tick) ": "
+                             (write-to-string reason))))
+
+(define (runtime-headless-step tick)
+  (host-stdout (string-append "[TICK " (write-to-string tick) "]"))
+  (let ((overlay-result (try-eval '(engine-command-update))))
+    (if (not (nth 0 overlay-result))
+        (begin (runtime-headless-error tick (nth 1 overlay-result)) #f)
+        (let ((overlay (nth 1 overlay-result)))
+          (if overlay
+              (begin (set! runtime-headless-time-us
+                           (+ runtime-headless-time-us runtime-headless-step-us)) #t)
+              (let ((dt (/ runtime-headless-step-us 1000000.0)))
+                (cond
+                  ((and (rvm-world-active?) (rvm-world-has-label? 'update))
+                   (let* ((profile-start (runtime-profile-mark))
+                          (u (try-eval
+                               (list 'rvm-world-call (list 'quote 'update)
+                                     dt))))
+                     (runtime-profile-finish-update profile-start)
+                     (if (not (nth 0 u))
+                         (begin (runtime-headless-error tick (nth 1 u)) #f)
+                         (begin
+                           (set! runtime-headless-time-us
+                                 (+ runtime-headless-time-us runtime-headless-step-us))
+                           #t))))
+                  (else
+                   (let ((callable-result (try-eval '(callable? update))))
+                     (if (and (nth 0 callable-result) (nth 1 callable-result))
+                         (let* ((profile-start (runtime-profile-mark))
+                                (u (try-eval (list 'update dt))))
+                           (runtime-profile-finish-update profile-start)
+                           (if (not (nth 0 u))
+                               (begin (runtime-headless-error tick (nth 1 u)) #f)
+                               (begin
+                                 (set! runtime-headless-time-us
+                                       (+ runtime-headless-time-us runtime-headless-step-us))
+                                 #t)))
+                         (begin
+                           (runtime-headless-error tick "update must be callable")
+                           #f)))))))))))
+
+(define (runtime-headless-loop tick)
+  (runtime-native-gc-maybe)
+  (if (>= tick runtime-headless-ticks)
+      #t
+      (if (runtime-headless-step tick)
+          (runtime-headless-loop (+ tick 1))
+          #f)))
+
+(define (runtime-headless-main)
+  (set! runtime-headless-step-us
+        (runtime-headless-env-int "BFE_NATIVE_STEP_US" 16667))
+  (set! runtime-headless-ticks
+        (runtime-headless-env-int "BFE_NATIVE_TICKS" 1))
+  (let ((seed (runtime-headless-env-int "BFE_NATIVE_SEED" 1)))
+    (if (not (= seed 1))
+        (begin (random-u32) #t)
+        #t))
+  (set! runtime-headless-time-us 0)
+  (runtime-headless-loop 0))

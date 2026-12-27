@@ -1,0 +1,8 @@
+; Android emulator smoke-test project fixture (engine test content).
+(project
+  (id "bfe-android-smoke")
+  (title "BFE Android Smoke")
+  (version "0.1.0")
+  (entry "main.beal")
+  (files ("main.beal"))
+  (save (schema 1)))

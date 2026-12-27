@@ -1,0 +1,944 @@
+; Lightweight reusable bullet-hell runtime for BEAL boss fights.
+;
+; A data-driven AttackPattern/AttackStep system with pooled bullets.
+; Bullet motion, grazing, pattern scheduling and drawing
+; records live here; worlds own player/boss rules, rendering, audio and art.
+;
+; Pattern data:
+;   ("bullet-hell-pattern-v1" id name loop? steps)
+;
+;   loop? is #t for a dodge phase that repeats its steps until its stop-fn
+;   says the turn is over. Step forms:
+;     ("wait" seconds)
+;     ("move" x z speed)
+;         x and z may each be:
+;           number          -> constant coordinate
+;           (min max) pair  -> random value rolled per axis each time the step runs
+;           "unchanged"     -> keep the attacker's current coordinate on that axis
+;     ("face" x z)
+;     ("face-target")
+;     ("shoot" kind count half-arc-deg speed aim angle-offset jitter-deg)
+;         aim is "facing" or "target"; jitter is a +/- random roll per volley
+;     ("ring" kind count speed aim angle-offset [radius])
+;         optional radius spawns the ring around the attacker at that distance
+;         (bullets still travel outward from there; default 0)
+;     ("spiral" kind shots interval angular-step-deg speed start-angle-deg)
+;     ("scatter" kind count x0 x1 z0 z1 height speed target-chance)
+;     ("box" x0 x1 z0 z1) / ("box-clear")
+;     ("repeat" count gap steps)
+;
+; Bullets use a registry keyed by kind:
+;   (bh-define-bullet runtime kind radius damage life r g b a)
+;
+; A runtime owns two pools (enemy and player), active pattern runners and the
+; active box. Worlds bind player/boss entities and callbacks:
+;   (bh-runtime-bind-fight runtime player boss)
+;   (bh-runtime-set-callbacks runtime on-player-hit on-boss-hit on-graze)
+; Collision callbacks receive the bullet entity. on-player-hit and on-boss-hit
+; return true to consume (despawn) the bullet; for a graze callback the return
+; value is ignored. Player/boss hit radii are read from the entity field
+; "hit-radius" (defaults 0.45 for the player, 1.25 for the boss).
+
+(require "examples/lib/object-pool.beal")
+
+(define bh-pi 3.141592653589793)
+(define bh-two-pi 6.283185307179586)
+
+(define (bh-proper-list? value)
+  (cond
+    ((null? value) #t)
+    ((pair? value) (bh-proper-list? (cdr value)))
+    (else #f)))
+
+(define (bh-finite? value)
+  (and (number? value) (= value value)))
+
+(define (bh-number-list? value)
+  (if (null? value)
+      #t
+      (and (bh-finite? (car value)) (bh-number-list? (cdr value)))))
+
+(define (bh-nonneg? value)
+  (and (bh-finite? value) (>= value 0)))
+
+(define (bh-positive? value)
+  (and (bh-finite? value) (> value 0)))
+
+(define (bh-integer-at-least? value minimum)
+  (and (integer? value) (>= value minimum)))
+
+(define (bh-in-range? value minimum maximum)
+  (and (bh-finite? value) (>= value minimum) (<= value maximum)))
+
+(define (bh-axis-unchanged? value)
+  (and (string? value) (equal? value "unchanged")))
+
+(define (bh-axis-valid? value)
+  (or (bh-finite? value)
+      (bh-axis-unchanged? value)
+      (and (bh-proper-list? value) (= (length value) 2)
+           (bh-finite? (nth 0 value))
+           (bh-finite? (nth 1 value)))))
+
+(define (bh-axis-resolve value)
+  (if (pair? value)
+      (bh-random-range (nth 0 value) (nth 1 value))
+      value))
+
+(define (bh-deg->rad degrees)
+  (* degrees (/ bh-pi 180)))
+
+(define (bh-random)
+  (/ (random-u32) 4294967296.0))
+
+(define (bh-random-range lo hi)
+  (+ lo (* (- hi lo) (bh-random))))
+
+(define (bh-distance ax az bx bz)
+  (let ((dx (- ax bx))
+        (dz (- az bz)))
+    (sqrt (+ (* dx dx) (* dz dz)))))
+
+(define (bh-num-field entity key default)
+  (let ((value (entity-get entity key)))
+    (if (number? value) value default)))
+
+(define (bh-entity-x entity)
+  (bh-num-field entity "x" 0))
+
+(define (bh-entity-z entity)
+  (bh-num-field entity "z" 0))
+
+(define (bh-entity-muzzle-y entity)
+  (bh-num-field entity "muzzle-y" 1.0))
+
+; ---------------------------------------------------------------------------
+; Runtime / bullet registry
+; ---------------------------------------------------------------------------
+
+(define (bh-runtime-create name &optional (enemy-capacity 64) (enemy-max 4096)
+                                          (player-capacity 32) (player-max 512))
+  (if (not (string? name))
+      (error "Bullet-hell: runtime name must be a string")
+      nil)
+  (if (= (string-byte-length name) 0)
+      (error "Bullet-hell: runtime name cannot be empty")
+      nil)
+  (let ((runtime (entity-create (string-append "bh-runtime:" name))))
+    (entity-set runtime "name" name)
+    (entity-set runtime "enemy-pool"
+      (pool-create (string-append name "-enemy") enemy-capacity "grow" enemy-max))
+    (entity-set runtime "player-pool"
+      (pool-create (string-append name "-player") player-capacity "grow" player-max))
+    (entity-set runtime "defs" (entity-create (string-append name "-bullet-defs")))
+    (entity-set runtime "runners" nil)
+    (entity-set runtime "arena" (list -12 12 -10 10))
+    (entity-set runtime "box" nil)
+    (entity-set runtime "player" nil)
+    (entity-set runtime "boss" nil)
+    (entity-set runtime "on-player-hit" nil)
+    (entity-set runtime "on-boss-hit" nil)
+    (entity-set runtime "on-graze" nil)
+    (entity-set runtime "graze-radius" 1.15)
+    (entity-set runtime "time" 0)
+    runtime))
+
+(define (bh-define-bullet runtime kind radius damage life r g b a)
+  (if (not (and (string? kind) (> (string-byte-length kind) 0)))
+      (error "Bullet-hell: bullet kind must be a non-empty string")
+      nil)
+  (if (not (bh-positive? radius))
+      (error "Bullet-hell: bullet radius must be positive")
+      nil)
+  (if (not (bh-nonneg? damage))
+      (error "Bullet-hell: bullet damage cannot be negative")
+      nil)
+  (if (not (bh-positive? life))
+      (error "Bullet-hell: bullet life must be positive")
+      nil)
+  (entity-set (entity-get runtime "defs") kind
+    (list radius damage life r g b a))
+  runtime)
+
+(define (bh-bullet-def runtime kind)
+  (let ((def (entity-get (entity-get runtime "defs") kind)))
+    (if def
+        def
+        (error (string-append "Bullet-hell: unknown bullet kind: "
+                              (write-to-string kind))))))
+
+(define (bh-runtime-set-arena runtime min-x max-x min-z max-z)
+  (if (not (and (bh-proper-list? (list min-x max-x min-z max-z))
+                (bh-number-list? (list min-x max-x min-z max-z))))
+      (error "Bullet-hell: arena bounds must be numbers")
+      nil)
+  (if (not (< min-x max-x))
+      (error "Bullet-hell: arena min-x must be less than max-x")
+      nil)
+  (if (not (< min-z max-z))
+      (error "Bullet-hell: arena min-z must be less than max-z")
+      nil)
+  (entity-set runtime "arena" (list min-x max-x min-z max-z))
+  runtime)
+
+(define (bh-runtime-set-graze-radius runtime radius)
+  (if (not (bh-nonneg? radius))
+      (error "Bullet-hell: graze radius cannot be negative")
+      nil)
+  (entity-set runtime "graze-radius" radius)
+  runtime)
+
+(define (bh-runtime-bind-fight runtime player boss)
+  (entity-set runtime "player" player)
+  (entity-set runtime "boss" boss)
+  runtime)
+
+(define (bh-runtime-set-callbacks runtime on-player-hit on-boss-hit on-graze)
+  (if (not (or (not on-player-hit) (callable? on-player-hit)))
+      (error "Bullet-hell: on-player-hit must be callable or nil")
+      nil)
+  (if (not (or (not on-boss-hit) (callable? on-boss-hit)))
+      (error "Bullet-hell: on-boss-hit must be callable or nil")
+      nil)
+  (if (not (or (not on-graze) (callable? on-graze)))
+      (error "Bullet-hell: on-graze must be callable or nil")
+      nil)
+  (entity-set runtime "on-player-hit" on-player-hit)
+  (entity-set runtime "on-boss-hit" on-boss-hit)
+  (entity-set runtime "on-graze" on-graze)
+  runtime)
+
+(define (bh-runtime-box runtime)
+  (entity-get runtime "box"))
+
+(define (bh-runtime-set-box runtime box)
+  (if (not (or (not box)
+               (and (bh-proper-list? box) (= (length box) 4)
+                    (bh-number-list? box))))
+      (error "Bullet-hell: box must be nil or (x0 x1 z0 z1)")
+      nil)
+  (entity-set runtime "box" box)
+  runtime)
+
+; ---------------------------------------------------------------------------
+; Bullet spawning / pools
+; ---------------------------------------------------------------------------
+
+(define (bh-pool-for runtime owner)
+  (if (equal? owner "player")
+      (entity-get runtime "player-pool")
+      (entity-get runtime "enemy-pool")))
+
+(define (bh-spawn-bullet-velocity runtime owner kind x y z vx vy vz)
+  (let* ((def (bh-bullet-def runtime kind))
+         (pool (bh-pool-for runtime owner))
+         (bullet (pool-acquire pool)))
+    (if bullet
+        (begin
+          (entity-set bullet "owner" owner)
+          (entity-set bullet "kind" kind)
+          (entity-set bullet "x" x)
+          (entity-set bullet "y" y)
+          (entity-set bullet "z" z)
+          (entity-set bullet "vx" vx)
+          (entity-set bullet "vy" vy)
+          (entity-set bullet "vz" vz)
+          (entity-set bullet "radius" (nth 0 def))
+          (entity-set bullet "damage" (nth 1 def))
+          (entity-set bullet "life" (nth 2 def))
+          (entity-set bullet "age" 0)
+          (entity-set bullet "r" (nth 3 def))
+          (entity-set bullet "g" (nth 4 def))
+          (entity-set bullet "b" (nth 5 def))
+          (entity-set bullet "a" (nth 6 def))
+          (entity-set bullet "grazed" #f)
+          (entity-set bullet "falling" (< vy 0))
+          (entity-set bullet "turn-rate" 0)
+          (entity-set bullet "turn-stop" 0.5)
+          bullet)
+        nil)))
+
+(define (bh-bullet-set-homing bullet turn-rate stop-distance)
+  (if (not (and (number? turn-rate) (>= turn-rate 0)))
+      (error "Bullet-hell: homing turn rate must be a non-negative number")
+      nil)
+  (if (not (and (number? stop-distance) (>= stop-distance 0)))
+      (error "Bullet-hell: homing stop distance must be a non-negative number")
+      nil)
+  (entity-set bullet "turn-rate" turn-rate)
+  (entity-set bullet "turn-stop" stop-distance)
+  bullet)
+
+(define (bh-spawn-bullet runtime owner kind x y z angle speed)
+  (bh-spawn-bullet-velocity runtime owner kind x y z
+    (* (cos angle) speed) 0 (* (sin angle) speed)))
+
+(define (bh-bullet-despawn runtime bullet)
+  (pool-release (bh-pool-for runtime (entity-get bullet "owner")) bullet))
+
+(define (bh-runtime-clear-bullets runtime owner)
+  (if (or (not owner) (equal? owner "enemy"))
+      (pool-clear (entity-get runtime "enemy-pool"))
+      nil)
+  (if (or (not owner) (equal? owner "player"))
+      (pool-clear (entity-get runtime "player-pool"))
+      nil)
+  runtime)
+
+(define (bh-runtime-bullet-count runtime owner)
+  (pool-active-count (bh-pool-for runtime owner)))
+
+; ---------------------------------------------------------------------------
+; Pattern data / validation
+; ---------------------------------------------------------------------------
+
+(define (bh-aim-valid? aim)
+  (or (equal? aim "facing") (equal? aim "target")))
+
+(define (bh-step-valid? step)
+  (and (bh-proper-list? step)
+       (pair? step)
+       (string? (car step))
+       (let ((tag (car step))
+             (n (length step)))
+         (cond
+           ((equal? tag "wait")
+            (and (= n 2) (bh-nonneg? (nth 1 step))))
+           ((equal? tag "move")
+            (and (= n 4)
+                 (bh-axis-valid? (nth 1 step))
+                 (bh-axis-valid? (nth 2 step))
+                 (bh-positive? (nth 3 step))))
+           ((equal? tag "face")
+            (and (= n 3) (bh-finite? (nth 1 step)) (bh-finite? (nth 2 step))))
+           ((equal? tag "face-target")
+            (= n 1))
+           ((equal? tag "shoot")
+            (and (= n 8)
+                 (string? (nth 1 step)) (> (string-byte-length (nth 1 step)) 0)
+                 (bh-integer-at-least? (nth 2 step) 1)
+                 (bh-in-range? (nth 3 step) 0 180)
+                 (bh-positive? (nth 4 step))
+                 (bh-aim-valid? (nth 5 step))
+                 (bh-finite? (nth 6 step))
+                 (bh-nonneg? (nth 7 step))))
+           ((equal? tag "ring")
+            (and (or (= n 6) (= n 7))
+                 (string? (nth 1 step)) (> (string-byte-length (nth 1 step)) 0)
+                 (bh-integer-at-least? (nth 2 step) 1)
+                 (bh-positive? (nth 3 step))
+                 (bh-aim-valid? (nth 4 step))
+                 (bh-finite? (nth 5 step))
+                 (if (= n 7) (bh-nonneg? (nth 6 step)) #t)))
+           ((equal? tag "spiral")
+            (and (= n 7)
+                 (string? (nth 1 step)) (> (string-byte-length (nth 1 step)) 0)
+                 (bh-integer-at-least? (nth 2 step) 1)
+                 (bh-nonneg? (nth 3 step))
+                 (bh-finite? (nth 4 step))
+                 (bh-positive? (nth 5 step))
+                 (bh-finite? (nth 6 step))))
+           ((equal? tag "scatter")
+            (and (= n 10)
+                 (string? (nth 1 step)) (> (string-byte-length (nth 1 step)) 0)
+                 (bh-integer-at-least? (nth 2 step) 1)
+                 (bh-number-list? (list (nth 3 step) (nth 4 step)
+                                        (nth 5 step) (nth 6 step)))
+                 (bh-nonneg? (nth 7 step))
+                 (bh-positive? (nth 8 step))
+                 (bh-in-range? (nth 9 step) 0 1)))
+           ((equal? tag "box")
+            (and (= n 5) (bh-number-list? (cdr step))))
+           ((equal? tag "box-clear")
+            (= n 1))
+           ((equal? tag "repeat")
+            (and (= n 4)
+                 (bh-integer-at-least? (nth 1 step) 0)
+                 (<= (nth 1 step) 1000)
+                 (bh-nonneg? (nth 2 step))
+                 (bh-proper-list? (nth 3 step))
+                 (bh-steps-valid? (nth 3 step))))
+           (else #f)))))
+
+(define (bh-steps-valid? steps)
+  (if (null? steps)
+      #t
+      (and (bh-step-valid? (car steps))
+           (bh-steps-valid? (cdr steps)))))
+
+(define (bh-pattern-valid? data)
+  (and (bh-proper-list? data)
+       (= (length data) 5)
+       (equal? (nth 0 data) "bullet-hell-pattern-v1")
+       (string? (nth 1 data))
+       (> (string-byte-length (nth 1 data)) 0)
+       (string? (nth 2 data))
+       (> (string-byte-length (nth 2 data)) 0)
+       (or (equal? (nth 3 data) #t) (equal? (nth 3 data) #f))
+       (bh-proper-list? (nth 4 data))
+       (bh-steps-valid? (nth 4 data))))
+
+(define (bh-pattern-make id name loop? steps)
+  (let ((pattern (list "bullet-hell-pattern-v1" id name loop? steps)))
+    (if (bh-pattern-valid? pattern)
+        pattern
+        (error "Bullet-hell: invalid pattern definition"))))
+
+(define (bh-pattern-id data) (nth 1 data))
+(define (bh-pattern-name data) (nth 2 data))
+(define (bh-pattern-loop? data) (nth 3 data))
+(define (bh-pattern-steps data) (nth 4 data))
+
+(define (bh-pattern-read-safe path)
+  (if (not (file-exists? path))
+      nil
+      (let ((data (read-data-file path)))
+        (if (bh-pattern-valid? data) data nil))))
+
+(define (bh-pattern-read path)
+  (let ((pattern (bh-pattern-read-safe path)))
+    (if pattern
+        pattern
+        (error (string-append "Bullet-hell: invalid or missing pattern: " path)))))
+
+; ---------------------------------------------------------------------------
+; Step expansion (repeat + spiral -> flat primitive queue)
+; ---------------------------------------------------------------------------
+
+(define (bh-repeat-append count round index acc)
+  (if (>= index count)
+      acc
+      (bh-repeat-append count round (+ index 1) (append acc round))))
+
+(define (bh-expand-spiral-into kind shots interval angular-step speed
+                               angle-offset index acc)
+  (if (>= index shots)
+      acc
+      (let* ((offset (+ angle-offset (* index angular-step)))
+             (shot-step (list "shoot" kind 1 0 speed "facing" offset 0))
+             (next (append acc (list shot-step))))
+        (bh-expand-spiral-into kind shots interval angular-step speed
+          angle-offset (+ index 1)
+          (if (> interval 0)
+              (append next (list (list "wait" interval)))
+              next)))))
+
+(define (bh-expand-steps steps)
+  (letrec
+    ((walk
+       (lambda (rest acc)
+         (if (null? rest)
+             (reverse acc)
+             (let* ((step (car rest))
+                    (tag (car step)))
+               (cond
+                 ((equal? tag "repeat")
+                  (let* ((count (nth 1 step))
+                         (gap (nth 2 step))
+                         (body (bh-expand-steps (nth 3 step)))
+                         (round (if (> gap 0)
+                                    (append body (list (list "wait" gap)))
+                                    body))
+                         (repeated (bh-repeat-append count round 0 nil)))
+                    (walk (cdr rest) (append (reverse repeated) acc))))
+                 ((equal? tag "spiral")
+                  (let ((expanded
+                          (bh-expand-spiral-into
+                            (nth 1 step) (nth 2 step) (nth 3 step)
+                            (nth 4 step) (nth 5 step) (nth 6 step)
+                            0 nil)))
+                    (walk (cdr rest) (append (reverse expanded) acc))))
+                 (else
+                  (walk (cdr rest) (cons step acc)))))))))
+    (walk steps nil)))
+
+; ---------------------------------------------------------------------------
+; Bullet emission
+; ---------------------------------------------------------------------------
+
+(define (bh-aim-angle attacker target aim)
+  (cond
+    ((equal? aim "target")
+     (if target
+         (atan2 (- (bh-entity-z target) (bh-entity-z attacker))
+                (- (bh-entity-x target) (bh-entity-x attacker)))
+         (bh-num-field attacker "facing-angle" 0)))
+    (else
+     (bh-num-field attacker "facing-angle" 0))))
+
+(define (bh-emit-shoot runtime attacker target kind count half-arc speed aim
+                       angle-offset jitter)
+  (let* ((base (bh-aim-angle attacker target aim))
+         (jitter-deg (if (> jitter 0) (bh-random-range (- 0 jitter) jitter) 0))
+         (ax (bh-entity-x attacker))
+         (ay (bh-entity-muzzle-y attacker))
+         (az (bh-entity-z attacker)))
+    (letrec
+      ((fire
+         (lambda (index)
+           (if (>= index count)
+               nil
+               (let* ((t (if (<= count 1) 0 (/ index (- count 1))))
+                      (spread (+ (- 0 half-arc) (* 2 half-arc t)))
+                      (angle (+ base (bh-deg->rad (+ angle-offset jitter-deg spread)))))
+                 (bh-spawn-bullet runtime "enemy" kind ax ay az angle speed)
+                 (fire (+ index 1)))))))
+      (fire 0))))
+
+(define (bh-emit-ring runtime attacker target kind count speed aim angle-offset
+                      &optional (radius 0.0))
+  (let* ((base (bh-aim-angle attacker target aim))
+         (step (/ bh-two-pi count))
+         (start (+ base (bh-deg->rad angle-offset)))
+         (ax (bh-entity-x attacker))
+         (ay (bh-entity-muzzle-y attacker))
+         (az (bh-entity-z attacker)))
+    (letrec
+      ((fire
+         (lambda (index)
+           (if (>= index count)
+               nil
+               (let ((angle (+ start (* index step))))
+                 (bh-spawn-bullet runtime "enemy" kind
+                   (+ ax (* (cos angle) radius)) ay
+                   (+ az (* (sin angle) radius))
+                   angle speed)
+                 (fire (+ index 1)))))))
+      (fire 0))))
+
+(define (bh-emit-scatter runtime target kind count x0 x1 z0 z1 height speed
+                         target-chance)
+  (let ((min-x (min x0 x1))
+        (max-x (max x0 x1))
+        (min-z (min z0 z1))
+        (max-z (max z0 z1)))
+    (letrec
+      ((drop
+         (lambda (index)
+           (if (>= index count)
+               nil
+               (let* ((on-target (and target (> target-chance 0)
+                                      (< (bh-random) target-chance)))
+                      (x (if on-target
+                             (bh-entity-x target)
+                             (bh-random-range min-x max-x)))
+                      (z (if on-target
+                             (bh-entity-z target)
+                             (bh-random-range min-z max-z))))
+                 (bh-spawn-bullet-velocity runtime "enemy" kind x height z
+                   0 (- 0 speed) 0)
+                 (drop (+ index 1)))))))
+      (drop 0))))
+
+; ---------------------------------------------------------------------------
+; Pattern runner
+; ---------------------------------------------------------------------------
+
+(define (bh-check-bullet-kinds runtime steps)
+  (let ((defs (entity-get runtime "defs")))
+    (letrec
+      ((walk
+         (lambda (rest)
+           (if (null? rest)
+               #t
+               (let* ((step (car rest))
+                      (tag (car step)))
+                 (if (or (equal? tag "shoot") (equal? tag "ring")
+                         (equal? tag "scatter"))
+                     (if (entity-get defs (nth 1 step))
+                         (walk (cdr rest))
+                         (error (string-append
+                                  "Bullet-hell: pattern uses undefined bullet kind: "
+                                  (write-to-string (nth 1 step)))))
+                     (walk (cdr rest))))))))
+      (walk steps))))
+
+(define (bh-runner-finish runner)
+  (if (entity-get runner "done")
+      #f
+      (begin
+        (entity-set runner "done" #t)
+        (entity-set runner "current" nil)
+        (let ((runtime (entity-get runner "runtime")))
+          (bh-runtime-set-box runtime (entity-get runner "saved-box")))
+        (let ((done-fn (entity-get runner "done-fn")))
+          (if (callable? done-fn)
+              (done-fn runner)
+              nil))
+        #t)))
+
+(define (bh-pattern-run runtime attacker target pattern &optional stop-fn done-fn)
+  (if (not (bh-pattern-valid? pattern))
+      (error "Bullet-hell: invalid pattern passed to bh-pattern-run")
+      nil)
+  (if (not attacker)
+      (error "Bullet-hell: pattern runner needs an attacker entity")
+      nil)
+  (if (not (or (not stop-fn) (callable? stop-fn)))
+      (error "Bullet-hell: pattern stop-fn must be callable or nil")
+      nil)
+  (if (not (or (not done-fn) (callable? done-fn)))
+      (error "Bullet-hell: pattern done-fn must be callable or nil")
+      nil)
+  (let* ((steps (bh-expand-steps (bh-pattern-steps pattern)))
+         (runner (entity-create (string-append
+                                  "bh-runner:" (bh-pattern-id pattern)))))
+    (bh-check-bullet-kinds runtime steps)
+    (entity-set runner "runtime" runtime)
+    (entity-set runner "attacker" attacker)
+    (entity-set runner "target" target)
+    (entity-set runner "pattern" pattern)
+    (entity-set runner "steps" steps)
+    (entity-set runner "loop?" (bh-pattern-loop? pattern))
+    (entity-set runner "stop-fn" stop-fn)
+    (entity-set runner "done-fn" done-fn)
+    (entity-set runner "cancelled" #f)
+    (entity-set runner "done" #f)
+    (entity-set runner "index" 0)
+    (entity-set runner "steps-run" 0)
+    (entity-set runner "current" nil)
+    (entity-set runner "saved-box" (bh-runtime-box runtime))
+    (entity-set runtime "runners"
+      (append (or (entity-get runtime "runners") nil) (list runner)))
+    (if (null? steps)
+        (bh-runner-finish runner)
+        nil)
+    runner))
+
+(define (bh-runner-done? runner)
+  (entity-get runner "done"))
+
+(define (bh-runner-cancelled? runner)
+  (entity-get runner "cancelled"))
+
+(define (bh-runner-steps-run runner)
+  (bh-num-field runner "steps-run" 0))
+
+(define (bh-runner-cancel runner)
+  (entity-set runner "cancelled" #t)
+  runner)
+
+(define (bh-runner-execute-step runner step)
+  (let* ((runtime (entity-get runner "runtime"))
+         (attacker (entity-get runner "attacker"))
+         (target (entity-get runner "target"))
+         (tag (car step)))
+    (cond
+      ((equal? tag "wait")
+       (let ((duration (nth 1 step)))
+         (if (> duration 0)
+             (entity-set runner "current" (list "wait" duration))
+             nil)))
+      ((equal? tag "move")
+       (let* ((raw-x (nth 1 step))
+              (raw-z (nth 2 step))
+              (speed (nth 3 step))
+              (fx (bh-entity-x attacker))
+              (fz (bh-entity-z attacker))
+              (tx (if (bh-axis-unchanged? raw-x) fx (bh-axis-resolve raw-x)))
+              (tz (if (bh-axis-unchanged? raw-z) fz (bh-axis-resolve raw-z)))
+              (dist (bh-distance fx fz tx tz)))
+         (if (< dist 0.00001)
+             (begin
+               (entity-set attacker "x" tx)
+               (entity-set attacker "z" tz)
+               (entity-set attacker "moving" #f))
+             (begin
+               (entity-set attacker "moving" #t)
+               (entity-set runner "current"
+                 (list "move" fx fz tx tz 0 (/ dist speed)))))))
+      ((equal? tag "face")
+       (let ((dx (- (nth 1 step) (bh-entity-x attacker)))
+             (dz (- (nth 2 step) (bh-entity-z attacker))))
+         (if (> (bh-distance 0 0 dx dz) 0.00001)
+             (entity-set attacker "facing-angle" (atan2 dz dx))
+             nil)))
+      ((equal? tag "face-target")
+       (if target
+           (let ((dx (- (bh-entity-x target) (bh-entity-x attacker)))
+                 (dz (- (bh-entity-z target) (bh-entity-z attacker))))
+             (if (> (bh-distance 0 0 dx dz) 0.00001)
+                 (entity-set attacker "facing-angle" (atan2 dz dx))
+                 nil))
+           nil))
+      ((equal? tag "shoot")
+       (bh-emit-shoot runtime attacker target
+         (nth 1 step) (nth 2 step) (nth 3 step) (nth 4 step)
+         (nth 5 step) (nth 6 step) (nth 7 step)))
+      ((equal? tag "ring")
+       (bh-emit-ring runtime attacker target
+         (nth 1 step) (nth 2 step) (nth 3 step) (nth 4 step) (nth 5 step)
+         (if (> (length step) 6) (nth 6 step) 0.0)))
+      ((equal? tag "scatter")
+       (bh-emit-scatter runtime target
+         (nth 1 step) (nth 2 step) (nth 3 step) (nth 4 step)
+         (nth 5 step) (nth 6 step) (nth 7 step) (nth 8 step) (nth 9 step)))
+      ((equal? tag "box")
+       (bh-runtime-set-box runtime
+         (list (nth 1 step) (nth 2 step) (nth 3 step) (nth 4 step))))
+      ((equal? tag "box-clear")
+       (bh-runtime-set-box runtime nil))
+      (else nil))))
+
+(define (bh-runner-advance runner remaining budget)
+  (cond
+    ((entity-get runner "done") 0)
+    ((<= budget 0) remaining)
+    ((entity-get runner "cancelled")
+     (bh-runner-finish runner)
+     0)
+    (else
+     (let ((current (entity-get runner "current")))
+       (cond
+         ((null? current)
+          (let* ((steps (entity-get runner "steps"))
+                 (index (bh-num-field runner "index" 0))
+                 (step-count (length steps)))
+            (if (>= index step-count)
+                (if (entity-get runner "loop?")
+                    (begin
+                      (entity-set runner "index" 0)
+                      (bh-runner-advance runner remaining (- budget 1)))
+                    (begin
+                      (bh-runner-finish runner)
+                      0))
+                (let ((step (nth index steps)))
+                  (entity-set runner "index" (+ index 1))
+                  (entity-set runner "steps-run"
+                    (+ 1 (bh-num-field runner "steps-run" 0)))
+                  (bh-runner-execute-step runner step)
+                  (bh-runner-advance runner remaining (- budget 1))))))
+         ((equal? (car current) "wait")
+          (let ((duration (nth 1 current)))
+            (if (< remaining duration)
+                (begin
+                  (entity-set runner "current"
+                    (list "wait" (- duration remaining)))
+                  0)
+                (begin
+                  (entity-set runner "current" nil)
+                  (bh-runner-advance runner (- remaining duration) (- budget 1))))))
+         ((equal? (car current) "move")
+          (let* ((fx (nth 1 current))
+                 (fz (nth 2 current))
+                 (tx (nth 3 current))
+                 (tz (nth 4 current))
+                 (old-elapsed (nth 5 current))
+                 (duration (nth 6 current))
+                 (elapsed (+ old-elapsed remaining))
+                 (attacker (entity-get runner "attacker")))
+            (if (>= elapsed duration)
+                (begin
+                  (entity-set attacker "x" tx)
+                  (entity-set attacker "z" tz)
+                  (entity-set attacker "moving" #f)
+                  (entity-set runner "current" nil)
+                  (bh-runner-advance runner
+                    (- remaining (- duration old-elapsed))
+                    (- budget 1)))
+                (let* ((u (/ elapsed duration))
+                       (e (* u u (- 3 (* 2 u))))
+                       (x (+ fx (* (- tx fx) e)))
+                       (z (+ fz (* (- tz fz) e))))
+                  (entity-set attacker "x" x)
+                  (entity-set attacker "z" z)
+                  (entity-set runner "current"
+                    (list "move" fx fz tx tz elapsed duration))
+                  0))))
+         (else 0))))))
+
+(define (bh-runner-update runner dt)
+  (if (entity-get runner "done")
+      #f
+      (let ((stop-fn (entity-get runner "stop-fn")))
+        (if (and (callable? stop-fn) (stop-fn runner))
+            (begin
+              (bh-runner-finish runner)
+              #f)
+            (begin
+              (bh-runner-advance runner dt 256)
+              (not (entity-get runner "done")))))))
+
+; ---------------------------------------------------------------------------
+; Bullet update / collisions
+; ---------------------------------------------------------------------------
+
+(define (bh-call-hit-callback runtime field bullet)
+  (let ((callback (entity-get runtime field)))
+    (if (callable? callback)
+        (if (callback bullet)
+            (begin
+              (bh-bullet-despawn runtime bullet)
+              #t)
+            #f)
+        #f)))
+
+(define (bh-outside-arena? runtime x z)
+  (let* ((arena (entity-get runtime "arena"))
+         (min-x (nth 0 arena))
+         (max-x (nth 1 arena))
+         (min-z (nth 2 arena))
+         (max-z (nth 3 arena)))
+    (or (< x min-x) (> x max-x) (< z min-z) (> z max-z))))
+
+(define (bh-bullet-collide runtime bullet owner x y z radius)
+  (cond
+    ((equal? owner "enemy")
+     (let ((player (entity-get runtime "player")))
+       (if (and player
+                (not (and (entity-get bullet "falling") (> y 1.9))))
+           (let ((dist (bh-distance x z
+                         (bh-entity-x player) (bh-entity-z player)))
+                 (player-radius (bh-num-field player "hit-radius" 0.45)))
+             (if (<= dist (+ radius player-radius))
+                 (bh-call-hit-callback runtime "on-player-hit" bullet)
+                 (if (and (not (entity-get bullet "grazed"))
+                          (<= dist (+ radius
+                                      (bh-num-field runtime "graze-radius" 1.15))))
+                     (begin
+                       (entity-set bullet "grazed" #t)
+                       (let ((graze (entity-get runtime "on-graze")))
+                         (if (callable? graze) (graze bullet) nil))
+                       #f)
+                     #f)))
+           #f)))
+    ((equal? owner "player")
+     (let ((boss (entity-get runtime "boss")))
+       (if boss
+           (let ((dist (bh-distance x z
+                         (bh-entity-x boss) (bh-entity-z boss)))
+                 (boss-radius (bh-num-field boss "hit-radius" 1.25)))
+             (if (<= dist (+ radius boss-radius))
+                 (bh-call-hit-callback runtime "on-boss-hit" bullet)
+                 #f))
+           #f)))
+    (else #f)))
+
+(define (bh-bullet-update-homing runtime bullet owner dt)
+  (let* ((turn (bh-num-field bullet "turn-rate" 0))
+         (target (if (equal? owner "enemy")
+                     (entity-get runtime "player")
+                     (entity-get runtime "boss"))))
+    (if (and (> turn 0) target)
+        (let* ((vx (bh-num-field bullet "vx" 0))
+               (vz (bh-num-field bullet "vz" 0))
+               (speed (sqrt (+ (* vx vx) (* vz vz))))
+               (dx (- (bh-entity-x target) (bh-num-field bullet "x" 0)))
+               (dz (- (bh-entity-z target) (bh-num-field bullet "z" 0)))
+               (dist (bh-distance 0 0 dx dz))
+               (stop (bh-num-field bullet "turn-stop" 0.5)))
+          (if (and (> speed 0.0001) (> dist stop))
+              (let* ((cur (atan2 vz vx))
+                     (want (atan2 dz dx))
+                     (raw (- want cur))
+                     (diff (cond
+                             ((> raw bh-pi) (- raw bh-two-pi))
+                             ((< raw (- 0 bh-pi)) (+ raw bh-two-pi))
+                             (else raw)))
+                     (max-step (* turn dt))
+                     (step (if (> (abs diff) max-step)
+                               (if (< diff 0) (- 0 max-step) max-step)
+                               diff))
+                     (next-angle (+ cur step)))
+                (entity-set bullet "vx" (* speed (cos next-angle)))
+                (entity-set bullet "vz" (* speed (sin next-angle))))
+              nil))
+        nil)))
+
+(define (bh-bullet-update runtime bullet dt)
+  (let* ((owner (entity-get bullet "owner"))
+         (life (- (bh-num-field bullet "life" 0) dt)))
+    (if (<= life 0)
+        (bh-bullet-despawn runtime bullet)
+        (begin
+          (bh-bullet-update-homing runtime bullet owner dt)
+          (let* ((x (+ (bh-num-field bullet "x" 0)
+                       (* (bh-num-field bullet "vx" 0) dt)))
+                 (y (+ (bh-num-field bullet "y" 0)
+                       (* (bh-num-field bullet "vy" 0) dt)))
+                 (z (+ (bh-num-field bullet "z" 0)
+                       (* (bh-num-field bullet "vz" 0) dt)))
+                 (radius (bh-num-field bullet "radius" 0.2))
+                 (age (+ (bh-num-field bullet "age" 0) dt)))
+            (entity-set bullet "x" x)
+            (entity-set bullet "y" y)
+            (entity-set bullet "z" z)
+            (entity-set bullet "life" life)
+            (entity-set bullet "age" age)
+            (cond
+              ((bh-outside-arena? runtime x z)
+               (bh-bullet-despawn runtime bullet))
+              ((and (entity-get bullet "falling") (<= y 0.05))
+               (bh-bullet-despawn runtime bullet))
+              (else
+               (bh-bullet-collide runtime bullet owner x y z radius))))))))
+
+(define (bh-update-pool runtime pool dt)
+  (pool-each pool (lambda (bullet) (bh-bullet-update runtime bullet dt))))
+
+(define (bh-runtime-update runtime dt)
+  (let ((runners (entity-get runtime "runners")))
+    (letrec
+      ((update-runners
+         (lambda (rest kept)
+           (if (null? rest)
+               (reverse kept)
+               (let ((runner (car rest)))
+                 (bh-runner-update runner dt)
+                 (if (entity-get runner "done")
+                     (update-runners (cdr rest) kept)
+                     (update-runners (cdr rest) (cons runner kept))))))))
+      (entity-set runtime "runners" (update-runners runners nil)))
+  (bh-update-pool runtime (entity-get runtime "enemy-pool") dt)
+  (bh-update-pool runtime (entity-get runtime "player-pool") dt)
+  (entity-set runtime "time" (+ (bh-num-field runtime "time" 0) dt))
+  runtime))
+
+; ---------------------------------------------------------------------------
+; Draw records
+; ---------------------------------------------------------------------------
+
+(define (bh-runtime-active-bullets runtime owner)
+  (pool-active-items (bh-pool-for runtime owner)))
+
+(define (bh-bullet-records-filter runtime owner size-scale keep?)
+  (let ((pool (bh-pool-for runtime owner)))
+    (letrec
+      ((record
+         (lambda (bullet)
+           (let* ((size (* 2.0 size-scale (bh-num-field bullet "radius" 0.2)))
+                  (vx (bh-num-field bullet "vx" 0))
+                  (vz (bh-num-field bullet "vz" 0))
+                  ; Yaw degrees so a projectile model's local +X points along
+                  ; its velocity (renderer Y matrix maps +X to (cos, 0, -sin)).
+                  (yaw (if (and (= vx 0) (= vz 0))
+                           0
+                           (* (atan2 (- 0 vz) vx)
+                              (/ 180.0 3.141592653589793)))))
+             (list (bh-num-field bullet "x" 0)
+                   (bh-num-field bullet "y" 0)
+                   (bh-num-field bullet "z" 0)
+                   size size size
+                   yaw 0 0
+                   (bh-num-field bullet "r" 1)
+                   (bh-num-field bullet "g" 1)
+                   (bh-num-field bullet "b" 1)
+                   (bh-num-field bullet "a" 1)))))
+       (append-record-rev
+         (lambda (rec acc)
+           ; Fold the record forward so consing produces reverse(rec) ++ acc,
+           ; keeping acc as the reverse of the flat stream.
+           (foldl (lambda (a value) (cons value a)) acc rec)))
+       (walk
+         (lambda (bullets acc)
+           (if (null? bullets)
+               (reverse acc)
+               (let ((bullet (car bullets)))
+                 (if (keep? bullet)
+                     (walk (cdr bullets)
+                       (append-record-rev (record bullet) acc))
+                     (walk (cdr bullets) acc)))))))
+      (walk (pool-active-items pool) nil))))
+
+(define (bh-bullet-records runtime owner &optional (size-scale 1.0))
+  (bh-bullet-records-filter runtime owner size-scale (lambda (bullet) #t)))

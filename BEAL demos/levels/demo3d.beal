@@ -1,0 +1,1 @@
+("bfe-level3d-v1" "Demo city block" (0 0 24) (("block" 0 -8 0 400 16 400 0) ("block" -16 2 14 12 4 8 0) ("block" 16 2 16 12 4 8 0) ("block" 0 1 24 20 2 6 0) ("building" -14 0 -12 "intro-shop" 0 3 1) ("building" 0 0 -16 "south-resd" 0 4 1) ("building" 14 0 -12 "oka-tall" 0 3 1) ("building" -14 0 2 "horz-shop" 90 2 1) ("building" 14 0 2 "horz-ruin" 270 2 1)))

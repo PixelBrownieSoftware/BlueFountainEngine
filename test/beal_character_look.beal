@@ -1,0 +1,25 @@
+; Headless checks for the character look format reader.
+(load-file "examples/lib/text-ui.beal")
+(load-file "examples/lib/character-look.beal")
+
+(define (expect-equal actual expected message)
+  (if (equal? actual expected)
+      #t
+      (error message)))
+
+(define (update dt)
+  (let ((look (cl-read-look "BEAL demos/character-look.beal")))
+    (expect-equal (length (car look)) 7 "placeholder look should have 7 layers")
+    (expect-equal (length (nth 1 look)) 12 "placeholder look should have 12 swaps")
+    (expect-equal (nth 0 (car (car look))) "part"
+                  "first layer should be a part layer")
+    (expect-equal (cl-layer-path (car (car look)))
+                  "BEAL demos/character-editor/assets/legs.png"
+                  "part layer path should resolve to the sprite kit")
+    (expect-equal (cl-valid-v3? (list "character-look-v3" (car look) (nth 1 look)))
+                  #t
+                  "loaded look should validate as v3"))
+  (print "Character look format tests passed"))
+
+(define (render)
+  nil)

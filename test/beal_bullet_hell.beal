@@ -1,0 +1,393 @@
+; Headless tests for the reusable bullet-hell runtime library.
+; Run via test/test_headless.sh or:
+;   ./build/game --headless --ticks 1 test/beal_bullet_hell.beal
+
+(load-file "beal/core.beal")
+(load-file "beal/prelude.beal")
+(load-file "examples/lib/bullet-hell.beal")
+
+(define (bh-test-active-bullets runtime owner)
+  (pool-active-items (bh-pool-for runtime owner)))
+
+(define (bh-test-find-active runtime owner kind)
+  (letrec
+    ((scan
+       (lambda (items)
+         (if (null? items)
+             nil
+             (let ((item (car items)))
+               (if (equal? (entity-get item "kind") kind)
+                   item
+                   (scan (cdr items))))))))
+    (scan (bh-test-active-bullets runtime owner))))
+
+(define (bh-test-angle-diff a b)
+  (let ((d (- a b)))
+    (let ((d (if (> d 3.141592653589793) (- d 6.283185307179586) d)))
+      (if (< d -3.141592653589793) (+ d 6.283185307179586) d))))
+
+(define (update dt)
+  ; --- pattern validation ---
+  (let ((good (bh-pattern-make "test" "Test Pattern" #f
+                (list (list "wait" 0.5)
+                      (list "shoot" "orb" 3 30 6 "facing" 0 0)))))
+    (assert (bh-pattern-valid? good))
+    (assert-equal (bh-pattern-id good) "test")
+    (assert-equal (bh-pattern-name good) "Test Pattern")
+    (assert-equal (bh-pattern-loop? good) #f)
+    (assert-equal (length (bh-pattern-steps good)) 2)
+    (assert (not (bh-pattern-valid? (list "wrong" "id" "n" #f nil))))
+    (assert (not (bh-pattern-valid? (list "bullet-hell-pattern-v1" "id" "n" #f
+                                          (list (list "wait" -1))))))
+    (assert (not (bh-pattern-valid? (list "bullet-hell-pattern-v1" "id" "n" #f
+                                          (list (list "shoot" "orb" 1 0 5 "bogus" 0 0))))))
+    (assert (not (bh-pattern-valid? (list "bullet-hell-pattern-v1" "id" "n" #f
+                                          (list (list "repeat" 2 0
+                                                      (list (list "bad" 1))))))))
+    (guard (lambda (result) (assert-equal (nth 0 result) #f))
+      (bh-pattern-make "bad" "Bad" #f (list (list "wait" -5)))))
+
+  ; --- runtime, bullet definitions, validation ---
+  (guard (lambda (result) (assert-equal (nth 0 result) #f))
+    (bh-runtime-create 42))
+  (let ((runtime (bh-runtime-create "test-runtime"))
+        (attacker (entity-create "attacker"))
+        (target (entity-create "target")))
+    (assert-equal (bh-runtime-bullet-count runtime "enemy") 0)
+    (bh-define-bullet runtime "orb" 0.2 10 5.0 0.4 0.9 1.0 1)
+    (bh-define-bullet runtime "shot" 0.15 4 0.5 1.0 0.9 0.4 1)
+    (bh-runtime-set-arena runtime -10 10 -10 10)
+    (let ((def (bh-bullet-def runtime "orb")))
+      (assert-equal (nth 0 def) 0.2)
+      (assert-equal (nth 1 def) 10)
+      (assert-equal (nth 2 def) 5.0))
+    (guard (lambda (result) (assert-equal (nth 0 result) #f))
+      (bh-bullet-def runtime "missing"))
+    (guard (lambda (result) (assert-equal (nth 0 result) #f))
+      (bh-define-bullet runtime "bad" -1 1 1 1 1 1 1))
+
+    ; --- wait, shoot, move, face, box/restore, done ---
+    (entity-set attacker "x" 0)
+    (entity-set attacker "z" 0)
+    (entity-set attacker "muzzle-y" 1)
+    (entity-set attacker "facing-angle" 0)
+    (entity-set target "x" -5)
+    (entity-set target "z" 0)
+    (let ((pattern (bh-pattern-make "shoot-test" "Shoot Test" #f
+                    (list (list "wait" 0.2)
+                          (list "move" 2 0 4)
+                          (list "face-target")
+                          (list "shoot" "orb" 3 30 6 "target" 0 0)))))
+      (let ((runner (bh-pattern-run runtime attacker target pattern)))
+        (assert (not (bh-runner-done? runner)))
+        (bh-runtime-update runtime 0.1)
+        (assert-equal (bh-runtime-bullet-count runtime "enemy") 0)
+        (bh-runtime-update runtime 0.1)
+        ; wait finished; move started, takes 0.5s
+        (bh-runtime-update runtime 0.25)
+        (assert (< (abs (- (entity-get attacker "x") 1.0)) 0.001))
+        (assert-equal (bh-runtime-bullet-count runtime "enemy") 0)
+        (bh-runtime-update runtime 0.25)
+        (assert (< (abs (- (entity-get attacker "x") 2.0)) 0.001))
+        (assert-equal (bh-runtime-bullet-count runtime "enemy") 3)
+        (assert (bh-runner-done? runner))
+        (assert-equal (bh-runner-steps-run runner) 4)
+        ; face-target pointed at (-5,0), so base angle is pi and the volley
+        ; spans pi-30deg .. pi+30deg.
+        (let ((bullets (bh-test-active-bullets runtime "enemy")))
+          (for-each
+            (lambda (bullet)
+              (let ((angle (atan2 (entity-get bullet "vz") (entity-get bullet "vx"))))
+                (assert (< (abs (- (bh-test-angle-diff angle 3.141592653589793)
+                                   0))
+                           (/ 3.141592653589793 3.0)))))
+            bullets)
+          (assert-equal (length bullets) 3))))
+    (bh-runtime-clear-bullets runtime "enemy")
+    (assert-equal (bh-runtime-bullet-count runtime "enemy") 0)
+
+    ; --- move with independent fixed/range X and Z axes ---
+    (assert (bh-step-valid? (list "move" (list -1 2) 3 4)))
+    (assert (bh-step-valid? (list "move" 1 (list -2 2) 4)))
+    (assert (bh-step-valid? (list "move" (list -1 1) (list -2 2) 4)))
+    (assert (not (bh-step-valid? (list "move" (list 1) 2 4))))
+    (assert (not (bh-step-valid? (list "move" (list 1 "a") 2 4))))
+    (assert (bh-step-valid? (list "move" "unchanged" 2 4)))
+    (assert (bh-step-valid? (list "move" 2 "unchanged" 4)))
+    (assert (not (bh-step-valid? (list "move" "bogus" 2 4))))
+    (entity-set attacker "x" 0)
+    (entity-set attacker "z" 0)
+    (let ((runner (bh-pattern-run runtime attacker target
+                    (bh-pattern-make "range-move-test" "Range Move" #f
+                      (list (list "move" (list -3 3) (list 2 2) 4))))))
+      (bh-runtime-update runtime 5.0)
+      (assert (bh-runner-done? runner))
+      (let ((mx (entity-get attacker "x"))
+            (mz (entity-get attacker "z")))
+        (assert (and (>= mx -3.0) (<= mx 3.0)))
+        (assert (< (abs (- mz 2.0)) 0.001))))
+    (entity-set attacker "x" 0)
+    (entity-set attacker "z" 0)
+    (let ((runner (bh-pattern-run runtime attacker target
+                    (bh-pattern-make "fixed-z-range-x-test" "Fixed Z" #f
+                      (list (list "move" (list 4 4) (list -2 2) 4))))))
+      (bh-runtime-update runtime 5.0)
+      (assert (bh-runner-done? runner))
+      (assert (< (abs (- (entity-get attacker "x") 4.0)) 0.001))
+      (let ((mz (entity-get attacker "z")))
+        (assert (and (>= mz -2.0) (<= mz 2.0)))))
+    (entity-set attacker "x" 1.5)
+    (entity-set attacker "z" -0.75)
+    (let ((runner (bh-pattern-run runtime attacker target
+                    (bh-pattern-make "unchanged-axis-test" "Unchanged Axis" #f
+                      (list (list "move" 3 "unchanged" 4))))))
+      (bh-runtime-update runtime 5.0)
+      (assert (bh-runner-done? runner))
+      (assert (< (abs (- (entity-get attacker "x") 3.0)) 0.001))
+      (assert (< (abs (- (entity-get attacker "z") -0.75)) 0.001)))
+    (entity-set attacker "x" 1.5)
+    (entity-set attacker "z" -0.75)
+    (let ((runner (bh-pattern-run runtime attacker target
+                    (bh-pattern-make "unchanged-both-test" "Hold Both" #f
+                      (list (list "move" "unchanged" "unchanged" 4))))))
+      (bh-runtime-update runtime 5.0)
+      (assert (bh-runner-done? runner))
+      (assert (< (abs (- (entity-get attacker "x") 1.5)) 0.001))
+      (assert (< (abs (- (entity-get attacker "z") -0.75)) 0.001)))
+    (bh-runtime-clear-bullets runtime "enemy")
+
+    ; --- ring, spiral, scatter, fall speed, target chance ---
+    (let ((pattern (bh-pattern-make "mixed-test" "Mixed Test" #f
+                    (list (list "ring" "orb" 6 5 "facing" 0)
+                          (list "spiral" "orb" 4 0.05 90 4 0)
+                          (list "scatter" "orb" 2 -2 0 -2 0 6 10 1.0)))))
+      (let ((runner (bh-pattern-run runtime attacker target pattern)))
+        (assert (not (bh-runner-done? runner)))
+        (bh-runtime-update runtime 0.26)
+        ; 6 ring + 4 spiral + 2 scatter = 12
+        (assert-equal (bh-runtime-bullet-count runtime "enemy") 12)
+        (let ((falling (bh-test-find-active runtime "enemy" "orb")))
+          (assert (not (null? falling)))
+          ; Scatter target chance 1.0 puts falling bullets on the target.
+          (let ((scatter-found #f))
+            (for-each
+              (lambda (bullet)
+                (if (equal? (entity-get bullet "falling") #t)
+                    (begin
+                      (set! scatter-found #t)
+                      (assert (< (entity-get bullet "y") 6.0))
+                      (assert (< (entity-get bullet "vy") 0)))))
+              (bh-test-active-bullets runtime "enemy"))
+            (assert scatter-found)))
+        (bh-runtime-clear-bullets runtime "enemy")))
+
+    ; --- box step + restore ---
+    (bh-runtime-set-box runtime (list -3 3 -3 3))
+    (let ((runner (bh-pattern-run runtime attacker target
+                    (bh-pattern-make "box-test" "Box Test" #f
+                      (list (list "box" -1 1 -2 2)
+                            (list "wait" 0.1)
+                            (list "box-clear"))))))
+      (bh-runtime-update runtime 0.02)
+      (assert-equal (bh-runtime-box runtime) (list -1 1 -2 2))
+      (bh-runtime-update runtime 0.2)
+      (assert (bh-runner-done? runner))
+      ; runner restored the previous box on finish
+      (assert-equal (bh-runtime-box runtime) (list -3 3 -3 3)))
+    (bh-runtime-set-box runtime nil)
+    (bh-runtime-set-box runtime (list 0 0 0 0))
+    (guard (lambda (result) (assert-equal (nth 0 result) #f))
+      (bh-runtime-set-box runtime (list 1 2 3)))
+
+    ; --- loop pattern, stop-fn, cancel ---
+    (let* ((stopped (entity-create "loop-stop"))
+           (runner nil))
+      (entity-set stopped "stop" #f)
+      (let ((pattern (bh-pattern-make "loop-test" "Loop Test" #t
+                      (list (list "wait" 0.2)
+                            (list "shoot" "orb" 1 0 5 "facing" 0 0)))))
+        (set! runner
+          (bh-pattern-run runtime attacker target pattern
+            (lambda (r) (entity-get stopped "stop"))))
+        (bh-runtime-update runtime 0.21)
+        (assert-equal (bh-runtime-bullet-count runtime "enemy") 1)
+        (bh-runtime-update runtime 0.41)
+        (assert-equal (bh-runtime-bullet-count runtime "enemy") 3)
+        (assert (not (bh-runner-done? runner)))
+        (entity-set stopped "stop" #t)
+        (bh-runtime-update runtime 0.01)
+        (assert (bh-runner-done? runner)))
+      (assert-equal (bh-runtime-bullet-count runtime "enemy") 3)
+      (bh-runtime-clear-bullets runtime "enemy")
+      (let ((long-runner (bh-pattern-run runtime attacker target
+                           (bh-pattern-make "cancel-test" "Cancel Test" #f
+                             (list (list "wait" 10))))))
+        (assert (not (bh-runner-done? long-runner)))
+        (bh-runner-cancel long-runner)
+        (assert (bh-runner-cancelled? long-runner))
+        (bh-runtime-update runtime 0.01)
+        (assert (bh-runner-done? long-runner))))
+
+    ; --- undefined bullet kind in a pattern errors at start ---
+    (guard (lambda (result) (assert-equal (nth 0 result) #f))
+      (bh-pattern-run runtime attacker target
+        (bh-pattern-make "bad-kind-test" "Bad Kind" #f
+          (list (list "shoot" "missing" 1 0 5 "facing" 0 0)))))
+
+    ; --- collision, graze, arena, lifetime, despawn ---
+    (let* ((fight (bh-runtime-create "collision-runtime" 8 32 8 32))
+           (player (entity-create "player"))
+           (boss (entity-create "boss"))
+           (state (entity-create "collision-state"))
+           (showcase (bh-runtime-create "showcase-runtime")))
+      (bh-define-bullet fight "orb" 0.2 10 0.5 0.4 0.9 1.0 1)
+      (bh-define-bullet fight "shot" 0.1 4 0.5 1.0 0.9 0.4 1)
+      (entity-set state "player-hits" 0)
+      (entity-set state "boss-hits" 0)
+      (entity-set state "grazes" 0)
+      (bh-runtime-set-arena fight -5 5 -5 5)
+      (bh-runtime-set-graze-radius fight 1.15)
+      (entity-set player "x" 0)
+      (entity-set player "z" 0)
+      (entity-set player "hit-radius" 0.4)
+      (entity-set boss "x" 5)
+      (entity-set boss "z" 0)
+      (entity-set boss "hit-radius" 1.0)
+      (bh-runtime-bind-fight fight player boss)
+      (bh-runtime-set-callbacks fight
+        (lambda (bullet)
+          (entity-set state "player-hits" (+ 1 (entity-get state "player-hits")))
+          #t)
+        (lambda (bullet)
+          (entity-set state "boss-hits" (+ 1 (entity-get state "boss-hits")))
+          (entity-set state "last-boss-kind" (entity-get bullet "kind"))
+          #t)
+        (lambda (bullet)
+          (entity-set state "grazes" (+ 1 (entity-get state "grazes")))))
+
+      ; direct hit on the player consumes the bullet
+      (bh-spawn-bullet fight "enemy" "orb" 0 1.0 0 0 0)
+      (bh-runtime-update fight 0.01)
+      (assert-equal (entity-get state "player-hits") 1)
+      (assert-equal (bh-runtime-bullet-count fight "enemy") 0)
+
+      ; graze triggers once, then stays grazed without hitting
+      (bh-spawn-bullet fight "enemy" "orb" 0.9 1.0 0 0 0)
+      (bh-runtime-update fight 0.01)
+      (assert-equal (entity-get state "grazes") 1)
+      (assert-equal (entity-get state "player-hits") 1)
+      (bh-runtime-update fight 0.01)
+      (assert-equal (entity-get state "grazes") 1)
+      (assert-equal (bh-runtime-bullet-count fight "enemy") 1)
+      (bh-runtime-clear-bullets fight "enemy")
+
+      ; player bullet hits the boss
+      (bh-spawn-bullet fight "player" "shot" 5 1.0 0 0 0)
+      (bh-runtime-update fight 0.01)
+      (assert-equal (entity-get state "boss-hits") 1)
+      (assert-equal (entity-get state "last-boss-kind") "shot")
+      (assert-equal (bh-runtime-bullet-count fight "player") 0)
+
+      ; arena bounds and lifetime release bullets
+      (bh-spawn-bullet fight "enemy" "orb" -4.9 1.0 0 3.141592653589793 10)
+      (bh-runtime-update fight 0.05)
+      (assert-equal (bh-runtime-bullet-count fight "enemy") 0)
+      (bh-spawn-bullet fight "enemy" "orb" 2.0 1.0 2.0 0 0)
+      (bh-runtime-update fight 0.6)
+      (assert-equal (bh-runtime-bullet-count fight "enemy") 0)
+
+      ; falling bullets collide as they reach the ground band
+      (bh-spawn-bullet-velocity fight "enemy" "orb" 0 0.4 0 0 (- 10) 0)
+      (bh-runtime-update fight 0.02)
+      (assert-equal (entity-get state "player-hits") 2)
+      (assert-equal (bh-runtime-bullet-count fight "enemy") 0)
+      ; ...and despawn on the ground when they miss
+      (bh-spawn-bullet-velocity fight "enemy" "orb" 3 0.4 3 0 (- 10) 0)
+      (bh-runtime-update fight 0.1)
+      (assert-equal (bh-runtime-bullet-count fight "enemy") 0)
+      (assert-equal (entity-get state "player-hits") 2)
+
+      ; homing bullets steer toward the target without changing speed
+      (bh-runtime-clear-bullets fight "enemy")
+      (entity-set player "x" 0)
+      (entity-set player "z" 4.5)
+      (bh-define-bullet fight "homing" 0.2 5 3.0 1 0.5 0.9 1)
+      (let ((homing (bh-spawn-bullet fight "enemy" "homing" 0 1.0 0 0 4)))
+        (bh-bullet-set-homing homing 2.0 0.5)
+        (bh-runtime-update fight 0.5)
+        (assert (> (bh-num-field homing "vz" 0) 1.0))
+        (assert (> (bh-num-field homing "vx" 0) 0.1))
+        (assert-equal (entity-get state "player-hits") 2))
+      (entity-set player "x" 0)
+      (entity-set player "z" 0)
+
+      ; clear is per owner
+      (bh-spawn-bullet fight "enemy" "orb" 2 1 2 0 0)
+      (bh-spawn-bullet fight "player" "shot" 3 1 3 0 0)
+      (bh-runtime-clear-bullets fight "enemy")
+      (assert-equal (bh-runtime-bullet-count fight "enemy") 0)
+      (assert-equal (bh-runtime-bullet-count fight "player") 1)
+      (bh-runtime-clear-bullets fight nil)
+      (assert-equal (bh-runtime-bullet-count fight "player") 0)
+      ; clearing the same empty pool is harmless
+      (assert (not (null? (bh-runtime-clear-bullets fight "enemy"))))
+
+    ; --- ring radius: bullets spawn on a circle around the attacker ---
+    (bh-runtime-clear-bullets runtime "enemy")
+    (entity-set attacker "x" 0)
+    (entity-set attacker "z" 0)
+    (entity-set attacker "facing-angle" 0)
+    (assert (bh-step-valid? (list "ring" "orb" 4 5 "facing" 0)))
+    (assert (bh-step-valid? (list "ring" "orb" 4 5 "facing" 0 0.75)))
+    (assert (not (bh-step-valid? (list "ring" "orb" 4 5 "facing" 0 -0.5))))
+    (let ((runner (bh-pattern-run runtime attacker target
+                    (bh-pattern-make "ring-radius-test" "Ring Radius" #f
+                      (list (list "ring" "orb" 4 5 "facing" 0 0.75))))))
+      (bh-runtime-update runtime 0.01)
+      (let ((bullets (bh-test-active-bullets runtime "enemy")))
+        (assert-equal (length bullets) 4)
+        (for-each
+          (lambda (bullet)
+            (let* ((bx (entity-get bullet "x"))
+                   (bz (entity-get bullet "z"))
+                   (vx (entity-get bullet "vx"))
+                   (vz (entity-get bullet "vz"))
+                   (speed (sqrt (+ (* vx vx) (* vz vz)))))
+              ; Bullet centre has moved radius + speed*dt from the attacker.
+              (assert (< (abs (- (sqrt (+ (* bx bx) (* bz bz))) (+ 0.75 (* speed 0.01))))
+                         0.0001))))
+          bullets))
+      (assert (bh-runner-done? runner))
+      (bh-runtime-clear-bullets runtime "enemy"))
+
+    ; --- draw records: flat 13-number streams ---
+    (bh-define-bullet showcase "orb" 0.25 7 2.0 0.2 0.4 0.6 1)
+    (bh-spawn-bullet showcase "enemy" "orb" 1.5 0.8 -2.0 0 0)
+    (let ((records (bh-bullet-records showcase "enemy")))
+      (assert-equal (length records) 13)
+      (assert-equal (nth 0 records) 1.5)
+      (assert-equal (nth 1 records) 0.8)
+      (assert-equal (nth 2 records) -2.0)
+      (assert-equal (nth 3 records) 0.5)
+      (assert-equal (nth 4 records) 0.5)
+      (assert-equal (nth 5 records) 0.5)
+      (assert-equal (nth 9 records) 0.2)
+      (assert-equal (nth 10 records) 0.4)
+      (assert-equal (nth 11 records) 0.6)
+      ; Optional size scale for model-normalized bullet records.
+      (let ((scaled (bh-bullet-records showcase "enemy" 0.5)))
+        (assert-equal (nth 3 scaled) 0.25)
+        (assert-equal (nth 4 scaled) 0.25)
+        (assert-equal (nth 5 scaled) 0.25))
+      ; Moving bullets carry velocity yaw for projectile model orientation.
+      (bh-runtime-clear-bullets showcase "enemy")
+      (bh-spawn-bullet showcase "enemy" "orb" 2.0 0.8 0.0 3.141592653589793 10)
+      (let ((moving (bh-bullet-records showcase "enemy")))
+        (assert-equal (length moving) 13)
+        (assert (< (abs (- (abs (nth 6 moving)) 180.0)) 0.01)))
+    (bh-runtime-clear-bullets showcase "enemy")
+    (assert-equal (bh-bullet-records showcase "enemy") nil))
+
+  (print "Bullet-hell runtime tests passed"))))
+
+(define (render) nil)

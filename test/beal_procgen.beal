@@ -1,0 +1,443 @@
+; Pure BEAL procedural asset pipeline tests: PNG writer, texture operators,
+; mesh generator and GLB serializer.
+(load-file "beal/core.beal")
+(load-file "beal/prelude.beal")
+(require "examples/lib/texgen.beal")
+(require "examples/lib/meshgen.beal")
+(require "examples/lib/procgen-presets.beal")
+(require "examples/lib/glb-tool.beal")
+
+(define (procgen-u32-le bytes offset)
+  (let ((b0 (nth offset bytes))
+        (b1 (nth (+ offset 1) bytes))
+        (b2 (nth (+ offset 2) bytes))
+        (b3 (nth (+ offset 3) bytes)))
+    (bit-or b0 (bit-or (bit-shl b1 8) (bit-or (bit-shl b2 16)
+                                              (bit-shl b3 24))))))
+
+(define (procgen-check-normal n)
+  (let ((length (sqrt (+ (* (nth 0 n) (nth 0 n))
+                         (* (nth 1 n) (nth 1 n))
+                         (* (nth 2 n) (nth 2 n))))))
+    (assert (< (abs (- length 1)) 0.0001))))
+
+(define (procgen-check-mesh m)
+  (let ((normals (mesh-normals m)))
+    (assert-equal (length normals) (length (mesh-vertices m)))
+    (for-each procgen-check-normal normals))
+  (assert (= (mod (length (mesh-indices m)) 3) 0)))
+
+; ---------------------------------------------------- written asset validation
+
+(define (procgen-string-bytes text)
+  (letrec ((loop (lambda (index acc)
+                   (if (>= index (string-byte-length text))
+                       (reverse acc)
+                       (loop (+ index 1)
+                             (cons (string-byte-code text index) acc))))))
+    (loop 0 nil)))
+
+(define (procgen-u32-be-bytes bytes offset)
+  (bit-or (bit-shl (nth offset bytes) 24)
+          (bit-or (bit-shl (nth (+ offset 1) bytes) 16)
+                  (bit-or (bit-shl (nth (+ offset 2) bytes) 8)
+                          (nth (+ offset 3) bytes)))))
+
+(define (procgen-u16-le-bytes bytes offset)
+  (bit-or (nth offset bytes) (bit-shl (nth (+ offset 1) bytes) 8)))
+
+(define (procgen-slice-bytes bytes start count)
+  (letrec ((loop (lambda (index end acc)
+                   (if (>= index end)
+                       (reverse acc)
+                       (loop (+ index 1) end
+                             (cons (nth index bytes) acc))))))
+    (loop start (+ start count) nil)))
+
+(define (procgen-bytes-equal-range? bytes offset expected)
+  (letrec ((loop (lambda (index items)
+                   (cond
+                     ((null? items) #t)
+                     ((not (equal? (nth (+ offset index) bytes) (car items))) #f)
+                     (else (loop (+ index 1) (cdr items)))))))
+    (loop 0 expected)))
+
+(define (procgen-zlib-stored-decompress data expected-length)
+  ; The BEAL PNG writer emits zlib-wrapped deflate stored blocks. Validate the
+  ; block framing and reconstruct the raw scanline bytes.
+  (letrec
+    ((blocks (lambda (pos acc)
+               (let* ((header (nth pos data))
+                      (final (bit-and header 1))
+                      (btype (bit-and (bit-shr header 1) 3))
+                      (len (procgen-u16-le-bytes data (+ pos 1)))
+                      (nlen (procgen-u16-le-bytes data (+ pos 3))))
+                 (assert (= btype 0))
+                 (assert (= (bit-xor len nlen) 65535))
+                 (let* ((start (+ pos 5))
+                        (chunk (procgen-slice-bytes data start len))
+                        (next (append acc chunk)))
+                   (if (= final 1)
+                       (begin
+                         (let ((adler-pos (+ start len)))
+                           (assert (= (procgen-u32-be-bytes data adler-pos)
+                                      (png-adler32 next)))
+                           next))
+                       (blocks (+ start len) next)))))))
+    (let ((raw (blocks 2 nil)))
+      (assert-equal (length raw) expected-length)
+      raw)))
+
+(define (procgen-validate-png-body bytes expected-width expected-height)
+  (assert (>= (length bytes) 8))
+  (assert (procgen-bytes-equal-range? bytes 0 png-signature))
+  (letrec
+    ((chunks (lambda (offset width height idat done)
+               (if done
+                   (begin
+                     (assert width)
+                     (assert (> (length idat) 0))
+                     (let* ((raw-size (* height (+ 1 (* width 4))))
+                            (raw (procgen-zlib-stored-decompress idat raw-size)))
+                       (assert-equal (length raw)
+                                     (* height (+ 1 (* width 4))))
+                       (letrec
+                         ((rows (lambda (row)
+                                  (if (>= row height)
+                                      #t
+                                      (begin
+                                        (assert (= (nth (* row (+ 1 (* width 4)))
+                                                       raw)
+                                                   0))
+                                        (rows (+ row 1)))))))
+                         (rows 0)
+                         (assert-equal width expected-width)
+                         (assert-equal height expected-height))))
+                   (let* ((length-be (procgen-u32-be-bytes bytes offset))
+                          (chunk-length length-be)
+                          (kind-offset (+ offset 4))
+                          (data-offset (+ offset 8))
+                          (crc-offset (+ data-offset chunk-length)))
+                     (assert (<= (+ crc-offset 4) (length bytes)))
+                     (let ((crc-data
+                             (procgen-slice-bytes bytes kind-offset
+                               (+ 4 chunk-length)))
+                           (stored-crc
+                             (procgen-u32-be-bytes bytes crc-offset)))
+                       (assert (= (png-crc32 crc-data) stored-crc))
+                       (cond
+                         ((procgen-bytes-equal-range?
+                            bytes kind-offset (list 73 72 68 82))
+                          (let ((payload
+                                  (procgen-slice-bytes bytes data-offset
+                                    chunk-length)))
+                            (assert-equal (length payload) 13)
+                            (let ((width (procgen-u32-be-bytes payload 0))
+                                  (height (procgen-u32-be-bytes payload 4))
+                                  (depth (nth 8 payload))
+                                  (color (nth 9 payload))
+                                  (interlace (nth 12 payload)))
+                              (assert-equal depth 8)
+                              (assert-equal color 6)
+                              (assert-equal interlace 0)
+                              (chunks (+ crc-offset 4) width height idat #f))))
+                         ((procgen-bytes-equal-range?
+                            bytes kind-offset (list 73 68 65 84))
+                          (let ((payload
+                                  (procgen-slice-bytes bytes data-offset
+                                    chunk-length)))
+                            (chunks (+ crc-offset 4) width height
+                              (append idat payload) #f)))
+                         ((procgen-bytes-equal-range?
+                            bytes kind-offset (list 73 69 78 68))
+                          (chunks (+ crc-offset 4) width height idat #t))
+                         (else
+                          (chunks (+ crc-offset 4) width height idat #f)))))))))
+    (chunks 8 #f #f nil #f)))
+
+(define (procgen-validate-png-file path width height)
+  (let ((text (file-read path)))
+    (assert (string? text))
+    (procgen-validate-png-body (procgen-string-bytes text) width height)))
+
+(define (procgen-u16-le-string text offset)
+  (bit-or (string-byte-code text offset)
+          (bit-shl (string-byte-code text (+ offset 1)) 8)))
+
+(define (procgen-u32-le-string text offset)
+  (bit-or (string-byte-code text offset)
+          (bit-or (bit-shl (string-byte-code text (+ offset 1)) 8)
+                  (bit-or (bit-shl (string-byte-code text (+ offset 2)) 16)
+                          (bit-shl (string-byte-code text (+ offset 3)) 24)))))
+
+(define (procgen-f32-string text offset)
+  (let* ((u32 (procgen-u32-le-string text offset))
+         (sign (bit-and (bit-shr u32 31) 1))
+         (exponent (bit-and (bit-shr u32 23) 255))
+         (fraction (bit-and u32 8388607))
+         (magnitude
+           (cond
+             ((= exponent 0)
+              (* (/ fraction 8388608) (pow 2.0 -126)))
+             ((= exponent 255)
+              0)
+             (else
+              (* (+ 1 (/ fraction 8388608))
+                 (pow 2.0 (- exponent 127)))))))
+    (if (= sign 1) (- 0 magnitude) magnitude)))
+
+(define (procgen-accessor-values doc binary index components)
+  (let* ((accessors (json-get doc "accessors"))
+         (acc (json-array-get accessors index))
+         (views (json-get doc "bufferViews"))
+         (view (json-array-get views (json-get acc "bufferView")))
+         (start (+ (json-get view "byteOffset" 0)
+                   (json-get acc "byteOffset" 0)))
+         (count (json-get acc "count"))
+         (total (* count components)))
+    (letrec
+      ((loop (lambda (i acc-values)
+               (if (>= i total)
+                   (reverse acc-values)
+                   (loop (+ i 1)
+                         (cons (procgen-f32-string binary
+                                 (+ start (* i 4)))
+                               acc-values))))))
+      (loop 0 nil))))
+
+(define (procgen-validate-glb-file path)
+  (let* ((text (file-read path))
+         (loaded (glb-load-string text))
+         (doc (nth 0 loaded))
+         (binary (nth 1 loaded))
+         (prim (json-array-get
+                 (json-get (json-array-get (json-get doc "meshes") 0)
+                           "primitives")
+                 0))
+         (attrs (json-get prim "attributes"))
+         (vertices (json-get (json-array-get (json-get doc "accessors")
+                                             (json-get attrs "POSITION"))
+                             "count"))
+         (index-count (json-get (json-array-get (json-get doc "accessors")
+                                                (json-get prim "indices"))
+                                "count"))
+         (positions (procgen-accessor-values doc binary
+                      (json-get attrs "POSITION") 3))
+         (normals (procgen-accessor-values doc binary
+                    (json-get attrs "NORMAL") 3))
+         (uvs (procgen-accessor-values doc binary
+                (json-get attrs "TEXCOORD_0") 2)))
+    (assert (> vertices 0))
+    (assert-equal (mod index-count 3) 0)
+    (assert-equal (length positions) (* vertices 3))
+    (assert-equal (length normals) (* vertices 3))
+    (assert-equal (length uvs) (* vertices 2))
+    (letrec
+      ((check-normals (lambda (i)
+                        (if (>= i vertices)
+                            #t
+                            (let* ((x (nth (* i 3) normals))
+                                   (y (nth (+ (* i 3) 1) normals))
+                                   (z (nth (+ (* i 3) 2) normals))
+                                   (len (sqrt (+ (* x x) (* y y) (* z z)))))
+                              (assert (< (abs (- len 1)) 0.0001))
+                              (check-normals (+ i 1)))))))
+      (check-normals 0))
+    (let* ((indices-acc (json-array-get (json-get doc "accessors")
+                                        (json-get prim "indices")))
+           (indices-view (json-array-get (json-get doc "bufferViews")
+                                         (json-get indices-acc "bufferView")))
+           (indices-start (+ (json-get indices-view "byteOffset" 0)
+                             (json-get indices-acc "byteOffset" 0)))
+           (indices-comp (json-get indices-acc "componentType"))
+           (indices-size (if (= indices-comp 5123) 2 4)))
+      (letrec
+        ((check-indices (lambda (i)
+                          (if (>= i index-count)
+                              #t
+                              (let* ((offset (+ indices-start
+                                               (* i indices-size)))
+                                     (value (if (= indices-size 2)
+                                                (procgen-u16-le-string binary
+                                                  offset)
+                                                (procgen-u32-le-string binary
+                                                  offset))))
+                                (assert (< value vertices))
+                                (check-indices (+ i 1)))))))
+        (check-indices 0)))
+    (let* ((image (json-array-get (json-get doc "images") 0))
+           (image-view (json-array-get (json-get doc "bufferViews")
+                                       (json-get image "bufferView")))
+           (image-start (json-get image-view "byteOffset" 0))
+           (image-len (json-get image-view "byteLength"))
+           (image-bytes
+             (glb-string-slice-bytes binary image-start image-len)))
+      (assert-equal (json-get image "mimeType") "image/png")
+      (procgen-validate-png-body image-bytes 16 16))))
+
+(define (update dt)
+  ; Known CRC32 / Adler-32 vectors.
+  (assert-equal (png-crc32 (png-ascii-bytes "123456789")) 3421780262)
+  (assert-equal (png-adler32 (png-ascii-bytes "Wikipedia")) 300286872)
+
+  ; PNG container basics.
+  (let* ((pixels (list 255 0 0 255  0 255 0 255
+                       0 0 255 255  255 255 255 128))
+         (png (png-encode-rgba 2 2 pixels)))
+    (assert-equal (png-take png 8) png-signature)
+    (assert (> (length png) 60))
+    ; IHDR length (4 bytes big-endian) at offset 8 = 13.
+    (assert-equal (png-take (png-drop png 8) 4) (list 0 0 0 13))
+    ; IEND is the final 12 bytes: length 0, "IEND", CRC 1149506774.
+    (assert-equal (png-take (png-drop png (- (length png) 12)) 8)
+                  (list 0 0 0 0 73 69 78 68))
+    (assert-equal (png-take (png-drop png (- (length png) 4)) 4)
+                  (png-u32-be (png-crc32 (png-ascii-bytes "IEND")))))
+
+  ; Texture operators: solid, gradient, multiply/add, blend, tint, invert.
+  (let* ((solid (tex-solid 4 4 10 20 30 255))
+         (px (tex-pixels solid)))
+    (assert-equal (length px) 64)
+    (assert-equal (png-take px 8) (list 10 20 30 255 10 20 30 255)))
+  (let* ((grad (tex-gradient 4 4 (list 0 0 0 255) (list 255 0 0 255) "x"))
+         (px (tex-pixels grad)))
+    (assert-equal (nth 0 px) 0)
+    (assert-equal (nth (- (length px) 4) px) 255))
+  (let* ((a (tex-solid 2 2 100 100 100 255))
+         (b (tex-solid 2 2 128 128 128 255))
+         (product (tex-pixels (tex-multiply a b)))
+         (sum (tex-pixels (tex-add (tex-solid 2 2 200 200 200 255) b)))
+         (mixed (tex-pixels (tex-blend a b 0.5)))
+         (tinted (tex-pixels (tex-tint a 0.5 1.0 0.0)))
+         (inverted (tex-pixels (tex-invert (tex-solid 2 2 0 100 255 255)))))
+    (assert-equal (nth 0 product) 50)
+    (assert-equal (nth 0 sum) 255)
+    (assert-equal (nth 0 mixed) 114)
+    (assert-equal (nth 0 tinted) 50)
+    (assert-equal (nth 1 tinted) 100)
+    (assert-equal (nth 2 tinted) 0)
+    (assert-equal (nth 0 inverted) 255)
+    (assert-equal (nth 1 inverted) 155)
+    (assert-equal (nth 2 inverted) 0))
+
+  ; tex-map passes real pixel coordinates.
+  (let ((mapped (tex-pixels
+                  (tex-map (tex-solid 2 2 0 0 0 255)
+                    (lambda (x y r g b a) (list (+ x (* 2 y)) 0 0 255))))))
+    (assert-equal mapped (list 0 0 0 255 1 0 0 255
+                                2 0 0 255 3 0 0 255)))
+
+  ; Fast 3-tap blur row matches a wrapped 1-row average.
+  (let* ((row (list 255 0 0 255 0 0 0 255 0 0 0 255 0 0 0 255))
+         (blurred (tex-pixels (tex-blur (tex-image 4 1 row) 1))))
+    (assert-equal (nth 0 blurred) 85)
+    (assert-equal (nth 4 blurred) 85)
+    (assert-equal (nth 8 blurred) 0)
+    (assert-equal (nth 12 blurred) 85))
+
+  ; Deterministic periodic noise.
+  (let ((a (tex-pixels (tex-noise 8 8 7 2 2)))
+        (b (tex-pixels (tex-noise 8 8 7 2 2)))
+        (c (tex-pixels (tex-noise 8 8 8 2 2))))
+    (assert-equal a b)
+    (assert (not (equal? a c)))
+    (assert (< (abs (- (tex-fbm 0 3 8 8 7 2 2) (tex-fbm 8 3 8 8 7 2 2))) 0.0000001)))
+
+  ; Box blur keeps constants and spreads a highlight.
+  (let* ((constant (tex-pixels (tex-blur (tex-solid 4 4 90 90 90 255) 1)))
+         (spike-pixels (append (list 255 0 0 255) (map (lambda (i) 0) (make-count 60))))
+         (spread (tex-pixels (tex-blur (tex-image 4 4 spike-pixels) 1))))
+    ; All constant pixels stayed at 90.
+    (for-each (lambda (i) (assert-equal (nth i constant) 90))
+              (list 0 4 8 12 16))
+    ; Neighbour of the red pixel now has non-zero red.
+    (assert (> (nth 4 spread) 0))
+    (assert (< (nth 4 spread) 255)))
+
+  ; Cell noise and newer image operators.
+  (let* ((cells (tex-cells 8 8 5 3))
+         (cells-b (tex-cells 8 8 5 3))
+         (cells-c (tex-cells 8 8 6 3))
+         (twirled (tex-twirl (tex-gradient 8 8 (list 0 0 0 255)
+                                          (list 255 255 255 255) "x") 0.5 1.0))
+         (distorted (tex-distort cells-b twirled 2.0))
+         (toned (tex-saturate
+                  (tex-contrast-brightness cells 1.5 0.1) 0.5)))
+    (assert-equal (length (tex-pixels cells)) (* 8 8 4))
+    (assert-equal (tex-pixels cells) (tex-pixels cells-b))
+    (assert (not (equal? (tex-pixels cells) (tex-pixels cells-c))))
+    (assert-equal (length (tex-pixels distorted)) (* 8 8 4))
+    (assert-equal (length (tex-pixels toned)) (* 8 8 4)))
+
+  ; Mesh primitives / modifiers.
+  (let ((box (mesh-box 1 2 3)))
+    (assert-equal (length (mesh-vertices box)) 24)
+    (assert-equal (length (mesh-faces box)) 6)
+    (assert-equal (length (mesh-indices box)) 36)
+    (procgen-check-mesh box))
+  (let ((boxed (mesh-subdivide (mesh-box 1 2 1))))
+    (assert-equal (length (mesh-vertices boxed)) 54)
+    (assert-equal (length (mesh-faces boxed)) 24)
+    (assert-equal (length (mesh-indices boxed)) 144)
+    (procgen-check-mesh boxed))
+  (let ((cyl (mesh-cylinder 1 2 8)))
+    (assert-equal (length (mesh-vertices cyl)) 20)
+    (assert-equal (length (mesh-faces cyl)) 24)
+    (assert-equal (length (mesh-indices cyl)) 96)
+    (procgen-check-mesh cyl))
+  (let ((sphere (mesh-sphere 1 8 4)))
+    (assert-equal (length (mesh-vertices sphere)) 45)
+    (assert-equal (length (mesh-faces sphere)) 32)
+    (assert-equal (length (mesh-indices sphere)) 192)
+    (procgen-check-mesh sphere))
+  (let ((moved (mesh-translate (mesh-box 1 2 3) 10 0 0)))
+    (let ((bounds (mesh-bounds (mesh-vertices moved))))
+      (assert (< (abs (- (nth 0 bounds) 9.5)) 0.0001))
+      (assert (< (abs (- (nth 3 bounds) 10.5)) 0.0001))))
+  (let* ((grid (mesh-grid 2 2 2 2)))
+    (assert-equal (length (mesh-vertices grid)) 9)
+    (assert-equal (length (mesh-faces grid)) 4)
+    (procgen-check-mesh grid))
+  (let ((merged (mesh-merge (mesh-box 1 1 1) (mesh-grid 2 2 1 1))))
+    (assert-equal (length (mesh-vertices merged)) 28)
+    (assert-equal (length (mesh-faces merged)) 7)
+    (assert-equal (length (mesh-indices merged)) 42)
+    (procgen-check-mesh merged))
+  (let* ((base (mesh-cylinder 1 2 6))
+         (shaped (mesh-displace (mesh-twist-taper base 45 0.3) 0.1 4))
+         (arrayed (mesh-array shaped 2 3 0 0)))
+    (assert (> (length (mesh-vertices arrayed))
+               (length (mesh-vertices shaped))))
+    (procgen-check-mesh arrayed))
+
+  ; Write real assets and validate them from disk in BEAL.
+  (let* ((png-path (user-data-path "procgen/texture.png"))
+         (glb-path (user-data-path "procgen/mesh.glb"))
+         (img (procgen-stone-recipe 16 16))
+         (png-bytes (png-encode-rgba 16 16 (tex-pixels img)))
+         (mesh (procgen-pillar-mesh 8))
+         (glb-bytes (mesh-glb-bytes mesh png-bytes)))
+    (assert (png-write-rgba png-path 16 16 (tex-pixels img)))
+    (assert (mesh-write-glb glb-path mesh png-bytes))
+    ; GLB header and chunk layout.
+    (assert-equal (png-take glb-bytes 4) (list 103 108 84 70))
+    (assert-equal (png-take (png-drop glb-bytes 4) 4) (list 2 0 0 0))
+    (let ((declared (procgen-u32-le glb-bytes 8)))
+      (assert-equal declared (length glb-bytes)))
+    (let* ((json-len (procgen-u32-le glb-bytes 12))
+           (bin-type-offset (+ 24 json-len))
+           (bin-type (png-take (png-drop glb-bytes bin-type-offset) 4)))
+      (assert-equal (png-take (png-drop glb-bytes 16) 4) (list 74 83 79 78))
+      (assert-equal bin-type (list 66 73 78 0)))
+    ; Validate the actual written PNG/GLB files from disk (formerly a
+    ; separate Python helper).
+    (procgen-validate-png-file png-path 16 16)
+    (procgen-validate-glb-file glb-path))
+
+  (print "Procedural asset tests passed"))
+
+(define (make-count n)
+  (letrec ((loop (lambda (i acc) (if (= i 0) acc (loop (- i 1) (cons i acc))))))
+    (loop n nil)))
+
+(define (render) nil)

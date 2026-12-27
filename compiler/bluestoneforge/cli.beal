@@ -1,0 +1,817 @@
+; Blue Stone Forge (BEAL compiler bsfrg) native command-line driver.
+;
+; Modes:
+;   bluestone <source.beal>
+;       top-level load-file -> reader -> expander -> core -> resolve -> ir ->
+;       optimize summary (OK / form count / heap-used / symbol-count)
+;   bluestone --asm <source.beal> <out.s>
+;       compile through closure conversion and x86-64 asm text
+;   bluestone --elf [--target <target>] <source.beal> <out.elf>
+;       compile + BEAL-native assemble + BEAL-native ELF64 write
+;   bluestone --assemble <source.s> <out.elf>
+;       assemble raw Intel-syntax asm text with the BEAL-native assembler/ELF
+;   bluestone --wrap-payload <target> <payload> <out.bfep>
+;       wrap a compiled payload in the versioned BFEP envelope
+;   bluestone --elf --backend <backend> [--target <target>] [--host <path>]
+;            [--host-version <version>] [--project] <source|project> <out-dir>
+;       compile BEAL and emit a runnable bundle next to the matching prebuilt
+;       platform-host binary instead of platform/renderer code in the payload
+;   bluestone --package <target> <host> <host-version> <payload> <out-dir>
+;       package payload envelope + grey-box platform host + bundle manifest
+;   bluestone --inspect-payload <file.bfep>
+;       verify and print envelope metadata and checksums
+;   bluestone --sha256 <file>
+;       print the SHA-256 checksum of a file as lowercase hex
+;   bluestone --help | --version
+;       command-line help / version
+
+(define bsf-version "0.1.0")
+(define cli (args))
+(define argc (arg-count))
+
+(define (bsf-usage)
+  (print "Blue Stone Forge (BEAL compiler bsfrg)")
+  (print "Usage:")
+  (print "  bluestone <source.beal>")
+  (print "  bluestone --asm <source.beal> <out.s>")
+  (print "  bluestone --elf <source.beal> <out.elf>")
+  (print "  bluestone --elf --target <target> <source.beal> <out.elf>")
+  (print "  bluestone --asm --project <dir|manifest.beal> <out.s>")
+  (print "  bluestone --elf --project <dir|manifest.beal> <out.elf>")
+  (print "  bluestone --elf --target <target> --project <dir|manifest.beal> <out.elf>")
+  (print "  bluestone --project <dir|manifest.beal>")
+  (print "  bluestone --assemble <source.s> <out.elf>")
+  (print "  bluestone --elf --backend <backend> [--target <target>] [--host <path>] [--host-version <version>] [--project] <source|project> <out-dir>")
+  (print "  bluestone --wrap-payload <target> <payload> <out.bfep>")
+  (print "  bluestone --package <target> <host> <host-version> <payload> <out-dir>")
+  (print "  bluestone --inspect-payload <file.bfep>")
+  (print "  bluestone --sha256 <file>")
+  (print "  bluestone --help | --version"))
+
+(define (bsf-fail label result code)
+  (print (string->symbol label))
+  (if result (print (nth 1 result)) #t)
+  (exit code))
+
+(define (bsf-print-line text)
+  (print (string->symbol text)))
+
+(define (bsf-load-fail loaded)
+  (if (equal? (nth 2 loaded) "io")
+      (begin (print "IOERR") (exit 2))
+      (begin (print "READERR") (exit 3))))
+
+(define (bsf-pipeline-forms forms src)
+  (let ((expanded (bsfrg-expand-syntax-list-result forms src)))
+    (if (not (nth 0 expanded))
+        (bsf-fail "EXPANDERR" expanded 7)
+        (let ((core-result (bsfrg-lower-syntax-list-result
+                             (nth 1 expanded) src)))
+          (if (not (nth 0 core-result))
+              (bsf-fail "COREERR" core-result 4)
+              (let ((resolve-result (bsfrg-resolve-program-result
+                                      (nth 1 core-result) src)))
+                (if (not (nth 0 resolve-result))
+                    (bsf-fail "RESERR" resolve-result 5)
+                    (let ((anf-result (bsfrg-anf-lower-result
+                                       (nth 1 resolve-result) src)))
+                      (if (not (nth 0 anf-result))
+                          (bsf-fail "ANFERR" anf-result 6)
+                          (list #t (bsfrg-optimize
+                                     (nth 1 anf-result))))))))))))
+
+(define (bsf-pipeline in-path)
+  (let ((loaded (bsfrg-load-beal-source-result in-path)))
+    (if (not (nth 0 loaded))
+        (bsf-load-fail loaded)
+        (bsf-pipeline-forms (nth 1 loaded) in-path))))
+
+(define (bsf-project-pipeline spec)
+  (let ((loaded (bsfrg-load-beal-project-result spec)))
+    (if (not (nth 0 loaded))
+        (bsf-load-fail loaded)
+        (bsf-pipeline-forms (nth 1 loaded) (nth 2 loaded)))))
+
+(define (bsf-target-select name)
+  (let ((entry (bsfrg-target-resolve name)))
+    (if (not entry)
+        (begin
+          (print 'TARGETERR)
+          (print (string-append "Unknown Blue Stone Forge target: " name))
+          (exit 13))
+        (if (not (bsfrg-target-usable? entry))
+            (begin
+              (print 'TARGETERR)
+              (print (string-append "Blue Stone Forge target is planned but not yet implemented: "
+                                    (bsfrg-target-id entry)))
+              (exit 13))
+            entry))))
+
+(define (bsf-target-x86-entry target-entry)
+  (if (and target-entry
+           (not (equal? (bsfrg-target-arch target-entry) "x86_64")))
+      (begin
+        (print 'TARGETERR)
+        (print (string-append "Blue Stone Forge backend not implemented for target: "
+                              (bsfrg-target-id target-entry)))
+        (exit 13))
+      #t))
+
+(define (bsf-compile-asm-forms-target forms src target-entry)
+  (bsf-target-x86-entry target-entry)
+  (let* ((pipeline (bsf-pipeline-forms forms src))
+         (closure (bsfrg-closure-convert-result (nth 1 pipeline) src))
+         (os (if (and target-entry
+                      (equal? (bsfrg-target-os target-entry) "windows"))
+                 "windows"
+                 "linux")))
+    (if (not (nth 0 closure))
+        (bsf-fail "CLOSUREERR" closure 8)
+        (let ((asm (bsfrg-x86-compile-program-result-for-os
+                     (nth 1 closure) src os)))
+          (if (not (nth 0 asm))
+              (bsf-fail "X86ERR" asm 9)
+              asm)))))
+
+(define (bsf-compile-asm-forms forms src)
+  (bsf-compile-asm-forms-target forms src nil))
+
+(define (bsf-compile-asm src)
+  (let ((loaded (bsfrg-load-beal-source-result src)))
+    (if (not (nth 0 loaded))
+        (bsf-load-fail loaded)
+        (bsf-compile-asm-forms (nth 1 loaded) src))))
+
+(define (bsf-compile-project-asm spec)
+  (let ((loaded (bsfrg-load-beal-project-result spec)))
+    (if (not (nth 0 loaded))
+        (bsf-load-fail loaded)
+        (bsf-compile-asm-forms (nth 1 loaded) (nth 2 loaded)))))
+
+(define (bsf-asm-elf asm-text file out)
+  (let ((image (bsfrg-asm-assemble-result asm-text file)))
+    (if (not (nth 0 image))
+        (bsf-fail "ASMERR" image 10)
+        (let ((elf (bsfrg-elf64-emit-image-result (nth 1 image))))
+          (if (not (nth 0 elf))
+              (bsf-fail "ELFERR" elf 11)
+              (if (not (bsfrg-elf64-write-file out (nth 1 elf)))
+                  (begin (print "WRITEERR") (exit 12))
+                  elf))))))
+
+(define (bsf-compile-closure-forms forms src)
+  (let* ((pipeline (bsf-pipeline-forms forms src))
+         (closure (bsfrg-closure-convert-result (nth 1 pipeline) src)))
+    (if (not (nth 0 closure))
+        (bsf-fail "CLOSUREERR" closure 8)
+        closure)))
+
+(define (bsf-build-a64-elf-forms forms src out)
+  (let* ((closure (bsf-compile-closure-forms forms src))
+         (elf (bsfrg-a64-compile-elf-result (nth 1 closure) src)))
+    (if (not (nth 0 elf))
+        (bsf-fail "A64ERR" elf 9)
+        (if (not (file-write-bytes out (nth 1 elf)))
+            (begin (print "WRITEERR") (exit 12))
+            elf))))
+
+(define (bsf-build-a64-pe-forms forms src out)
+  (let* ((closure (bsf-compile-closure-forms forms src))
+         (pe (bsfrg-a64-compile-pe-result (nth 1 closure) src)))
+    (if (not (nth 0 pe))
+        (bsf-fail "A64PEERR" pe 9)
+        (if (not (file-write-bytes out (nth 1 pe)))
+            (begin (print "WRITEERR") (exit 12))
+            pe))))
+
+(define (bsf-build-rv-elf-forms forms src out)
+  (let* ((closure (bsf-compile-closure-forms forms src))
+         (elf (bsfrg-rv-compile-elf-result (nth 1 closure) src)))
+    (if (not (nth 0 elf))
+        (bsf-fail "RV64ERR" elf 9)
+        (if (not (file-write-bytes out (nth 1 elf)))
+            (begin (print "WRITEERR") (exit 12))
+            elf))))
+
+(define (bsf-build-win-pe-forms forms src out target-entry)
+  (let* ((asm (bsf-compile-asm-forms-target forms src target-entry))
+         (image (bsfrg-asm-assemble-result-mode (nth 1 asm) src #t)))
+    (if (not (nth 0 image))
+        (bsf-fail "ASMERR" image 10)
+        (let ((pe (bsfrg-pe64-emit-image-result (nth 1 image))))
+          (if (not (nth 0 pe))
+              (bsf-fail "PEERR" pe 11)
+              (if (not (file-write-bytes out (nth 1 pe)))
+                  (begin (print "WRITEERR") (exit 12))
+                  pe))))))
+
+(define (bsf-object-label target-entry)
+  (if (and target-entry
+           (equal? (bsfrg-target-object-format target-entry) "pe64"))
+      'PE
+      'ELF))
+
+(define (bsf-build-elf-forms-target forms src out target-entry)
+  (let ((arch (if target-entry (bsfrg-target-arch target-entry) "x86_64")))
+    (cond
+      ((equal? arch "x86_64")
+       (if (and target-entry
+                (equal? (bsfrg-target-os target-entry) "windows"))
+           (bsf-build-win-pe-forms forms src out target-entry)
+           (let ((asm (bsf-compile-asm-forms-target forms src target-entry)))
+             (bsf-asm-elf (nth 1 asm) src out))))
+      ((equal? arch "aarch64")
+       (if (and target-entry
+                (equal? (bsfrg-target-os target-entry) "windows"))
+           (bsf-build-a64-pe-forms forms src out)
+           (bsf-build-a64-elf-forms forms src out)))
+      ((equal? arch "riscv64")
+       (bsf-build-rv-elf-forms forms src out))
+      (else
+       (begin
+         (print 'TARGETERR)
+         (print (string-append "Blue Stone Forge backend not implemented for target: "
+                               (bsfrg-target-id target-entry)))
+         (exit 13))))))
+
+(define (bsf-build-elf-forms forms src out)
+  (bsf-build-elf-forms-target forms src out nil))
+
+(define (bsf-build-elf src out)
+  (let ((loaded (bsfrg-load-beal-source-result src)))
+    (if (not (nth 0 loaded))
+        (bsf-load-fail loaded)
+        (bsf-build-elf-forms (nth 1 loaded) src out))))
+
+(define (bsf-build-elf-target src out target-entry)
+  (let ((loaded (bsfrg-load-beal-source-result src)))
+    (if (not (nth 0 loaded))
+        (bsf-load-fail loaded)
+        (bsf-build-elf-forms-target (nth 1 loaded) src out target-entry))))
+
+(define (bsf-build-project-elf spec out)
+  (let ((loaded (bsfrg-load-beal-project-result spec)))
+    (if (not (nth 0 loaded))
+        (bsf-load-fail loaded)
+        (bsf-build-elf-forms (nth 1 loaded) (nth 2 loaded) out))))
+
+(define (bsf-build-project-elf-target spec out target-entry)
+  (let ((loaded (bsfrg-load-beal-project-result spec)))
+    (if (not (nth 0 loaded))
+        (bsf-load-fail loaded)
+        (bsf-build-elf-forms-target (nth 1 loaded) (nth 2 loaded) out
+                                    target-entry))))
+
+(define (bsf-assemble-file src out)
+  (if (not (file-exists? src))
+      (begin (print "IOERR") (exit 2))
+      (let ((asm (file-read src)))
+        (if (null? asm)
+            (begin (print "IOERR") (exit 2))
+            (bsf-asm-elf asm src out)))))
+
+; ------------------------------------------------------- package commands
+
+(define (bsf-read-text-or-fail path)
+  (if (not (file-exists? path))
+      (begin (print "IOERR") (exit 2))
+      (let ((text (file-read path)))
+        (if (null? text)
+            (begin (print "IOERR") (exit 2))
+            text))))
+
+(define (bsf-sha256-file path)
+  (let ((text (bsf-read-text-or-fail path)))
+    (bsf-print-line (bsfrg-package-sha256-hex text))
+    (exit 0)))
+
+(define (bsf-write-envelope out header-bytes payload-text)
+  (let* ((tmp (string-append out ".hdr.tmp"))
+         (header-ok (file-write-bytes tmp header-bytes)))
+    (if (not header-ok)
+        #f
+        (let ((header-text (file-read tmp)))
+          (file-delete tmp)
+          (if (null? header-text)
+              #f
+              (file-write out (string-append header-text payload-text)))))))
+
+(define (bsf-wrap-payload target payload-path out)
+  (let ((entry (bsfrg-target-resolve target)))
+    (if (not entry)
+        (begin
+          (print 'TARGETERR)
+          (print (string-append "Unknown Blue Stone Forge target: " target))
+          (exit 13))
+        (let* ((text (bsf-read-text-or-fail payload-path))
+               (payload-sha (bsfrg-sha256-string text))
+               (header (bsfrg-payload-header-with-sha
+                         (bsfrg-target-id entry)
+                         bsfrg-host-abi-min-version
+                         bsfrg-host-abi-max-version
+                         bsfrg-capability-default
+                         (string-byte-length text)
+                         payload-sha "" nil)))
+          (if (not (bsf-write-envelope out header text))
+              (begin (print "WRITEERR") (exit 12))
+              (begin
+                (print 'PAYLOAD)
+                (print (+ (length header) (string-byte-length text)))
+                (bsf-print-line (bsfrg-target-id entry))
+                (exit 0)))))))
+
+(define (bsf-inspect-payload path)
+  (let* ((text (bsf-read-text-or-fail path))
+         (bytes (bsfrg-package-string->bytes text))
+         (result (bsfrg-payload-parse-result bytes)))
+    (if (not (nth 0 result))
+        (begin
+          (print 'PAYLOADERR)
+          (print (nth 1 result))
+          (print (nth 2 result))
+          (exit 14))
+        (let ((info (nth 1 result)))
+          (print 'PAYLOAD-OK)
+          (bsf-print-line (string-append "format="
+                   (write-to-string (bsfrg-payload-info-format info))))
+          (bsf-print-line (string-append "min-host-abi="
+                   (write-to-string (bsfrg-payload-info-min-abi info))))
+          (bsf-print-line (string-append "max-host-abi="
+                   (write-to-string (bsfrg-payload-info-max-abi info))))
+          (bsf-print-line (string-append "capabilities="
+                   (write-to-string (bsfrg-payload-info-capabilities info))))
+          (bsf-print-line (string-append "target=" (bsfrg-payload-info-target info)))
+          (bsf-print-line (string-append "host-id=" (bsfrg-payload-info-host-id info)))
+          (bsf-print-line (string-append "payload-length="
+                   (write-to-string
+                     (bsfrg-payload-info-payload-length info))))
+          (bsf-print-line (string-append "payload-sha256="
+                   (bsfrg-package-bytes->hex
+                     (bsfrg-payload-info-payload-sha info))))
+          (bsf-print-line (string-append "header-sha256="
+                   (bsfrg-package-bytes->hex
+                     (bsfrg-payload-info-header-sha info))))
+          (let ((host-sha (bsfrg-payload-info-host-sha info)))
+            (if (null? host-sha)
+                (bsf-print-line "host-sha256=none")
+                (bsf-print-line (string-append "host-sha256="
+                         (bsfrg-package-bytes->hex host-sha)))))
+          (exit 0)))))
+
+(define (bsf-ensure-directory dir)
+  (cond
+    ((file-directory? dir) #t)
+    ((file-exists? dir) #f)
+    (else (mkdir dir))))
+
+(define (bsf-write-bundle label target-id host-version host-text payload-text
+                              out-dir backend)
+  (let* ((host-size (string-byte-length host-text))
+         (payload-size (string-byte-length payload-text))
+         (payload-sha (bsfrg-sha256-string payload-text))
+         (host-sha (bsfrg-sha256-string host-text))
+         (header (bsfrg-payload-header-with-sha
+                   target-id
+                   bsfrg-host-abi-min-version
+                   bsfrg-host-abi-max-version
+                   bsfrg-capability-default
+                   payload-size payload-sha
+                   bsfrg-host-artifact-kind
+                   host-sha))
+         (payload-out (bsfrg-package-join-dir out-dir "payload.bfep"))
+         (host-out (bsfrg-package-join-dir out-dir "platform-host"))
+         (manifest-out (bsfrg-package-join-dir out-dir "manifest.beal"))
+         (manifest (bsfrg-package-manifest
+                     target-id bsfrg-capability-default
+                     "payload.bfep" payload-size
+                     (bsfrg-package-bytes->hex payload-sha)
+                     "platform-host" bsfrg-host-artifact-kind
+                     host-version host-size
+                     (bsfrg-package-bytes->hex host-sha)
+                     bsfrg-host-abi-max-version)))
+    (if (not (bsf-ensure-directory out-dir))
+        (begin (print "WRITEERR") (exit 12))
+        (if (not (bsf-write-envelope payload-out header payload-text))
+            (begin (print "WRITEERR") (exit 12))
+            (if (not (file-write host-out host-text))
+                (begin (print "WRITEERR") (exit 12))
+                (if (not (file-chmod host-out 493))
+                    (begin (print "WRITEERR") (exit 12))
+                    (if (not (file-write manifest-out manifest))
+                        (begin (print "WRITEERR") (exit 12))
+                        (begin
+                          (print (string->symbol label))
+                          (bsf-print-line (string-append "target=" target-id))
+                          (if backend
+                              (bsf-print-line (string-append "backend=" backend))
+                              #t)
+                          (bsf-print-line "payload-file=payload.bfep")
+                          (bsf-print-line (string-append "payload-bytes="
+                                   (write-to-string payload-size)))
+                          (bsf-print-line (string-append "payload-sha256="
+                                   (bsfrg-package-bytes->hex payload-sha)))
+                          (bsf-print-line "host-file=platform-host")
+                          (bsf-print-line (string-append "host-version=" host-version))
+                          (bsf-print-line (string-append "host-bytes="
+                                   (write-to-string host-size)))
+                          (bsf-print-line (string-append "host-sha256="
+                                   (bsfrg-package-bytes->hex host-sha)))
+                          #t))))))))
+
+(define (bsf-package target host-binary host-version payload-path out-dir)
+  (let ((entry (bsfrg-target-resolve target)))
+    (if (not entry)
+        (begin
+          (print 'TARGETERR)
+          (print (string-append "Unknown Blue Stone Forge target: " target))
+          (exit 13))
+        (let* ((host-text (bsf-read-text-or-fail host-binary))
+               (payload-text (bsf-read-text-or-fail payload-path)))
+          (bsf-write-bundle "PACKAGED" (bsfrg-target-id entry) host-version
+                            host-text payload-text out-dir nil)
+          (exit 0)))))
+
+; ------------------------------------------- backend-aware compile bundles
+
+(define (bsf-cli-contains? items target)
+  (cond
+    ((null? items) #f)
+    ((equal? (car items) target) #t)
+    (else (bsf-cli-contains? (cdr items) target))))
+
+(define (bsf-path-last-separator text index)
+  (if (< index 0)
+      -1
+      (let ((code (string-byte-code text index)))
+        (if (or (= code 47) (= code 92))
+            index
+            (bsf-path-last-separator text (- index 1))))))
+
+(define (bsf-path-dirname path)
+  (let ((slash (bsf-path-last-separator path (- (string-byte-length path) 1))))
+    (if (< slash 0)
+        "."
+        (if (= slash 0)
+            "/"
+            (string-byte-take path slash)))))
+
+(define (bsf-path-basename path)
+  (let ((slash (bsf-path-last-separator path (- (string-byte-length path) 1))))
+    (if (< slash 0)
+        path
+        (string-byte-drop path (+ slash 1)))))
+
+(define (bsf-list-set items index value)
+  (cond
+    ((null? items) nil)
+    ((= index 0) (cons value (cdr items)))
+    (else (cons (car items) (bsf-list-set (cdr items) (- index 1) value)))))
+
+(define (bsf-backend-canonical name)
+  (cond
+    ((or (equal? name "X11") (equal? name "x11")) "X11")
+    ((or (equal? name "SDL3") (equal? name "sdl3")
+         (equal? name "SDL") (equal? name "sdl")) "SDL")
+    ((or (equal? name "WIN32") (equal? name "win32")) "WIN32")
+    ((or (equal? name "HEADLESS") (equal? name "headless")) "HEADLESS")
+    (else "invalid")))
+
+(define (bsf-bundle-default-target backend)
+  (if (equal? backend "WIN32")
+      "x86_64-windows-win64"
+      "x86_64-linux-sysv"))
+
+(define (bsf-backend-target-compatible backend entry)
+  (let ((os (bsfrg-target-os entry)))
+    (cond
+      ((equal? backend "WIN32") (equal? os "windows"))
+      ((equal? backend "X11") (equal? os "linux"))
+      ((equal? backend "SDL") (equal? os "linux"))
+      ((equal? backend "HEADLESS") (equal? os "linux"))
+      (else #f))))
+
+(define (bsf-bundle-parse-loop index count state)
+  (if (>= index count)
+      state
+      (let ((token (nth index cli)))
+        (cond
+          ((or (equal? token "--help") (equal? token "-h"))
+           (bsf-usage)
+           (exit 0))
+          ((equal? token "--target")
+           (if (< (+ index 1) count)
+               (bsf-bundle-parse-loop (+ index 2) count
+                 (bsf-list-set state 0 (nth (+ index 1) cli)))
+               (begin (print 'USAGE) (exit 5))))
+          ((equal? token "--backend")
+           (if (< (+ index 1) count)
+               (bsf-bundle-parse-loop (+ index 2) count
+                 (bsf-list-set state 1 (nth (+ index 1) cli)))
+               (begin (print 'USAGE) (exit 5))))
+          ((equal? token "--host")
+           (if (< (+ index 1) count)
+               (bsf-bundle-parse-loop (+ index 2) count
+                 (bsf-list-set state 2 (nth (+ index 1) cli)))
+               (begin (print 'USAGE) (exit 5))))
+          ((equal? token "--host-version")
+           (if (< (+ index 1) count)
+               (bsf-bundle-parse-loop (+ index 2) count
+                 (bsf-list-set state 3 (nth (+ index 1) cli)))
+               (begin (print 'USAGE) (exit 5))))
+          ((equal? token "--project")
+           (if (< (+ index 1) count)
+               (bsf-bundle-parse-loop (+ index 2) count
+                 (bsf-list-set state 4 (nth (+ index 1) cli)))
+               (begin (print 'USAGE) (exit 5))))
+          ((and (> (string-byte-length token) 0)
+                (= (string-byte-code token 0) 45))
+           (begin (print 'USAGE) (exit 5)))
+          ((and (null? (nth 4 state)) (null? (nth 5 state)))
+           (bsf-bundle-parse-loop (+ index 1) count
+             (bsf-list-set state 5 token)))
+          ((null? (nth 6 state))
+           (bsf-bundle-parse-loop (+ index 1) count
+             (bsf-list-set state 6 token)))
+          (else (begin (print 'USAGE) (exit 5)))))))
+
+(define (bsf-host-candidates backend target-id)
+  (let ((exe-dir (bsf-path-dirname (nth 0 cli))))
+    (append
+      (list (bsfrg-package-join-dir exe-dir "platform-host")
+            (bsfrg-package-join-dir exe-dir "platform-host.exe"))
+      (cond
+        ((equal? backend "X11")
+         (list "build/linux-x11/bin/platform-host"))
+        ((equal? backend "SDL")
+         (list "build/linux-debug/bin/platform-host"
+               "build/linux-release/bin/platform-host"))
+        ((equal? backend "WIN32")
+         (list "build/windows-wine/bin/platform-host.exe"))
+        ((equal? target-id "aarch64-linux-aapcs64")
+         (list "build/linux-aarch64/bin/platform-host"))
+        ((equal? target-id "riscv64-linux-lp64d")
+         (list "build/linux-riscv64/bin/platform-host"))
+        (else
+         (list "build/linux-headless-release/bin/platform-host"
+               "build/linux-headless/bin/platform-host"))))))
+
+(define (bsf-fail-host message)
+  (print 'HOSTERR)
+  (print message)
+  (exit 16))
+
+(define (bsf-host-meta-path host)
+  (let* ((dir (bsf-path-dirname host))
+         (parent-base (bsf-path-basename dir)))
+    (if (equal? parent-base "bin")
+        (bsfrg-package-join-dir (bsf-path-dirname dir)
+                                "platform-host.meta.beal")
+        (bsfrg-package-join-dir dir "platform-host.meta.beal"))))
+
+(define (bsf-read-host-meta host)
+  (let ((path (bsf-host-meta-path host)))
+    (if (file-exists? path)
+        (let ((data (read-data-file path)))
+          (if (pair? data) (cdr data) nil))
+        nil)))
+
+(define (bsf-meta-find-field fields key)
+  (cond
+    ((null? fields) nil)
+    ((not (pair? (car fields))) (bsf-meta-find-field (cdr fields) key))
+    ((equal? (car (car fields)) key)
+     (if (pair? (cdr (car fields))) (nth 1 (car fields)) nil))
+    (else (bsf-meta-find-field (cdr fields) key))))
+
+(define (bsf-host-meta-compatible? host backend target-id)
+  (let ((meta (bsf-read-host-meta host)))
+    (if (null? meta)
+        #t
+        (let ((meta-backend (bsf-meta-find-field meta 'backend))
+              (meta-target (bsf-meta-find-field meta 'target)))
+          (and (or (not (string? meta-backend))
+                   (equal? meta-backend backend))
+               (or (not (string? meta-target))
+                   (equal? meta-target target-id)))))))
+
+(define (bsf-find-matching-host paths backend target-id)
+  (cond
+    ((null? paths) nil)
+    ((not (file-exists? (car paths)))
+     (bsf-find-matching-host (cdr paths) backend target-id))
+    ((bsf-host-meta-compatible? (car paths) backend target-id)
+     (car paths))
+    (else
+     (bsf-find-matching-host (cdr paths) backend target-id))))
+
+(define (bsf-resolve-host host-opt backend target-id)
+  (if (and (string? host-opt) (> (string-byte-length host-opt) 0))
+      (if (file-exists? host-opt)
+          host-opt
+          (bsf-fail-host (string-append "Platform host not found: " host-opt)))
+      (let ((env-host (getenv "BFE_PLATFORM_HOST")))
+        (if (and (string? env-host) (> (string-byte-length env-host) 0))
+            (if (file-exists? env-host)
+                env-host
+                (bsf-fail-host
+                  (string-append "Platform host not found: " env-host)))
+            (let ((found (bsf-find-matching-host
+                           (bsf-host-candidates backend target-id)
+                           backend target-id)))
+              (if found
+                  found
+                  (bsf-fail-host
+                    (string-append "No prebuilt platform-host found for backend "
+                                   backend "; pass --host <path>"))))))))
+
+(define (bsf-validate-host-meta meta backend target-id)
+  (if (null? meta)
+      #t
+      (let ((meta-backend (bsf-meta-find-field meta 'backend))
+            (meta-target (bsf-meta-find-field meta 'target)))
+        (if (and (string? meta-backend)
+                 (not (equal? meta-backend backend)))
+            (bsf-fail-host
+              (string-append "Platform host backend mismatch: expected "
+                             backend ", got " meta-backend))
+            (if (and (string? meta-target)
+                     (not (equal? meta-target target-id)))
+                (bsf-fail-host
+                  (string-append "Platform host target mismatch: expected "
+                                 target-id ", got " meta-target))
+                #t)))))
+
+(define (bsf-host-version-value explicit meta)
+  (if (and (string? explicit) (> (string-byte-length explicit) 0))
+      explicit
+      (let ((value (bsf-meta-find-field meta 'version)))
+        (if (string? value) value "0.1.0"))))
+
+(define (bsf-bundle-main state)
+  (let* ((target-opt (nth 0 state))
+         (backend-opt (nth 1 state))
+         (host-opt (nth 2 state))
+         (version-opt (nth 3 state))
+         (project (nth 4 state))
+         (source (nth 5 state))
+         (out (nth 6 state))
+         (backend (if backend-opt
+                      (bsf-backend-canonical backend-opt)
+                      "HEADLESS")))
+    (if (equal? backend "invalid")
+        (begin
+          (print 'BACKENDERR)
+          (print (string-append "Unknown backend: " backend-opt))
+          (exit 15))
+        (let* ((target-name (if target-opt
+                                target-opt
+                                (bsf-bundle-default-target backend)))
+               (entry (bsf-target-select target-name)))
+          (if (not (bsf-backend-target-compatible backend entry))
+              (begin
+                (print 'BACKENDERR)
+                (print (string-append "Backend " backend
+                                      " is incompatible with target "
+                                      target-name))
+                (exit 15))
+              (if (or (and (null? source) (null? project))
+                      (and (not (null? source)) (not (null? project)))
+                      (null? out))
+                  (begin (print 'USAGE) (exit 5))
+                  (let* ((target-id (bsfrg-target-id entry))
+                         (host-path (bsf-resolve-host host-opt backend target-id))
+                         (meta (bsf-read-host-meta host-path)))
+                    (bsf-validate-host-meta meta backend target-id)
+                    (let* ((host-version (bsf-host-version-value version-opt meta))
+                           (tmp (bsfrg-package-join-dir out ".payload.tmp")))
+                      (if (not (bsf-ensure-directory out))
+                          (begin (print "WRITEERR") (exit 12))
+                          (begin
+                            (if (null? project)
+                                (bsf-build-elf-target source tmp entry)
+                                (bsf-build-project-elf-target project tmp entry))
+                            (let* ((payload-text (bsf-read-text-or-fail tmp))
+                                   (host-text (bsf-read-text-or-fail host-path)))
+                              (file-delete tmp)
+                              (bsf-write-bundle "BUNDLED" target-id
+                                                host-version host-text
+                                                payload-text out backend)
+                              (exit 0))))))))))))
+
+(cond
+  ((and (= argc 2) (equal? (nth 1 cli) "--help"))
+   (bsf-usage)
+   (exit 0))
+  ((and (= argc 2) (equal? (nth 1 cli) "-h"))
+   (bsf-usage)
+   (exit 0))
+  ((and (= argc 2) (equal? (nth 1 cli) "--version"))
+   (print (string-append "Blue Stone Forge " bsf-version))
+   (exit 0))
+  ((and (>= argc 3) (equal? (nth 1 cli) "--bundle"))
+   (bsf-bundle-main
+     (bsf-bundle-parse-loop 2 argc (list nil nil nil nil nil nil nil))))
+  ((and (>= argc 4) (equal? (nth 1 cli) "--elf")
+        (bsf-cli-contains? cli "--backend"))
+   (bsf-bundle-main
+     (bsf-bundle-parse-loop 2 argc (list nil nil nil nil nil nil nil))))
+  ((= argc 2)
+   (let ((pipeline (bsf-pipeline (nth 1 cli))))
+     (print 'OK)
+     (print (length (nth 1 pipeline)))
+     (print (heap-used))
+     (print (symbol-count))
+     (exit 0)))
+  ((and (= argc 3) (equal? (nth 1 cli) "--project"))
+   (let ((pipeline (bsf-project-pipeline (nth 2 cli))))
+     (print 'OK)
+     (print (length (nth 1 pipeline)))
+     (print (heap-used))
+     (print (symbol-count))
+     (exit 0)))
+  ((and (= argc 3) (equal? (nth 1 cli) "--sha256"))
+   (bsf-sha256-file (nth 2 cli)))
+  ((and (= argc 3) (equal? (nth 1 cli) "--inspect-payload"))
+   (bsf-inspect-payload (nth 2 cli)))
+  ((and (= argc 5) (equal? (nth 1 cli) "--asm")
+        (equal? (nth 2 cli) "--project"))
+   (let* ((spec (nth 3 cli))
+          (out (nth 4 cli))
+          (asm (bsf-compile-project-asm spec)))
+     (if (not (file-write out (nth 1 asm)))
+         (begin (print "WRITEERR") (exit 12))
+         (begin
+           (print 'ASM)
+           (print (string-byte-length (nth 1 asm)))
+           (print (heap-used))
+           (print (symbol-count))
+           (exit 0)))))
+  ((and (= argc 5) (equal? (nth 1 cli) "--elf")
+        (equal? (nth 2 cli) "--project"))
+   (let* ((spec (nth 3 cli))
+          (out (nth 4 cli))
+          (elf (bsf-build-project-elf spec out)))
+     (print 'ELF)
+     (print (length (nth 1 elf)))
+     (print (heap-used))
+     (print (symbol-count))
+     (exit 0)))
+  ((and (= argc 5) (equal? (nth 1 cli) "--wrap-payload"))
+   (bsf-wrap-payload (nth 2 cli) (nth 3 cli) (nth 4 cli)))
+  ((and (= argc 6) (equal? (nth 1 cli) "--elf")
+        (equal? (nth 2 cli) "--target"))
+   (let* ((entry (bsf-target-select (nth 3 cli)))
+          (src (nth 4 cli))
+          (out (nth 5 cli))
+          (elf (bsf-build-elf-target src out entry)))
+     (print (bsf-object-label entry))
+     (print (length (nth 1 elf)))
+     (print (heap-used))
+     (print (symbol-count))
+     (exit 0)))
+  ((and (= argc 7) (equal? (nth 1 cli) "--elf")
+        (equal? (nth 2 cli) "--target")
+        (equal? (nth 4 cli) "--project"))
+   (let* ((entry (bsf-target-select (nth 3 cli)))
+          (spec (nth 5 cli))
+          (out (nth 6 cli))
+          (elf (bsf-build-project-elf-target spec out entry)))
+     (print (bsf-object-label entry))
+     (print (length (nth 1 elf)))
+     (print (heap-used))
+     (print (symbol-count))
+     (exit 0)))
+  ((and (= argc 7) (equal? (nth 1 cli) "--package"))
+   (bsf-package (nth 2 cli) (nth 3 cli) (nth 4 cli)
+                (nth 5 cli) (nth 6 cli)))
+  ((and (= argc 4) (equal? (nth 1 cli) "--asm"))
+   (let* ((src (nth 2 cli))
+          (out (nth 3 cli))
+          (asm (bsf-compile-asm src)))
+     (if (not (file-write out (nth 1 asm)))
+         (begin (print "WRITEERR") (exit 12))
+         (begin
+           (print 'ASM)
+           (print (string-byte-length (nth 1 asm)))
+           (print (heap-used))
+           (print (symbol-count))
+           (exit 0)))))
+  ((and (= argc 4) (equal? (nth 1 cli) "--elf"))
+   (let* ((src (nth 2 cli))
+          (out (nth 3 cli))
+          (elf (bsf-build-elf src out)))
+     (print 'ELF)
+     (print (length (nth 1 elf)))
+     (print (heap-used))
+     (print (symbol-count))
+     (exit 0)))
+  ((and (= argc 4) (equal? (nth 1 cli) "--assemble"))
+   (let* ((src (nth 2 cli))
+          (out (nth 3 cli))
+          (elf (bsf-assemble-file src out)))
+     (print 'ELF)
+     (print (length (nth 1 elf)))
+     (print (heap-used))
+     (print (symbol-count))
+     (exit 0)))
+  (else (print 'USAGE) (exit 5)))

@@ -1,0 +1,48 @@
+; Built-in runnable engine examples, external worlds discovered through
+; BFE_WORLDS_DIR (folders containing manifest.beal), and legacy local project
+; files dropped into ./projects.
+(define engine-example-project-files
+  (list "BEAL demos/game/ui_showcase.beal"
+        "BEAL demos/game/object_pool_demo.beal"
+        "BEAL demos/game/options_demo.beal"
+        "BEAL demos/game/ui_text_demo.beal"
+        "BEAL demos/game/platformer_demo.beal"
+        "BEAL demos/game/realtime_demo.beal"
+        "BEAL demos/game/variable_print.beal"
+        "BEAL demos/game/main.beal"
+        "BEAL demos/character-editor/main.beal"
+        "BEAL demos/level-editor/main.beal"
+        "BEAL demos/level-editor3d/main.beal"
+        "BEAL demos/game/renderer3d_demo.beal"
+        "BEAL demos/game/procgen_demo.beal"
+        "BEAL demos/game/phantom_camera_demo.beal"
+        "BEAL demos/game/speech_bubble_demo.beal"
+        "BEAL demos/game/cutscene_demo.beal"
+        "BEAL demos/cutscene-editor/main.beal"))
+
+(define (engine-project-file? filename)
+  (let ((size (string-byte-length filename)))
+    (and (>= size 5)
+         (equal? (string-byte-drop filename (- size 5)) ".beal"))))
+
+(define (engine-world-entries)
+  (engine-world-project-entries))
+
+(define (engine-world-project-files)
+  (map (lambda (entry) (nth 2 entry)) (engine-world-entries)))
+
+(define (engine-project-files)
+  (append engine-example-project-files
+          (map (lambda (filename) (string-append "projects/" filename))
+               (filter engine-project-file? (dir-list "projects")))
+          (engine-world-project-files)))
+
+(define (engine-project-title path)
+  (engine-project-title-in path (engine-world-entries)))
+
+(define (engine-project-title-in path entries)
+  (if (null? entries)
+      nil
+      (if (equal? path (nth 2 (car entries)))
+          (nth 1 (car entries))
+          (engine-project-title-in path (cdr entries)))))

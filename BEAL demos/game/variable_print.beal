@@ -1,0 +1,23 @@
+; Visible version of the minimal variable example.
+; Headless check: ./build/game --headless --ticks 1 BEAL demos/game/variable_print.beal
+
+(load-file "examples/lib/text-ui.beal")
+
+(define score 5)
+(define-persistent score-state (entity-create "variable-print"))
+(define-persistent score-reported-init
+  (entity-set score-state "reported" #f))
+
+(define (update dt)
+  (if (not (entity-get score-state "reported"))
+      (begin
+        (print score)
+        (entity-set score-state "reported" #t))))
+
+(define (render)
+  (ui-draw-label 40 40 "BEAL variable example" 800 36 "left" 1 #f)
+  (ui-draw-label 40 105 "This value is defined and displayed by BEAL:" 900 26 "left" 1 #f)
+  (ui-draw-label 40 150 (string-append "score = " (write-to-string score))
+                 900 48 "left" 2 #f)
+  (ui-draw-label 40 230 "Edit score in BEAL demos/game/variable_print.beal and save to hot-reload."
+                 1100 26 "left" 1 #f))

@@ -1,0 +1,2087 @@
+; examples/lib/tscn-viewer.beal
+; Interactive 3D viewer for converted Godot scenes ("bfe-tscn-v1").
+;
+; Scene support:
+; - CSGBox3D boxes, using StandardMaterial3D albedo textures when resolvable
+;   (nearest-filtered, world-triplanar 1-unit tiling like Godot uv1_triplanar).
+; - CSGPolygon3D extruded polygons, triangulated and created as runtime meshes
+;   with StandardMaterial3D albedo textures when resolvable.
+; - WorldEnvironment sky: parses the sky resource (ProceduralSkyMaterial colors,
+;   curves and energy) for the renderer's procedural sky background and sky-lit
+;   ambient mode.
+; - Optional draw-distance culling and GLSL distance fog:
+;     (tscn-viewer-set-draw-distance distance)
+;     (tscn-viewer-set-fog r g b start end)
+;     (tscn-viewer-clear-fog)
+;   Fog blends distant fragments toward the fog color; draw distance also culls
+;   far instances in the renderer.
+; - Lighting toggle (L key): cycles original/sky ambient -> sun-lit -> unlit.
+; - Instanced .glb or .glb-backed .tscn objects loaded via renderer3d (GLB
+;   embedded textures are loaded automatically).
+; - Optional project resolver for scripted/custom objects:
+;     (tscn-viewer-set-instance-resolver fn)
+;   fn is called as (fn scene item) and returns a list of model entries:
+;     (list model-path x y z sx sy sz yaw pitch roll r g b a)
+;   or nil to fall back to generic .tscn/.glb resolution and proxy boxes.
+; - Set the Godot project root for res:// lookups with:
+;     (tscn-viewer-set-res-root "/path/to/godot/project")
+; - Project-local GLB export tweaks:
+;     (tscn-viewer-set-ignore-unlit #t)
+;
+; Instance item layout:
+;   ("instance" x y z yaw scene-path node-name node uniform-scale)
+; Box item layout:
+;   ("box" x y z sx sy sz yaw r g b a texture-path)
+; Polygon item layout:
+;   ("polygon" x y z yaw scale depth texture-path r g b a points)
+;   points is a list of (x y) lists in the CSGPolygon3D local XY plane.
+
+(load-file "examples/lib/input.beal")
+(load-file "examples/lib/text-ui.beal")
+(load-file "examples/lib/math3d.beal")
+(load-file "examples/lib/camera3d.beal")
+(load-file "examples/lib/tscn.beal")
+(load-file "examples/lib/tscn-convert.beal")
+
+(define tscn-viewer-identity (list 1 0 0 0 1 0 0 0 1 0 0 0))
+
+(define-persistent tscn-viewer-state (entity-create "tscn-viewer-state"))
+(define-persistent tscn-viewer-handler (entity-create "tscn-viewer-handler"))
+
+(define (tscn-viewer-set-res-root path)
+  (entity-set tscn-viewer-handler "res-root"
+    (if (string? path) path ""))
+  #t)
+
+(define (tscn-viewer-res-root)
+  (let ((value (entity-get tscn-viewer-handler "res-root")))
+    (if (string? value) value "")))
+
+(define (tscn-viewer-set-instance-resolver fn)
+  (entity-set tscn-viewer-handler "resolver" fn)
+  #t)
+
+(define (tscn-viewer-instance-resolver)
+  (entity-get tscn-viewer-handler "resolver"))
+
+(define (tscn-viewer-set-ignore-unlit flag)
+  (entity-set tscn-viewer-handler "ignore-unlit" (if flag #t #f))
+  #t)
+
+(define (tscn-viewer-ignore-unlit?)
+  (equal? (entity-get tscn-viewer-handler "ignore-unlit") #t))
+
+; Actor instances (stages/actors/actor_*.tscn, or nodes named Actor*) are
+; skipped by default so converted stage scenes stay static environments.
+; World previews can opt in to resolve/draw them.
+(define (tscn-viewer-set-include-actors flag)
+  (entity-set tscn-viewer-handler "include-actors" (if flag #t #f))
+  #t)
+
+(define (tscn-viewer-include-actors?)
+  (equal? (entity-get tscn-viewer-handler "include-actors") #t))
+
+; Optional per-node visibility filter: (fn data node path) -> #t/#f/nil.
+; #t forces visible, #f forces hidden, nil falls back to the scene's visible
+; properties (including inherited parent visibility).
+(define (tscn-viewer-set-visibility-filter fn)
+  (entity-set tscn-viewer-handler "visibility-filter" fn)
+  #t)
+
+(define (tscn-viewer-visibility-filter)
+  (entity-get tscn-viewer-handler "visibility-filter"))
+
+; Optional backdrop drawer called inside the active 3D pass before the scene
+; batches, for skybox/parallax backgrounds (e.g. a distant city citadel).
+(define (tscn-viewer-set-backdrop-drawer fn)
+  (entity-set tscn-viewer-handler "backdrop-drawer" fn)
+  #t)
+
+(define (tscn-viewer-backdrop-drawer)
+  (entity-get tscn-viewer-handler "backdrop-drawer"))
+
+; Optional post-scene drawer called inside the active 3D pass after scene
+; batches, for dynamic props (e.g. an animated cutscene door). The hook can
+; read the current cutscene time from tscn-viewer-state's "scene-time".
+(define (tscn-viewer-set-post-drawer fn)
+  (entity-set tscn-viewer-handler "post-drawer" fn)
+  #t)
+
+(define (tscn-viewer-post-drawer)
+  (entity-get tscn-viewer-handler "post-drawer"))
+
+; Optional per-node transform override: (fn data node path transform) -> transform/nil.
+; Returning nil keeps the scene transform.
+(define (tscn-viewer-set-transform-resolver fn)
+  (entity-set tscn-viewer-handler "transform-resolver" fn)
+  #t)
+
+(define (tscn-viewer-resolve-transform data node path transform)
+  (let ((fn (entity-get tscn-viewer-handler "transform-resolver")))
+    (if fn
+        (let ((result (fn data node path transform)))
+          (if (pair? result) result transform))
+        transform)))
+
+; ------------------------------------------------------------- string helpers
+
+(define (tscn-viewer-contains-loop text part limit index part-length)
+  (if (> index limit)
+      #f
+      (if (equal? (string-byte-take (string-byte-drop text index) part-length) part)
+          #t
+          (tscn-viewer-contains-loop text part limit (+ index 1) part-length))))
+
+(define (tscn-viewer-contains? text part)
+  (let ((n (string-byte-length text))
+        (m (string-byte-length part)))
+    (if (or (= m 0) (> m n))
+        #f
+        (tscn-viewer-contains-loop text part (- n m) 0 m))))
+
+(define (tscn-viewer-ends-with? text suffix)
+  (let ((n (string-byte-length text))
+        (m (string-byte-length suffix)))
+    (and (>= n m)
+         (equal? (string-byte-take (string-byte-drop text (- n m)) m) suffix))))
+
+(define (tscn-viewer-join-path root rel)
+  (if (= (string-byte-length root) 0)
+      rel
+      (let ((last (string-byte-code root (- (string-byte-length root) 1))))
+        (if (or (= last 47) (= last 92))
+            (string-append root rel)
+            (string-append root "/" rel)))))
+
+; Resolve a Godot res:// path against the configured res root.
+(define (tscn-viewer-res-path res)
+  (let ((root (tscn-viewer-res-root)))
+    (if (and (>= (string-byte-length res) 6)
+             (equal? (string-byte-take res 6) "res://"))
+        (tscn-viewer-join-path root (string-byte-drop res 6))
+        res)))
+
+; ------------------------------------------------------------ asset helpers
+
+(define (tscn-viewer-find-section sections tag)
+  (cond
+    ((null? sections) nil)
+    ((equal? (nth 0 (car sections)) tag) (car sections))
+    (else (tscn-viewer-find-section (cdr sections) tag))))
+
+(define (tscn-viewer-field fields key)
+  (let ((entry (assoc key fields)))
+    (if entry (nth 1 entry) nil)))
+
+(define (tscn-viewer-section-path-by-id sections id)
+  (if (null? sections)
+      nil
+      (let ((section (car sections)))
+        (if (and (equal? (nth 0 section) "ext_resource")
+                 (equal? (tscn-viewer-field (nth 1 section) "id") id))
+            (tscn-viewer-field (nth 1 section) "path")
+            (tscn-viewer-section-path-by-id (cdr sections) id)))))
+
+(define (tscn-viewer-color-list value)
+  (if (tscn-value-is? value "color")
+      (list (nth 1 value) (nth 2 value) (nth 3 value) (nth 4 value))
+      nil))
+
+; StandardMaterial3D .tres -> (texture-path color-list). Parsed once per
+; material resource and cached on the viewer material cache.
+(define (tscn-viewer-material-file-data res)
+  (let ((cache (entity-get tscn-viewer-state "material-cache")))
+    (if (not cache)
+        (list nil nil)
+        (let ((cached (entity-get cache res)))
+          (if (pair? cached)
+              cached
+              (let* ((file (tscn-viewer-res-path res))
+                     (data
+                       (if (not (file-exists? file))
+                           (list nil nil)
+                           (let* ((sections (tscn-parse-file-sections file))
+                                  (resource (tscn-viewer-find-section sections "resource"))
+                                  (props (if resource (nth 2 resource) nil))
+                                  (tex (tscn-viewer-field props "albedo_texture"))
+                                  (color (tscn-viewer-color-list
+                                           (tscn-viewer-field props "albedo_color")))
+                                  (tex-file
+                                    (if (and (tscn-value-is? tex "ext-resource")
+                                             (equal? (tscn-value-tag tex) "ext-resource"))
+                                        (let ((tex-path
+                                                (tscn-viewer-section-path-by-id
+                                                  sections (nth 1 tex))))
+                                          (if (string? tex-path)
+                                              (let ((candidate
+                                                      (tscn-viewer-res-path tex-path)))
+                                                (if (file-exists? candidate)
+                                                    candidate
+                                                    nil))
+                                              nil))
+                                        nil)))
+                             (list tex-file color)))))
+                (entity-set cache res data)
+                data))))))
+
+(define (tscn-viewer-material-file-texture res)
+  (nth 0 (tscn-viewer-material-file-data res)))
+
+(define (tscn-viewer-material-file-color res)
+  (nth 1 (tscn-viewer-material-file-data res)))
+
+(define (tscn-viewer-resource-texture data tex)
+  (cond
+    ((tscn-value-is? tex "ext-resource")
+     (let ((ext (tscn-find-ext-resource data (nth 1 tex))))
+       (if ext
+           (let ((res (tscn-ext-resource-path ext)))
+             (if (string? res)
+                 (let ((file (tscn-viewer-res-path res)))
+                   (if (file-exists? file) file nil))
+                 nil))
+           nil)))
+    ((string? tex)
+     (let ((file (tscn-viewer-res-path tex)))
+       (if (file-exists? file) file nil)))
+    (else nil)))
+
+(define (tscn-viewer-node-material-properties data node)
+  (let ((material (tscn-node-property node "material")))
+    (if (tscn-value-is? material "sub-resource")
+        (let ((sub (tscn-find-sub-resource data (nth 1 material))))
+          (if sub (tscn-sub-resource-properties sub) nil))
+        nil)))
+
+(define (tscn-viewer-node-texture data node)
+  (let ((material (tscn-node-property node "material")))
+    (cond
+      ((tscn-value-is? material "ext-resource")
+       (let ((ext (tscn-find-ext-resource data (nth 1 material))))
+         (if ext
+             (let ((res (tscn-ext-resource-path ext)))
+               (cond
+                 ((not (string? res)) nil)
+                 ((tscn-viewer-ends-with? res ".tres")
+                  (tscn-viewer-material-file-texture res))
+                 ((tscn-viewer-ends-with? res ".png")
+                  (let ((file (tscn-viewer-res-path res)))
+                    (if (file-exists? file) file nil)))
+                 (else
+                  (let ((file (tscn-viewer-res-path res)))
+                    (if (file-exists? file) file nil)))))
+             nil)))
+      ((tscn-value-is? material "sub-resource")
+       (let* ((props (tscn-viewer-node-material-properties data node))
+              (tex (tscn-viewer-field props "albedo_texture")))
+         (tscn-viewer-resource-texture data tex)))
+      (else nil))))
+
+(define (tscn-viewer-node-material-color data node)
+  (let ((material (tscn-node-property node "material")))
+    (cond
+      ((tscn-value-is? material "ext-resource")
+       (let ((ext (tscn-find-ext-resource data (nth 1 material))))
+         (if ext
+             (let ((res (tscn-ext-resource-path ext)))
+               (if (and (string? res)
+                        (tscn-viewer-ends-with? res ".tres"))
+                   (let ((color (tscn-viewer-material-file-color res)))
+                     (if color color (list 1 1 1 1)))
+                   nil))
+             nil)))
+      ((tscn-value-is? material "sub-resource")
+       (let ((props (tscn-viewer-node-material-properties data node)))
+         (if props
+             (let ((color
+                     (tscn-viewer-color-list
+                       (tscn-viewer-field props "albedo_color"))))
+               (if color color (list 1 1 1 1)))
+             nil)))
+      (else nil))))
+
+; ------------------------------------------------- environment / sky helpers
+
+(define (tscn-viewer-section-by-id sections tag id)
+  (cond
+    ((null? sections) nil)
+    ((and (equal? (nth 0 (car sections)) tag)
+          (equal? (tscn-viewer-field (nth 1 (car sections)) "id") id))
+     (car sections))
+    (else (tscn-viewer-section-by-id (cdr sections) tag id))))
+
+(define (tscn-viewer-color3 value fallback)
+  (if (tscn-value-is? value "color")
+      (list (nth 1 value) (nth 2 value) (nth 3 value))
+      fallback))
+
+(define (tscn-viewer-sky-resource res)
+  (let ((file (tscn-viewer-res-path res)))
+    (if (not (file-exists? file))
+        nil
+        (let* ((sections (tscn-parse-file-sections file))
+               (resource (tscn-viewer-find-section sections "resource"))
+               (rprops (if resource (nth 2 resource) nil))
+               (matref (tscn-viewer-field rprops "sky_material")))
+          (if (and (pair? matref) (tscn-value-is? matref "sub-resource"))
+              (let* ((mat-id (nth 1 matref))
+                     (sub (tscn-viewer-section-by-id sections "sub_resource" mat-id))
+                     (props (if sub (nth 2 sub) nil)))
+                (if props
+                    (let* ((top (tscn-viewer-color3
+                                  (tscn-viewer-field props "sky_top_color")
+                                  (list 0.25 0.13 0.43)))
+                           (horizon (tscn-viewer-color3
+                                      (tscn-viewer-field props "sky_horizon_color")
+                                      (list 0.59 0.36 0.15)))
+                           (ground-horizon (tscn-viewer-color3
+                                             (tscn-viewer-field props "ground_horizon_color")
+                                             (list 0.67 0.60 0.19)))
+                           (ground-bottom (tscn-viewer-color3
+                                            (tscn-viewer-field props "ground_bottom_color")
+                                            (list 0.13 0.19 0.35)))
+                           (sky-curve (tscn-viewer-field props "sky_curve"))
+                           (ground-curve (tscn-viewer-field props "ground_curve"))
+                           (energy (tscn-viewer-field props "energy_multiplier")))
+                      (list top horizon ground-horizon ground-bottom
+                            (if (number? sky-curve) sky-curve 0.15)
+                            (if (number? ground-curve) ground-curve 0.15)
+                            (if (number? energy) energy 1)))
+                    nil))
+              nil)))))
+
+(define (tscn-viewer-find-node-by-type nodes type)
+  (cond
+    ((null? nodes) nil)
+    ((equal? (tscn-node-type (car nodes)) type) (car nodes))
+    (else (tscn-viewer-find-node-by-type (cdr nodes) type))))
+
+(define (tscn-viewer-scene-sky scene)
+  (let ((env-node (tscn-viewer-find-node-by-type (tscn-nodes scene) "WorldEnvironment")))
+    (if (not env-node)
+        nil
+        (let ((ref (tscn-node-property env-node "environment")))
+          (if (not (tscn-value-is? ref "sub-resource"))
+              nil
+              (let* ((env (tscn-find-sub-resource scene (nth 1 ref)))
+                     (props (if env (tscn-sub-resource-properties env) nil))
+                     (skyref (tscn-viewer-field props "sky")))
+                (if (and (pair? skyref) (tscn-value-is? skyref "ext-resource"))
+                    (let ((ext (tscn-find-ext-resource scene (nth 1 skyref))))
+                      (if ext
+                          (tscn-viewer-sky-resource (tscn-ext-resource-path ext))
+                          nil))
+                    nil)))))))
+
+(define (tscn-viewer-sky-ambient sky)
+  (if (not (pair? sky))
+      (list 0.36 0.38 0.44)
+      (let* ((top (nth 0 sky))
+             (horizon (nth 1 sky))
+             (bottom (nth 3 sky))
+             (energy (nth 6 sky))
+             (scale (* energy 0.72)))
+        (list
+          (* scale (+ (* 0.65 (nth 0 top))
+                      (* 0.25 (nth 0 horizon))
+                      (* 0.10 (nth 0 bottom))))
+          (* scale (+ (* 0.65 (nth 1 top))
+                      (* 0.25 (nth 1 horizon))
+                      (* 0.10 (nth 1 bottom))))
+          (* scale (+ (* 0.65 (nth 2 top))
+                      (* 0.25 (nth 2 horizon))
+                      (* 0.10 (nth 2 bottom))))))))
+
+(define (tscn-viewer-lighting-mode)
+  (let ((mode (entity-get tscn-viewer-state "lighting-mode")))
+    (if (string? mode) mode "lit")))
+
+(define (tscn-viewer-cycle-lighting)
+  (let* ((mode (tscn-viewer-lighting-mode))
+         (sky (entity-get tscn-viewer-state "sky"))
+         (next (cond
+                 ((equal? mode "sky") "lit")
+                 ((equal? mode "lit") "unlit")
+                 (else (if (pair? sky) "sky" "lit")))))
+    (entity-set tscn-viewer-state "lighting-mode" next)
+    #t))
+
+; ---------------------------------------------------- draw distance / fog
+
+(define (tscn-viewer-draw-distance)
+  (let ((value (entity-get tscn-viewer-state "draw-distance")))
+    (if (and (number? value) (> value 0)) value 0)))
+
+(define (tscn-viewer-set-draw-distance distance)
+  (entity-set tscn-viewer-state "draw-distance"
+    (if (and (number? distance) (> distance 0)) distance 0))
+  #t)
+
+(define (tscn-viewer-set-fog r g b start end)
+  (if (and (number? r) (number? g) (number? b)
+           (number? start) (number? end) (> end start))
+      (entity-set tscn-viewer-state "fog" (list r g b start end))
+      (entity-set tscn-viewer-state "fog" nil))
+  #t)
+
+(define (tscn-viewer-clear-fog)
+  (entity-set tscn-viewer-state "fog" nil)
+  #t)
+
+(define (tscn-viewer-fog-end)
+  (let ((fog (entity-get tscn-viewer-state "fog")))
+    (if (pair? fog) (nth 4 fog) 0)))
+
+(define (tscn-viewer-camera-far)
+  (let ((dist (tscn-viewer-draw-distance))
+        (fog-end (tscn-viewer-fog-end)))
+    (if (or (> dist 0) (> fog-end 0))
+        (max 100 (+ (max dist fog-end) 32))
+        10000)))
+
+; Find the first PackedScene .glb reference inside a referenced .tscn.
+; Scans only top ext_resource lines instead of parsing huge embedded mesh data.
+(define (tscn-viewer-find-text text needle start)
+  (let ((n (string-byte-length text))
+        (m (string-byte-length needle)))
+    (letrec
+      ((loop (lambda (index)
+               (if (> (+ index m) n)
+                   nil
+                   (if (equal? (string-byte-slice text index (+ index m)) needle)
+                       index
+                       (loop (+ index 1)))))))
+      (loop start))))
+
+(define (tscn-viewer-line-end text start length)
+  (letrec
+    ((loop (lambda (index)
+             (if (>= index length)
+                 length
+                 (if (= (string-byte-code text index) 10)
+                     index
+                     (loop (+ index 1)))))))
+    (loop start)))
+
+(define (tscn-viewer-scan-glb-text text)
+  (let ((n (string-byte-length text)))
+    (letrec
+      ((scan (lambda (start)
+               (if (>= start n)
+                   nil
+                   (let ((end (tscn-viewer-line-end text start n)))
+                     (let ((line (string-byte-slice text start end)))
+                       (cond
+                         ((and (>= (string-byte-length line) 11)
+                               (equal? (string-byte-take line 11) "[sub_resour"))
+                          nil)
+                         ((and (>= (string-byte-length line) 5)
+                               (equal? (string-byte-take line 5) "[node"))
+                          nil)
+                         ((and (>= (string-byte-length line) 13)
+                               (equal? (string-byte-take line 12) "[ext_resourc")
+                               (tscn-viewer-contains? line "type=\"PackedScene\"")
+                               (tscn-viewer-contains? line ".glb\""))
+                          (let ((p (tscn-viewer-find-text line "path=\"" 0)))
+                            (if p
+                                (let* ((path-start (+ p 6))
+                                       (path-end (tscn-viewer-find-text line "\"" path-start)))
+                                  (if path-end
+                                      (let* ((res (string-byte-slice line path-start path-end))
+                                             (glb (tscn-viewer-res-path res)))
+                                        (if (file-exists? glb) glb (scan (+ end 1))))
+                                      (scan (+ end 1))))
+                                (scan (+ end 1)))))
+                         (else (scan (+ end 1))))))))))
+      (scan 0))))
+
+(define (tscn-viewer-line-resource-path line)
+  (let ((p (tscn-viewer-find-text line "path=\"" 0)))
+    (if p
+        (let* ((start (+ p 6))
+               (end (tscn-viewer-find-text line "\"" start)))
+          (if end (string-byte-slice line start end) nil))
+        nil)))
+
+(define (tscn-viewer-scan-packed-line line start n acc)
+  (cond
+    ((and (>= n 11)
+          (equal? (string-byte-take line 11) "[sub_resour"))
+     acc)
+    ((and (>= n 5)
+          (equal? (string-byte-take line 5) "[node"))
+     acc)
+    ((and (>= n 13)
+          (equal? (string-byte-take line 12) "[ext_resourc")
+          (tscn-viewer-contains? line "type=\"PackedScene\""))
+     (let ((path (tscn-viewer-line-resource-path line)))
+       (if (and (string? path)
+                (or (tscn-viewer-ends-with? path ".glb")
+                    (tscn-viewer-ends-with? path ".tscn")))
+           (cons path acc)
+           acc)))
+    (else acc)))
+
+(define (tscn-viewer-scan-packed-paths text)
+  (let ((n (string-byte-length text)))
+    (letrec
+      ((scan (lambda (start acc)
+               (if (>= start n)
+                   (reverse acc)
+                   (let ((end (tscn-viewer-line-end text start n)))
+                     (let ((line (string-byte-slice text start end)))
+                       (scan (+ end 1)
+                             (tscn-viewer-scan-packed-line line start n acc))))))))
+      (scan 0 nil))))
+
+(define (tscn-viewer-string-member? value items)
+  (cond
+    ((null? items) #f)
+    ((equal? value (car items)) #t)
+    (else (tscn-viewer-string-member? value (cdr items)))))
+
+(define (tscn-viewer-resolve-glb-list paths depth seen)
+  (if (or (null? paths) (<= depth 0))
+      nil
+      (let ((res (car paths)))
+        (if (tscn-viewer-string-member? res seen)
+            (tscn-viewer-resolve-glb-list (cdr paths) depth seen)
+            (let ((found
+                    (cond
+                      ((tscn-viewer-ends-with? res ".glb")
+                       (let ((file (tscn-viewer-res-path res)))
+                         (if (file-exists? file) file nil)))
+                      ((tscn-viewer-ends-with? res ".tscn")
+                       (tscn-viewer-tscn-glb-depth res (- depth 1)
+                                                   (cons res seen)))
+                      (else nil))))
+              (if found
+                  found
+                  (tscn-viewer-resolve-glb-list (cdr paths) depth seen)))))))
+
+(define (tscn-viewer-tscn-glb-depth res depth seen)
+  (if (<= depth 0)
+      nil
+      (let ((file (tscn-viewer-res-path res)))
+        (if (not (file-exists? file))
+            nil
+            (let ((text (file-read file)))
+              (if (not (string? text))
+                  nil
+                  (let ((direct (tscn-viewer-scan-glb-text text)))
+                    (if direct
+                        direct
+                        (tscn-viewer-resolve-glb-list
+                          (tscn-viewer-scan-packed-paths text)
+                          depth (cons res seen))))))))))
+
+(define (tscn-viewer-tscn-glb res)
+  (tscn-viewer-tscn-glb-depth res 6 nil))
+
+(define (tscn-viewer-subscene-glb res)
+  (let ((cache (entity-get tscn-viewer-state "subscene-cache")))
+    (if (not cache)
+        nil
+        (let ((cached (entity-get cache res)))
+          (if (string? cached)
+              (if (= (string-byte-length cached) 0) nil cached)
+              (let ((found
+                      (cond
+                        ((tscn-viewer-ends-with? res ".glb")
+                         (let ((file (tscn-viewer-res-path res)))
+                           (if (file-exists? file) file nil)))
+                        ((tscn-viewer-ends-with? res ".tscn")
+                         (tscn-viewer-tscn-glb res))
+                        (else nil))))
+                (entity-set cache res (if (string? found) found ""))
+                found))))))
+
+(define (tscn-viewer-actor-instance? path node)
+  (or (and (string? path)
+           (or (tscn-viewer-contains? path "/actors/")
+               (tscn-viewer-contains? path "actor_")))
+      (let ((name (tscn-node-name node)))
+        (and (string? name)
+             (>= (string-byte-length name) 5)
+             (equal? (string-byte-take name 5) "Actor")))))
+
+(define (tscn-viewer-skip-instance? path node)
+  (or (tscn-viewer-contains? path "skybox")
+      (and (not (tscn-viewer-include-actors?))
+           (tscn-viewer-actor-instance? path node))
+      (tscn-viewer-contains? path "trigger")
+      (tscn-viewer-contains? path "debug_")
+      (tscn-viewer-contains? path "skip_animation")
+      (tscn-viewer-contains? path "fence_container")))
+
+; --------------------------------------------------------- transform helpers
+
+(define (tscn-viewer-local-transform node)
+  (let ((value (tscn-node-property node "transform")))
+    (if (and (tscn-value-is? value "transform3d")
+             (>= (length value) 13))
+        (list (nth 1 value) (nth 2 value) (nth 3 value)
+              (nth 4 value) (nth 5 value) (nth 6 value)
+              (nth 7 value) (nth 8 value) (nth 9 value)
+              (nth 10 value) (nth 11 value) (nth 12 value))
+        tscn-viewer-identity)))
+
+; Row-major affine multiply: parent * child.
+(define (tscn-viewer-transform-mul a b)
+  (let ((a0 (nth 0 a)) (a1 (nth 1 a)) (a2 (nth 2 a))
+        (a3 (nth 3 a)) (a4 (nth 4 a)) (a5 (nth 5 a))
+        (a6 (nth 6 a)) (a7 (nth 7 a)) (a8 (nth 8 a))
+        (a9 (nth 9 a)) (a10 (nth 10 a)) (a11 (nth 11 a))
+        (b0 (nth 0 b)) (b1 (nth 1 b)) (b2 (nth 2 b))
+        (b3 (nth 3 b)) (b4 (nth 4 b)) (b5 (nth 5 b))
+        (b6 (nth 6 b)) (b7 (nth 7 b)) (b8 (nth 8 b))
+        (b9 (nth 9 b)) (b10 (nth 10 b)) (b11 (nth 11 b)))
+    (list
+      (+ (* a0 b0) (* a1 b3) (* a2 b6))
+      (+ (* a0 b1) (* a1 b4) (* a2 b7))
+      (+ (* a0 b2) (* a1 b5) (* a2 b8))
+      (+ (* a3 b0) (* a4 b3) (* a5 b6))
+      (+ (* a3 b1) (* a4 b4) (* a5 b7))
+      (+ (* a3 b2) (* a4 b5) (* a5 b8))
+      (+ (* a6 b0) (* a7 b3) (* a8 b6))
+      (+ (* a6 b1) (* a7 b4) (* a8 b7))
+      (+ (* a6 b2) (* a7 b5) (* a8 b8))
+      (+ (* a0 b9) (* a1 b10) (* a2 b11) a9)
+      (+ (* a3 b9) (* a4 b10) (* a5 b11) a10)
+      (+ (* a6 b9) (* a7 b10) (* a8 b11) a11))))
+
+(define (tscn-viewer-yaw transform)
+  (* (atan2 (nth 2 transform) (nth 8 transform))
+     (/ 180 3.141592653589793)))
+
+(define (tscn-viewer-transform-scale transform)
+  (let* ((sx (sqrt (+ (* (nth 0 transform) (nth 0 transform))
+                      (* (nth 3 transform) (nth 3 transform))
+                      (* (nth 6 transform) (nth 6 transform)))))
+         (sy (sqrt (+ (* (nth 1 transform) (nth 1 transform))
+                      (* (nth 4 transform) (nth 4 transform))
+                      (* (nth 7 transform) (nth 7 transform)))))
+         (sz (sqrt (+ (* (nth 2 transform) (nth 2 transform))
+                      (* (nth 5 transform) (nth 5 transform))
+                      (* (nth 8 transform) (nth 8 transform))))))
+    (/ (+ sx sy sz) 3)))
+
+; Decompose a Godot Transform3D (row-major 3x3 + translation) into renderer
+; Euler angles (yaw pitch roll, YXZ order) and per-axis scale.
+(define (tscn-viewer-transform-rotation-scale transform)
+  (let* ((m0 (nth 0 transform)) (m1 (nth 1 transform)) (m2 (nth 2 transform))
+         (m3 (nth 3 transform)) (m4 (nth 4 transform)) (m5 (nth 5 transform))
+         (m6 (nth 6 transform)) (m7 (nth 7 transform)) (m8 (nth 8 transform))
+         (sx (sqrt (+ (* m0 m0) (* m3 m3) (* m6 m6))))
+         (sy (sqrt (+ (* m1 m1) (* m4 m4) (* m7 m7))))
+         (sz (sqrt (+ (* m2 m2) (* m5 m5) (* m8 m8))))
+         (sx (if (> sx 0.0000001) sx 1))
+         (sy (if (> sy 0.0000001) sy 1))
+         (sz (if (> sz 0.0000001) sz 1))
+         (r10 (/ m3 sx))
+         (r11 (/ m4 sy))
+         (r12 (/ m5 sz))
+         (cx (sqrt (+ (* r10 r10) (* r11 r11))))
+         (rad->deg (/ 180 3.141592653589793))
+         (yaw (* (atan2 m2 m8) rad->deg))
+         (pitch (* (atan2 (- 0 r12) cx) rad->deg))
+         (roll (* (if (> cx 0.000001) (atan2 r10 r11) 0) rad->deg)))
+    (list yaw pitch roll sx sy sz)))
+
+(define (tscn-viewer-transform-point transform x y z)
+  (list (+ (* (nth 0 transform) x) (* (nth 1 transform) y)
+           (* (nth 2 transform) z) (nth 9 transform))
+        (+ (* (nth 3 transform) x) (* (nth 4 transform) y)
+           (* (nth 5 transform) z) (nth 10 transform))
+        (+ (* (nth 6 transform) x) (* (nth 7 transform) y)
+           (* (nth 8 transform) z) (nth 11 transform))))
+
+(define (tscn-viewer-node-path node)
+  (let ((name (tscn-node-name node))
+        (parent (tscn-node-parent node)))
+    (cond
+      ((not (string? parent)) ".")
+      ((or (= (string-byte-length parent) 0) (equal? parent ".")) name)
+      (else (string-append parent "/" name)))))
+
+(define (tscn-viewer-index-nodes nodes by-path)
+  (if (null? nodes)
+      #t
+      (begin
+        (entity-set by-path (tscn-viewer-node-path (car nodes)) (car nodes))
+        (tscn-viewer-index-nodes (cdr nodes) by-path))))
+
+(define (tscn-viewer-node-visible? data node by-path cache)
+  (let* ((path (tscn-viewer-node-path node))
+         (cached (entity-get cache path)))
+    (if (pair? cached)
+        (car cached)
+        (let* ((filter (tscn-viewer-visibility-filter))
+               (forced (if filter (filter data node path) nil))
+               (visible
+                 (cond
+                   ((equal? forced #t) #t)
+                   ((equal? forced #f) #f)
+                   (else
+                    (let ((prop (tscn-node-property node "visible")))
+                      (if (equal? prop #f)
+                          #f
+                          (let* ((parent (tscn-node-parent node))
+                                 (parent-node
+                                   (if (and (string? parent)
+                                            (> (string-byte-length parent) 0))
+                                       (entity-get by-path parent)
+                                       nil)))
+                            (if parent-node
+                                (tscn-viewer-node-visible?
+                                  data parent-node by-path cache)
+                                #t))))))))
+          (entity-set cache path (list visible))
+          visible))))
+
+(define (tscn-viewer-node-transform node by-path world)
+  (let ((path (tscn-viewer-node-path node)))
+    (let ((cached (entity-get world path)))
+      (if cached
+          cached
+          (let* ((local (tscn-viewer-local-transform node))
+                 (parent (tscn-node-parent node))
+                 (parent-node (if (and (string? parent)
+                                       (> (string-byte-length parent) 0))
+                                  (entity-get by-path parent)
+                                  nil))
+                 (parent-world (if parent-node
+                                   (tscn-viewer-node-transform
+                                     parent-node by-path world)
+                                   tscn-viewer-identity))
+                 (result (tscn-viewer-transform-mul parent-world local)))
+            (entity-set world path result)
+            result)))))
+
+; -------------------------------------------------------------- scene items
+
+(define (tscn-viewer-material-path data node)
+  (let ((material (tscn-node-property node "material")))
+    (if (tscn-value-is? material "ext-resource")
+        (let ((ext (tscn-find-ext-resource data (nth 1 material))))
+          (if ext (tscn-ext-resource-path ext) ""))
+        "")))
+
+(define (tscn-viewer-color data node)
+  (let ((explicit (tscn-viewer-node-material-color data node)))
+    (if explicit
+        explicit
+        (let ((path (tscn-viewer-material-path data node)))
+          (cond
+            ((tscn-viewer-contains? path "road") (list 0.16 0.18 0.24 1))
+            ((tscn-viewer-contains? path "pavement") (list 0.36 0.39 0.44 1))
+            ((tscn-viewer-contains? path "grass") (list 0.24 0.36 0.26 1))
+            ((tscn-viewer-contains? path "train_brick") (list 0.38 0.30 0.26 1))
+            ((tscn-viewer-contains? path "gravel") (list 0.40 0.40 0.38 1))
+            ((tscn-viewer-contains? path "concrete") (list 0.44 0.46 0.48 1))
+            (else (list 0.34 0.44 0.62 1)))))))
+
+(define (tscn-viewer-vec2-points value)
+  (if (not (tscn-value-is? value "packed-vector2array"))
+      nil
+      (letrec
+        ((loop (lambda (rest acc)
+                 (if (or (null? rest) (null? (cdr rest)))
+                     (reverse acc)
+                     (loop (cddr rest)
+                           (cons (list (car rest) (cadr rest)) acc))))))
+        (loop (cdr value) nil))))
+
+(define (tscn-viewer-node-item data node by-path world)
+  (let* ((raw-transform (tscn-viewer-node-transform node by-path world))
+         (transform (tscn-viewer-resolve-transform
+                      data node (tscn-viewer-node-path node) raw-transform))
+         (rs (tscn-viewer-transform-rotation-scale transform))
+         (x (nth 9 transform))
+         (y (nth 10 transform))
+         (z (nth 11 transform))
+         (yaw (nth 0 rs))
+         (pitch (nth 1 rs))
+         (roll (nth 2 rs))
+         (tsx (nth 3 rs))
+         (tsy (nth 4 rs))
+         (tsz (nth 5 rs))
+         (scale (tscn-viewer-transform-scale transform))
+         (type (tscn-node-type node))
+         (instance (tscn-node-instance node)))
+    (cond
+      ((equal? type "CSGBox3D")
+       (let ((size (tscn-vector3-list (tscn-node-property node "size"))))
+         (if (and size
+                  (> (nth 0 size) 0) (> (nth 1 size) 0) (> (nth 2 size) 0))
+             (let ((color (tscn-viewer-color data node))
+                   (texture (tscn-viewer-node-texture data node)))
+               (list "box" x y z
+                     (* (nth 0 size) tsx)
+                     (* (nth 1 size) tsy)
+                     (* (nth 2 size) tsz)
+                     yaw
+                     (nth 0 color) (nth 1 color) (nth 2 color) (nth 3 color)
+                     texture pitch roll (tscn-viewer-node-path node)))
+             nil)))
+      ((equal? type "CSGPolygon3D")
+       (let* ((poly (tscn-node-property node "polygon"))
+              (depth (tscn-node-property node "depth"))
+              (points (tscn-viewer-vec2-points poly))
+              (texture (tscn-viewer-node-texture data node))
+              (tint (if (string? texture) (list 1 1 1 1)
+                        (tscn-viewer-color data node))))
+         (if (and (number? depth) (> depth 0) (>= (length points) 3))
+             (list "polygon" x y z yaw scale depth texture
+                   (nth 0 tint) (nth 1 tint) (nth 2 tint) (nth 3 tint)
+                   points transform)
+             nil)))
+      ((equal? type "CSGSphere3D")
+       (let ((radius (tscn-node-property node "radius")))
+         (if (and (number? radius) (> radius 0))
+             (let* ((texture (tscn-viewer-node-texture data node))
+                    (color (if (string? texture)
+                               (list 1 1 1 1)
+                               (tscn-viewer-color data node))))
+               (list "sphere" x y z radius yaw
+                     (nth 0 color) (nth 1 color) (nth 2 color) (nth 3 color)
+                     texture pitch roll tsx tsy tsz))
+             nil)))
+      ((and (pair? instance) (tscn-value-is? instance "ext-resource"))
+       (let* ((ext (tscn-find-ext-resource data (nth 1 instance)))
+              (path (if ext (tscn-ext-resource-path ext) "")))
+         (list "instance" x y z yaw path (tscn-node-name node) node scale)))
+      (else nil))))
+
+(define (tscn-viewer-build-items data nodes by-path world visible-cache acc)
+  (if (null? nodes)
+      (reverse acc)
+      (let ((node (car nodes)))
+        (if (tscn-viewer-node-visible? data node by-path visible-cache)
+            (let ((item (tscn-viewer-node-item data node by-path world)))
+              (tscn-viewer-build-items data (cdr nodes) by-path world
+                visible-cache
+                (if item (cons item acc) acc)))
+            (tscn-viewer-build-items data (cdr nodes) by-path world
+              visible-cache acc)))))
+
+(define (tscn-viewer-count-kind items kind count)
+  (if (null? items)
+      count
+      (tscn-viewer-count-kind (cdr items) kind
+        (if (equal? (nth 0 (car items)) kind) (+ count 1) count))))
+
+(define (tscn-viewer-polygon-local-bounds points minx miny maxx maxy)
+  (if (null? points)
+      (list minx miny maxx maxy)
+      (let ((p (car points)))
+        (tscn-viewer-polygon-local-bounds (cdr points)
+          (min minx (nth 0 p)) (min miny (nth 1 p))
+          (max maxx (nth 0 p)) (max maxy (nth 1 p))))))
+
+(define (tscn-viewer-polygon-extent item)
+  (let* ((points (nth 12 item))
+         (lb (tscn-viewer-polygon-local-bounds points 1000000 1000000 -1000000 -1000000))
+         (x0 (nth 0 lb)) (y0 (nth 1 lb)) (x1 (nth 2 lb)) (y1 (nth 3 lb))
+         (yaw-rad (* (nth 4 item) (/ 3.141592653589793 180)))
+         (cs (cos yaw-rad))
+         (sn (sin yaw-rad))
+         (scale (nth 5 item))
+         (depth (nth 6 item))
+         (x (nth 1 item)) (y (nth 2 item)) (z (nth 3 item))
+         (transform (if (>= (length item) 14) (nth 13 item) nil))
+         (z1 (- 0 depth))
+         (corners (list
+                    (list x0 y0 0) (list x1 y0 0)
+                    (list x1 y1 0) (list x0 y1 0)
+                    (list x0 y0 z1) (list x1 y0 z1)
+                    (list x1 y1 z1) (list x0 y1 z1))))
+    (letrec
+      ((loop (lambda (items minx miny minz maxx maxy maxz)
+               (if (null? items)
+                   (list minx miny minz maxx maxy maxz)
+                   (let* ((p (car items))
+                          (lx (nth 0 p)) (ly (nth 1 p)) (lz (nth 2 p))
+                          (world (if (pair? transform)
+                                     (tscn-viewer-transform-point
+                                       transform lx ly lz)
+                                     (list
+                                       (+ x (* scale (+ (* lx cs) (* lz sn))))
+                                       (+ y (* scale ly))
+                                       (+ z (* scale (+ (* (- 0 lx) sn) (* lz cs)))))))
+                          (wx (nth 0 world)) (wy (nth 1 world)) (wz (nth 2 world)))
+                     (loop (cdr items)
+                       (min minx wx) (min miny wy) (min minz wz)
+                       (max maxx wx) (max maxy wy) (max maxz wz)))))))
+      (loop corners 1000000 1000000 1000000 -1000000 -1000000 -1000000))))
+
+(define (tscn-viewer-item-extent item)
+  (cond
+    ((equal? (nth 0 item) "box")
+     (let ((x (nth 1 item)) (y (nth 2 item)) (z (nth 3 item))
+           (hx (/ (nth 4 item) 2))
+           (hy (/ (nth 5 item) 2))
+           (hz (/ (nth 6 item) 2)))
+       (list (- x hx) (- y hy) (- z hz)
+             (+ x hx) (+ y hy) (+ z hz))))
+    ((equal? (nth 0 item) "polygon")
+     (tscn-viewer-polygon-extent item))
+    ((equal? (nth 0 item) "sphere")
+     (let* ((x (nth 1 item)) (y (nth 2 item)) (z (nth 3 item))
+            (radius (nth 4 item))
+            (sx (if (>= (length item) 16) (nth 13 item) 1))
+            (sy (if (>= (length item) 16) (nth 14 item) 1))
+            (sz (if (>= (length item) 16) (nth 15 item) 1))
+            (r (* radius (max (max sx sy) sz))))
+       (list (- x r) (- y r) (- z r) (+ x r) (+ y r) (+ z r))))
+    (else
+     (let ((x (nth 1 item)) (y (nth 2 item)) (z (nth 3 item)))
+       (list (- x 4) y (- z 4) (+ x 4) (+ y 14) (+ z 4))))))
+
+(define (tscn-viewer-bounds-loop items minx miny minz maxx maxy maxz)
+  (if (null? items)
+      (list minx miny minz maxx maxy maxz)
+      (let ((e (tscn-viewer-item-extent (car items))))
+        (tscn-viewer-bounds-loop (cdr items)
+          (min minx (nth 0 e)) (min miny (nth 1 e)) (min minz (nth 2 e))
+          (max maxx (nth 3 e)) (max maxy (nth 4 e)) (max maxz (nth 5 e))))))
+
+(define (tscn-viewer-bounds items)
+  (if (null? items)
+      (list -10 -5 -10 10 5 10)
+      (let ((e (tscn-viewer-item-extent (car items))))
+        (tscn-viewer-bounds-loop (cdr items)
+          (nth 0 e) (nth 1 e) (nth 2 e)
+          (nth 3 e) (nth 4 e) (nth 5 e)))))
+
+; ------------------------------------------------- polygon extrusion meshes
+
+(define (tscn-viewer-polygon-area points)
+  (let ((n (length points)))
+    (letrec
+      ((loop (lambda (i acc)
+               (if (>= i n)
+                   acc
+                   (let ((a (nth i points))
+                         (b (nth (mod (+ i 1) n) points)))
+                     (loop (+ i 1)
+                           (+ acc (- (* (nth 0 a) (nth 1 b))
+                                     (* (nth 0 b) (nth 1 a))))))))))
+      (loop 0 0))))
+
+(define (tscn-viewer-poly-cross a b c)
+  (- (* (- (nth 0 b) (nth 0 a)) (- (nth 1 c) (nth 1 a)))
+     (* (- (nth 1 b) (nth 1 a)) (- (nth 0 c) (nth 0 a)))))
+
+(define (tscn-viewer-poly-point-in-tri p a b c sign)
+  (and (> (* sign (tscn-viewer-poly-cross a b p)) 0.000000001)
+       (> (* sign (tscn-viewer-poly-cross b c p)) 0.000000001)
+       (> (* sign (tscn-viewer-poly-cross c a p)) 0.000000001)))
+
+(define (tscn-viewer-poly-any-in-tri points ia ib ic a b c sign j n)
+  (if (>= j n)
+      #f
+      (if (or (= j ia) (= j ib) (= j ic))
+          (tscn-viewer-poly-any-in-tri points ia ib ic a b c sign (+ j 1) n)
+          (if (tscn-viewer-poly-point-in-tri (nth j points) a b c sign)
+              #t
+              (tscn-viewer-poly-any-in-tri points ia ib ic a b c sign (+ j 1) n)))))
+
+(define (tscn-viewer-remove-at items index)
+  (cond
+    ((null? items) nil)
+    ((= index 0) (cdr items))
+    (else (cons (car items) (tscn-viewer-remove-at (cdr items) (- index 1))))))
+
+(define (tscn-viewer-iota index count acc)
+  (if (>= index count)
+      (reverse acc)
+      (tscn-viewer-iota (+ index 1) count (cons index acc))))
+
+(define (tscn-viewer-ear-clip points ring sign acc)
+  (let ((n (length ring)))
+    (cond
+      ((< n 3) (reverse acc))
+      ((= n 3)
+       (let* ((ia (nth 0 ring)) (ib (nth 1 ring)) (ic (nth 2 ring))
+              (tri (if (> sign 0) (list ia ib ic) (list ia ic ib))))
+         (reverse (cons tri acc))))
+      (else
+       (letrec
+         ((find (lambda (i)
+                  (if (>= i n)
+                      nil
+                      (let* ((ia (nth (mod (- i 1) n) ring))
+                             (ib (nth i ring))
+                             (ic (nth (mod (+ i 1) n) ring))
+                             (a (nth ia points))
+                             (b (nth ib points))
+                             (c (nth ic points)))
+                        (if (and (> (* sign (tscn-viewer-poly-cross a b c)) 0.000000001)
+                                 (not (tscn-viewer-poly-any-in-tri
+                                        points ia ib ic a b c sign 0 (length points))))
+                            (list i ia ib ic)
+                            (find (+ i 1))))))))
+         (let ((ear (find 0)))
+           (if (not ear)
+               (reverse acc)
+               (let* ((i (nth 0 ear))
+                      (ia (nth 1 ear)) (ib (nth 2 ear)) (ic (nth 3 ear))
+                      (tri (if (> sign 0) (list ia ib ic) (list ia ic ib)))
+                      (new-ring (tscn-viewer-remove-at ring i)))
+                 (tscn-viewer-ear-clip points new-ring sign (cons tri acc))))))))))
+
+(define (tscn-viewer-poly-append-vertex acc x y z nx ny nz u vv)
+  (append acc (list x y z nx ny nz u vv)))
+
+(define (tscn-viewer-poly-add-cap vertices points z nx ny nz)
+  (if (null? points)
+      vertices
+      (let ((p (car points)))
+        (tscn-viewer-poly-add-cap
+          (tscn-viewer-poly-append-vertex vertices
+            (nth 0 p) (nth 1 p) z nx ny nz (nth 0 p) (nth 1 p))
+          (cdr points) z nx ny nz))))
+
+(define (tscn-viewer-poly-add-tri acc ia ib ic offset reverse)
+  (if reverse
+      (append acc (list (+ ic offset) (+ ib offset) (+ ia offset)))
+      (append acc (list (+ ia offset) (+ ib offset) (+ ic offset)))))
+
+(define (tscn-viewer-poly-add-tris acc tris offset reverse)
+  (if (null? tris)
+      acc
+      (let ((t (car tris)))
+        (tscn-viewer-poly-add-tris
+          (tscn-viewer-poly-add-tri acc (nth 0 t) (nth 1 t) (nth 2 t)
+                                    offset reverse)
+          (cdr tris) offset reverse))))
+
+(define (tscn-viewer-poly-add-sides vertices indices points depth sign)
+  (let ((n (length points)))
+    (letrec
+      ((loop (lambda (i cum verts inds)
+               (if (>= i n)
+                   (list verts inds)
+                   (let* ((p1 (nth i points))
+                          (p2 (nth (mod (+ i 1) n) points))
+                          (x1 (nth 0 p1)) (y1 (nth 1 p1))
+                          (x2 (nth 0 p2)) (y2 (nth 1 p2))
+                          (dx (- x2 x1)) (dy (- y2 y1))
+                          (len (sqrt (+ (* dx dx) (* dy dy))))
+                          (nx (if (> len 0.0000001) (/ (* sign dy) len) 0))
+                          (ny (if (> len 0.0000001) (/ (* (- 0 (* sign dx))) len) 0))
+                          (u1 cum)
+                          (u2 (+ cum len))
+                          (base (/ (length verts) 8))
+                          (nv1 (tscn-viewer-poly-append-vertex verts
+                                 x1 y1 0 nx ny 0 u1 0))
+                          (nv2 (tscn-viewer-poly-append-vertex nv1
+                                 x2 y2 0 nx ny 0 u2 0))
+                          (nv3 (tscn-viewer-poly-append-vertex nv2
+                                 x2 y2 (- 0 depth) nx ny 0 u2 depth))
+                          (nv4 (tscn-viewer-poly-append-vertex nv3
+                                 x1 y1 (- 0 depth) nx ny 0 u1 depth))
+                          (ni (append inds
+                                (list base (+ base 1) (+ base 2)
+                                      base (+ base 2) (+ base 3)))))
+                     (loop (+ i 1) (+ cum len) nv4 ni))))))
+      (loop 0 0 vertices indices))))
+
+(define (tscn-viewer-extrude-polygon points depth)
+  (let* ((n (length points))
+         (area (tscn-viewer-polygon-area points))
+         (sign (if (< area 0) -1 1))
+         (ring (tscn-viewer-iota 0 n nil))
+         (tris (tscn-viewer-ear-clip points ring sign nil))
+         (front-verts (tscn-viewer-poly-add-cap nil points 0 0 0 1))
+         (back-verts (tscn-viewer-poly-add-cap front-verts points (- 0 depth) 0 0 -1))
+         (front-indices (tscn-viewer-poly-add-tris nil tris 0 #f))
+         (cap-indices (tscn-viewer-poly-add-tris front-indices tris n #t))
+         (sides (tscn-viewer-poly-add-sides back-verts cap-indices points depth sign)))
+    (list (nth 0 sides) (nth 1 sides))))
+
+(define (tscn-viewer-filter-kind items kind)
+  (if (null? items)
+      nil
+      (if (equal? (nth 0 (car items)) kind)
+          (cons (car items) (tscn-viewer-filter-kind (cdr items) kind))
+          (tscn-viewer-filter-kind (cdr items) kind))))
+
+(define (tscn-viewer-transform-normal3 transform nx ny nz)
+  (let* ((tx (+ (* (nth 0 transform) nx) (* (nth 1 transform) ny)
+                (* (nth 2 transform) nz)))
+         (ty (+ (* (nth 3 transform) nx) (* (nth 4 transform) ny)
+                (* (nth 5 transform) nz)))
+         (tz (+ (* (nth 6 transform) nx) (* (nth 7 transform) ny)
+                (* (nth 8 transform) nz)))
+         (len (sqrt (+ (* tx tx) (* ty ty) (* tz tz)))))
+    (if (> len 0.0000001)
+        (list (/ tx len) (/ ty len) (/ tz len))
+        (list nx ny nz))))
+
+(define (tscn-viewer-transform-vertices transform verts)
+  (if (null? verts)
+      nil
+      (let* ((x (nth 0 verts)) (y (nth 1 verts)) (z (nth 2 verts))
+             (nx (nth 3 verts)) (ny (nth 4 verts)) (nz (nth 5 verts))
+             (u (nth 6 verts)) (vv (nth 7 verts))
+             (p (tscn-viewer-transform-point transform x y z))
+             (n (tscn-viewer-transform-normal3 transform nx ny nz))
+             (rest (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr verts))))))))))
+        (append
+          (list (nth 0 p) (nth 1 p) (nth 2 p)
+                (nth 0 n) (nth 1 n) (nth 2 n) u vv)
+          (tscn-viewer-transform-vertices transform rest)))))
+
+(define (tscn-viewer-polygon-entity item)
+  (let* ((mesh-data (tscn-viewer-extrude-polygon (nth 12 item) (nth 6 item)))
+         (transform (if (>= (length item) 14) (nth 13 item) nil))
+         (vertices (if (pair? transform)
+                       (tscn-viewer-transform-vertices
+                         transform (nth 0 mesh-data))
+                       (nth 0 mesh-data)))
+         (e (entity-create "tscn-viewer-polygon")))
+    (entity-set e "vertices" vertices)
+    (entity-set e "indices" (nth 1 mesh-data))
+    (entity-set e "texture" (nth 7 item))
+    (entity-set e "mesh-id" 0)
+    (entity-set e "record"
+      (if (pair? transform)
+          (list 0 0 0 1 1 1 0 0 0
+                (nth 8 item) (nth 9 item) (nth 10 item) (nth 11 item))
+          (list (nth 1 item) (nth 2 item) (nth 3 item)
+                (nth 5 item) (nth 5 item) (nth 5 item)
+                (nth 4 item) 0 0
+                (nth 8 item) (nth 9 item) (nth 10 item) (nth 11 item))))
+    e))
+
+(define (tscn-viewer-build-polygon-meshes items)
+  (if (null? items)
+      nil
+      (cons (tscn-viewer-polygon-entity (car items))
+            (tscn-viewer-build-polygon-meshes (cdr items)))))
+
+; --------------------------------------------------------- render batching
+
+(define (tscn-viewer-record-cons acc record)
+  (let ((x (nth 0 record)) (y (nth 1 record)) (z (nth 2 record))
+        (sx (nth 3 record)) (sy (nth 4 record)) (sz (nth 5 record))
+        (yaw (nth 6 record)) (pitch (nth 7 record)) (roll (nth 8 record))
+        (r (nth 9 record)) (g (nth 10 record)) (b (nth 11 record))
+        (a (nth 12 record)))
+    (cons a (cons b (cons g (cons r (cons roll (cons pitch
+      (cons yaw (cons sz (cons sy (cons sx (cons z (cons y
+        (cons x acc)))))))))))))))
+
+(define (tscn-viewer-group-add groups path record)
+  (if (null? groups)
+      (list (list path (tscn-viewer-record-cons nil record)))
+      (let ((group (car groups)))
+        (if (equal? (nth 0 group) path)
+            (cons (list path (tscn-viewer-record-cons (nth 1 group) record))
+                  (cdr groups))
+            (cons group (tscn-viewer-group-add (cdr groups) path record))))))
+
+(define (tscn-viewer-finalize-groups groups)
+  (if (null? groups)
+      nil
+      (cons (list (nth 0 (car groups)) (reverse (nth 1 (car groups))))
+            (tscn-viewer-finalize-groups (cdr groups)))))
+
+(define (tscn-viewer-instance-building? path node)
+  (or (tscn-node-property node "upper_floor_count")
+      (tscn-viewer-contains? path "building")
+      (tscn-viewer-contains? path "shop")))
+
+(define (tscn-viewer-default-building-record item)
+  (let ((path (nth 5 item))
+        (node (nth 7 item)))
+    (cond
+      ((tscn-viewer-instance-building? path node)
+       (let* ((floors-prop (tscn-node-property node "upper_floor_count"))
+              (floors (if (number? floors-prop) (max 0 floors-prop) 2))
+              (height (+ 5 (* floors 3)))
+              (x (nth 1 item))
+              (y (nth 2 item))
+              (z (nth 3 item))
+              (yaw (nth 4 item)))
+         (list x (+ y (/ height 2)) z
+               7.7 height 7.7 yaw 0 0
+               0.78 0.64 0.72 1)))
+      ((and (tscn-viewer-include-actors?)
+            (tscn-viewer-actor-instance? path node))
+       (list (nth 1 item) (+ (nth 2 item) 0.9) (nth 3 item)
+             0.8 1.8 0.8 (nth 4 item) 0 0
+             0.78 0.52 0.38 1))
+      (else nil))))
+
+(define (tscn-viewer-box-batch-loop items acc)
+  (if (null? items)
+      (reverse acc)
+      (let* ((item (car items))
+             (record
+               (if (and (equal? (nth 0 item) "box")
+                        (not (and (>= (length item) 13)
+                                  (string? (nth 12 item)))))
+                   (list (nth 1 item) (nth 2 item) (nth 3 item)
+                         (nth 4 item) (nth 5 item) (nth 6 item)
+                         (nth 7 item)
+                         (if (>= (length item) 14) (nth 13 item) 0)
+                         (if (>= (length item) 15) (nth 14 item) 0)
+                         (nth 8 item) (nth 9 item) (nth 10 item)
+                         (nth 11 item))
+                   nil)))
+        (tscn-viewer-box-batch-loop (cdr items)
+          (if record (tscn-viewer-record-cons acc record) acc)))))
+
+(define (tscn-viewer-sphere-record item)
+  (let* ((radius (* (nth 4 item) 2))
+         (pitch (if (>= (length item) 16) (nth 11 item) 0))
+         (roll (if (>= (length item) 16) (nth 12 item) 0))
+         (sx (if (>= (length item) 16) (nth 13 item) 1))
+         (sy (if (>= (length item) 16) (nth 14 item) 1))
+         (sz (if (>= (length item) 16) (nth 15 item) 1)))
+    (list (nth 1 item) (nth 2 item) (nth 3 item)
+          (* radius sx) (* radius sy) (* radius sz)
+          (nth 5 item) pitch roll
+          (nth 6 item) (nth 7 item) (nth 8 item) (nth 9 item))))
+
+(define (tscn-viewer-sphere-batch-loop items acc)
+  (if (null? items)
+      (reverse acc)
+      (let* ((item (car items))
+             (record
+               (if (and (equal? (nth 0 item) "sphere")
+                        (not (string? (nth 10 item))))
+                   (tscn-viewer-sphere-record item)
+                   nil)))
+        (tscn-viewer-sphere-batch-loop (cdr items)
+          (if record (tscn-viewer-record-cons acc record) acc)))))
+
+(define (tscn-viewer-proxy-batch-loop items acc)
+  (if (null? items)
+      (reverse acc)
+      (let ((record (tscn-viewer-default-building-record (car items))))
+        (tscn-viewer-proxy-batch-loop (cdr items)
+          (if record (tscn-viewer-record-cons acc record) acc)))))
+
+(define (tscn-viewer-texture-groups-loop items groups)
+  (if (null? items)
+      groups
+      (let ((item (car items)))
+        (if (and (equal? (nth 0 item) "box")
+                 (>= (length item) 13)
+                 (string? (nth 12 item)))
+            (tscn-viewer-texture-groups-loop (cdr items)
+              (tscn-viewer-group-add groups (nth 12 item)
+                (list (nth 1 item) (nth 2 item) (nth 3 item)
+                      (nth 4 item) (nth 5 item) (nth 6 item)
+                      (nth 7 item)
+                      (if (>= (length item) 14) (nth 13 item) 0)
+                      (if (>= (length item) 15) (nth 14 item) 0)
+                      1 1 1 1)))
+            (tscn-viewer-texture-groups-loop (cdr items) groups)))))
+
+(define (tscn-viewer-sphere-texture-groups-loop items groups)
+  (if (null? items)
+      groups
+      (let ((item (car items)))
+        (if (and (equal? (nth 0 item) "sphere")
+                 (>= (length item) 11)
+                 (string? (nth 10 item)))
+            (tscn-viewer-sphere-texture-groups-loop (cdr items)
+              (tscn-viewer-group-add groups (nth 10 item)
+                (let ((r (tscn-viewer-sphere-record item)))
+                  (list (nth 0 r) (nth 1 r) (nth 2 r)
+                        (nth 3 r) (nth 4 r) (nth 5 r)
+                        (nth 6 r) (nth 7 r) (nth 8 r)
+                        1 1 1 1))))
+            (tscn-viewer-sphere-texture-groups-loop (cdr items) groups)))))
+
+(define (tscn-viewer-model-entry? entry)
+  (and (pair? entry) (>= (length entry) 14)
+       (string? (nth 0 entry))))
+
+(define (tscn-viewer-entry-record entry)
+  (list (nth 1 entry) (nth 2 entry) (nth 3 entry)
+        (nth 4 entry) (nth 5 entry) (nth 6 entry)
+        (nth 7 entry) (nth 8 entry) (nth 9 entry)
+        (nth 10 entry) (nth 11 entry) (nth 12 entry)
+        (nth 13 entry)))
+
+(define (tscn-viewer-add-model-entries entries groups)
+  (if (null? entries)
+      groups
+      (let ((entry (car entries)))
+        (tscn-viewer-add-model-entries (cdr entries)
+          (if (tscn-viewer-model-entry? entry)
+              (tscn-viewer-group-add groups (nth 0 entry)
+                (tscn-viewer-entry-record entry))
+              groups)))))
+
+(define (tscn-viewer-resolver-entries resolver scene item)
+  (if resolver
+      (let ((result (resolver scene item)))
+        (if (and (pair? result) (tscn-viewer-model-entry? (car result)))
+            result
+            nil))
+      nil))
+
+(define (tscn-viewer-generic-model-entry item)
+  (let ((path (nth 5 item)))
+    (if (or (not (string? path))
+            (tscn-viewer-skip-instance? path (nth 7 item))
+            (not (or (tscn-viewer-ends-with? path ".glb")
+                     (tscn-viewer-ends-with? path ".tscn"))))
+        nil
+        (let ((glb (tscn-viewer-subscene-glb path)))
+          (if glb
+              (let ((scale (nth 8 item)))
+                (list glb
+                      (nth 1 item) (nth 2 item) (nth 3 item)
+                      scale scale scale
+                      (nth 4 item) 0 0
+                      1 1 1 1))
+              nil)))))
+
+(define (tscn-viewer-process-instances scene items resolver groups proxies)
+  (if (null? items)
+      (list groups (reverse proxies))
+      (let ((item (car items)))
+        (if (equal? (nth 0 item) "instance")
+            (let* ((custom (tscn-viewer-resolver-entries resolver scene item))
+                   (entries (if (pair? custom)
+                                custom
+                                (let ((generic (tscn-viewer-generic-model-entry item)))
+                                  (if generic (list generic) nil)))))
+              (if (pair? entries)
+                  (tscn-viewer-process-instances scene (cdr items) resolver
+                    (tscn-viewer-add-model-entries entries groups)
+                    proxies)
+                  (if (tscn-viewer-default-building-record item)
+                      (tscn-viewer-process-instances scene (cdr items) resolver
+                        groups (cons item proxies))
+                      (tscn-viewer-process-instances scene (cdr items) resolver
+                        groups proxies))))
+            (tscn-viewer-process-instances scene (cdr items) resolver
+              groups proxies)))))
+
+
+; ----------------------------------------------------- infinite scroll nodes
+
+(define (tscn-viewer-script-path data node)
+  (let ((script (tscn-node-property node "script")))
+    (if (tscn-value-is? script "ext-resource")
+        (let ((ext (tscn-find-ext-resource data (nth 1 script))))
+          (if ext
+              (let ((res (tscn-ext-resource-path ext)))
+                (if (string? res) res ""))
+              ""))
+        "")))
+
+(define (tscn-viewer-find-script-nodes data nodes part acc)
+  (if (null? nodes)
+      acc
+      (let ((node (car nodes)))
+        (tscn-viewer-find-script-nodes data (cdr nodes) part
+          (if (tscn-viewer-contains? (tscn-viewer-script-path data node) part)
+              (cons node acc)
+              acc)))))
+
+(define (tscn-viewer-node-number node key fallback)
+  (let ((value (tscn-node-property node key)))
+    (if (number? value) value fallback)))
+
+(define (tscn-viewer-scroll-children nodes parent acc)
+  (if (null? nodes)
+      (reverse acc)
+      (let ((node (car nodes)))
+        (if (and (equal? (tscn-node-parent node) parent)
+                 (equal? (tscn-node-type node) "Node3D"))
+            (tscn-viewer-scroll-children (cdr nodes) parent (cons node acc))
+            (tscn-viewer-scroll-children (cdr nodes) parent acc)))))
+
+(define (tscn-viewer-scroll-make-blocks
+         rest index acc arranged step speed reset start safe-loop)
+  (if (null? rest)
+      (reverse acc)
+      (let* ((child (car rest))
+             (child-path (tscn-viewer-node-path child))
+             (source-x (nth 9 (tscn-viewer-local-transform child)))
+             (base-x (if arranged (* index step) source-x)))
+        (tscn-viewer-scroll-make-blocks
+          (cdr rest) (+ index 1)
+          (cons (list child-path source-x base-x speed
+                      reset start safe-loop)
+                acc)
+          arranged step speed reset start safe-loop))))
+
+(define (tscn-viewer-scroll-blocks-for-container
+         data nodes node set-row-paths)
+  (let* ((path (tscn-viewer-node-path node))
+         (speed (tscn-viewer-node-number node "scroll_speed" 10))
+         (reset (tscn-viewer-node-number node "reset_x" -20))
+         (start (tscn-viewer-node-number node "start_x" 20))
+         (spacing (tscn-viewer-node-number node "spacing" 0))
+         (parent-path (tscn-node-parent node))
+         (arranged (if (and (string? parent-path)
+                            (tscn-viewer-string-member? parent-path set-row-paths))
+                       #t #f))
+         (children (tscn-viewer-scroll-children nodes path nil))
+         (loop (- reset start))
+         (safe-loop (if (> loop 0.0001) loop 1))
+         (step (+ 5.0 spacing)))
+    (tscn-viewer-scroll-make-blocks
+      children 0 nil arranged step speed reset start safe-loop)))
+
+(define (tscn-viewer-find-scroll-blocks data nodes)
+  (let ((set-rows (tscn-viewer-find-script-nodes
+                    data nodes "set_row_thingy.gd" nil))
+        (containers (tscn-viewer-find-script-nodes
+                      data nodes "infinite_scroll.gd" nil)))
+    (let ((set-row-paths (map tscn-viewer-node-path set-rows)))
+      (letrec
+        ((loop
+           (lambda (rest acc)
+             (if (null? rest)
+                 acc
+                 (let ((blocks
+                         (tscn-viewer-scroll-blocks-for-container
+                           data nodes (car rest) set-row-paths)))
+                   (loop (cdr rest) (append acc blocks)))))))
+        (loop containers nil)))))
+
+(define (tscn-viewer-path-prefix? path prefix)
+  (if (not (and (string? path) (string? prefix)))
+      #f
+      (let ((pl (string-byte-length prefix))
+            (nl (string-byte-length path)))
+        (and (>= nl pl)
+             (equal? (string-byte-take path pl) prefix)
+             (or (= nl pl)
+                 (= (string-byte-code path pl) 47))))))
+
+(define (tscn-viewer-item-path item)
+  (cond
+    ((equal? (nth 0 item) "instance")
+     (tscn-viewer-node-path (nth 7 item)))
+    ((and (equal? (nth 0 item) "box")
+          (>= (length item) 16)
+          (string? (nth 15 item)))
+     (nth 15 item))
+    (else "")))
+
+(define (tscn-viewer-find-block path blocks)
+  (if (null? blocks)
+      #f
+      (if (tscn-viewer-path-prefix? path (nth 0 (car blocks)))
+          #t
+          (tscn-viewer-find-block path (cdr blocks)))))
+
+(define (tscn-viewer-items-for-block items block-path acc)
+  (if (null? items)
+      (reverse acc)
+      (let ((item (car items)))
+        (if (tscn-viewer-path-prefix? (tscn-viewer-item-path item) block-path)
+            (tscn-viewer-items-for-block (cdr items) block-path
+              (cons item acc))
+            (tscn-viewer-items-for-block (cdr items) block-path acc)))))
+
+(define (tscn-viewer-static-items items blocks acc)
+  (if (null? items)
+      (reverse acc)
+      (let ((item (car items)))
+        (if (tscn-viewer-find-block (tscn-viewer-item-path item) blocks)
+            (tscn-viewer-static-items (cdr items) blocks acc)
+            (tscn-viewer-static-items (cdr items) blocks (cons item acc))))))
+
+(define (tscn-viewer-build-scroll-block-data scene items resolver blocks)
+  (if (null? blocks)
+      nil
+      (let* ((block (car blocks))
+             (block-path (nth 0 block))
+             (bitems (tscn-viewer-items-for-block items block-path nil))
+             (processed
+               (tscn-viewer-process-instances scene bitems resolver nil nil))
+             (model-groups
+               (tscn-viewer-finalize-groups (nth 0 processed)))
+             (proxy-items (nth 1 processed))
+             (box-batch (tscn-viewer-box-batch-loop bitems nil))
+             (sphere-batch (tscn-viewer-sphere-batch-loop bitems nil))
+             (proxy-batch (tscn-viewer-proxy-batch-loop proxy-items nil))
+             (cube-batch (append box-batch proxy-batch))
+             (texture-groups
+               (tscn-viewer-finalize-groups
+                 (tscn-viewer-texture-groups-loop bitems nil)))
+             (sphere-texture-groups
+               (tscn-viewer-finalize-groups
+                 (tscn-viewer-sphere-texture-groups-loop bitems nil))))
+        (cons
+          (list block-path
+                (nth 1 block) (nth 2 block)
+                (nth 3 block) (nth 4 block) (nth 5 block) (nth 6 block)
+                model-groups texture-groups cube-batch sphere-batch
+                sphere-texture-groups)
+          (tscn-viewer-build-scroll-block-data
+            scene items resolver (cdr blocks))))))
+
+(define (tscn-viewer-scroll-advance x dt speed reset start)
+  (let ((next (+ x (* speed dt))))
+    (if (> next reset)
+        (let ((span (- reset start)))
+          (if (> span 0.0001)
+              (tscn-viewer-scroll-wrap next reset start span)
+              start))
+        next)))
+
+(define (tscn-viewer-scroll-wrap x reset start span)
+  (if (> x reset)
+      (tscn-viewer-scroll-wrap (- x span) reset start span)
+      x))
+
+(define (tscn-viewer-update-scroll-blocks blocks dt)
+  (if (null? blocks)
+      nil
+      (let ((block (car blocks)))
+        (cons
+          (list (nth 0 block)
+                (nth 1 block)
+                (tscn-viewer-scroll-advance
+                  (nth 2 block) dt
+                  (nth 3 block) (nth 4 block) (nth 5 block))
+                (nth 3 block) (nth 4 block) (nth 5 block) (nth 6 block)
+                (nth 7 block) (nth 8 block) (nth 9 block)
+                (nth 10 block) (nth 11 block))
+          (tscn-viewer-update-scroll-blocks (cdr blocks) dt)))))
+
+(define (tscn-viewer-scroll-group-count blocks index)
+  (if (null? blocks)
+      0
+      (+ (length (nth index (car blocks)))
+         (tscn-viewer-scroll-group-count (cdr blocks) index))))
+
+; --------------------------------------------------------------- viewer open
+
+(define (tscn-viewer-item-actor-record item)
+  (if (not (equal? (nth 0 item) "instance"))
+      nil
+      (let ((path (nth 5 item))
+            (node (nth 7 item)))
+        (if (tscn-viewer-actor-instance? path node)
+            (let ((glb (tscn-viewer-subscene-glb path)))
+              (list (tscn-node-name node)
+                    (if (string? glb) glb "")
+                    (nth 1 item) (nth 2 item) (nth 3 item)
+                    (nth 4 item) (nth 8 item)))
+            nil))))
+
+(define (tscn-viewer-extract-actors items acc)
+  (if (null? items)
+      (reverse acc)
+      (let ((record (tscn-viewer-item-actor-record (car items))))
+        (tscn-viewer-extract-actors (cdr items)
+          (if record (cons record acc) acc)))))
+
+(define (tscn-viewer-populate scene path title reuse-caches)
+  (let* ((nodes (tscn-nodes scene))
+         (by-path (entity-create "tscn-viewer-by-path"))
+         (world (entity-create "tscn-viewer-world"))
+         (material-cache
+           (if (and reuse-caches
+                    (entity-get tscn-viewer-state "material-cache"))
+               (entity-get tscn-viewer-state "material-cache")
+               (entity-create "tscn-viewer-material-cache")))
+         (subscene-cache
+           (if (and reuse-caches
+                    (entity-get tscn-viewer-state "subscene-cache"))
+               (entity-get tscn-viewer-state "subscene-cache")
+               (entity-create "tscn-viewer-subscene-cache")))
+         (model-cache
+           (if (and reuse-caches
+                    (entity-get tscn-viewer-state "model-cache"))
+               (entity-get tscn-viewer-state "model-cache")
+               (entity-create "tscn-viewer-model-cache")))
+         (texture-cache
+           (if (and reuse-caches
+                    (entity-get tscn-viewer-state "texture-cache"))
+               (entity-get tscn-viewer-state "texture-cache")
+               (entity-create "tscn-viewer-texture-cache")))
+         (prev-cam (if reuse-caches
+                       (entity-get tscn-viewer-state "camera")
+                       nil))
+         (prev-home (if reuse-caches
+                        (entity-get tscn-viewer-state "home-camera")
+                        nil))
+         (visible-cache (entity-create "tscn-viewer-visible-cache")))
+    (entity-set tscn-viewer-state "material-cache" material-cache)
+    (entity-set tscn-viewer-state "subscene-cache" subscene-cache)
+    (entity-set tscn-viewer-state "model-cache" model-cache)
+    (entity-set tscn-viewer-state "texture-cache" texture-cache)
+    (tscn-viewer-index-nodes nodes by-path)
+    (let* ((items (tscn-viewer-build-items
+                    scene nodes by-path world visible-cache nil))
+             (bounds (tscn-viewer-bounds items))
+             (cx (/ (+ (nth 0 bounds) (nth 3 bounds)) 2))
+             (cy (/ (+ (nth 1 bounds) (nth 4 bounds)) 2))
+             (cz (/ (+ (nth 2 bounds) (nth 5 bounds)) 2))
+             (spanx (- (nth 3 bounds) (nth 0 bounds)))
+             (spany (- (nth 4 bounds) (nth 1 bounds)))
+             (spanz (- (nth 5 bounds) (nth 2 bounds)))
+             (span (max (max spanx spanz) (max spany 10)))
+             (distance (max 12 (* span 0.75)))
+             (cam (camera3d-create 0.75 0.42 distance cx cy cz))
+             (resolver (tscn-viewer-instance-resolver))
+             (sky (tscn-viewer-scene-sky scene))
+             (scroll-blocks (tscn-viewer-find-scroll-blocks scene nodes))
+             (static-items
+               (if (null? scroll-blocks)
+                   items
+                   (tscn-viewer-static-items items scroll-blocks nil)))
+             (scroll-data
+               (if (null? scroll-blocks)
+                   nil
+                   (tscn-viewer-build-scroll-block-data
+                     scene items resolver scroll-blocks)))
+             (processed (tscn-viewer-process-instances
+                          scene static-items resolver nil nil))
+             (model-groups
+               (tscn-viewer-finalize-groups (nth 0 processed)))
+             (proxy-items (nth 1 processed))
+             (box-batch (tscn-viewer-box-batch-loop static-items nil))
+             (sphere-batch (tscn-viewer-sphere-batch-loop static-items nil))
+             (proxy-batch (tscn-viewer-proxy-batch-loop proxy-items nil))
+             (cube-batch (append box-batch proxy-batch))
+             (polygon-items (tscn-viewer-filter-kind static-items "polygon"))
+             (polygon-meshes (tscn-viewer-build-polygon-meshes polygon-items))
+             (texture-groups
+               (tscn-viewer-finalize-groups
+                 (tscn-viewer-texture-groups-loop static-items nil)))
+             (sphere-texture-groups
+               (tscn-viewer-finalize-groups
+                 (tscn-viewer-sphere-texture-groups-loop static-items nil)))
+             (ground-record
+               (list cx (- (nth 1 bounds) 0.35) cz
+                     (max 40 (* 1.6 spanx)) 1 (max 40 (* 1.6 spanz))
+                     0 0 0 0.09 0.11 0.15 1))
+             (title-text (if (string? title) title "")))
+        (entity-set tscn-viewer-state "loaded" #t)
+        (entity-set tscn-viewer-state "source" (tscn-source scene))
+        (entity-set tscn-viewer-state "path" path)
+        (entity-set tscn-viewer-state "title" title-text)
+        (entity-set tscn-viewer-state "cube-batch" cube-batch)
+        (entity-set tscn-viewer-state "sphere-batch" sphere-batch)
+        (entity-set tscn-viewer-state "texture-groups" texture-groups)
+        (entity-set tscn-viewer-state
+          "sphere-texture-groups" sphere-texture-groups)
+        (entity-set tscn-viewer-state "model-groups" model-groups)
+        (entity-set tscn-viewer-state "scroll-blocks" scroll-data)
+        (entity-set tscn-viewer-state "polygon-meshes" polygon-meshes)
+        (entity-set tscn-viewer-state "polygon-count" (length polygon-meshes))
+        (entity-set tscn-viewer-state "sky" sky)
+        (entity-set tscn-viewer-state "lighting-mode" (if (pair? sky) "sky" "lit"))
+        (entity-set tscn-viewer-state "ground-batch"
+          (reverse (tscn-viewer-record-cons nil ground-record)))
+        (let ((actors (tscn-viewer-extract-actors items nil)))
+          (entity-set tscn-viewer-state "actors" actors)
+          (entity-set tscn-viewer-state "actor-count" (length actors)))
+        (entity-set tscn-viewer-state "item-count" (length items))
+        (entity-set tscn-viewer-state "box-count"
+          (tscn-viewer-count-kind items "box" 0))
+        (entity-set tscn-viewer-state "instance-count"
+          (tscn-viewer-count-kind items "instance" 0))
+        (entity-set tscn-viewer-state "bounds" bounds)
+        (if prev-cam
+            (begin
+              (entity-set tscn-viewer-state "camera" prev-cam)
+              (entity-set tscn-viewer-state "home-camera" prev-home))
+            (begin
+              (entity-set tscn-viewer-state "camera" cam)
+              (entity-set tscn-viewer-state "home-camera"
+                (list 0.75 0.42 distance cx cy cz))))
+        (entity-set tscn-viewer-state "drag" nil)
+        (entity-set tscn-viewer-state "source-line"
+          (string-append "Converted scene: " (tscn-source scene)))
+        (entity-set tscn-viewer-state "stats-line"
+          (string-append
+            "Nodes: " (write-to-string (length nodes))
+            "  Boxes: " (write-to-string (tscn-viewer-count-kind items "box" 0))
+            "  Instances: "
+            (write-to-string (tscn-viewer-count-kind items "instance" 0))
+            "  Polygons: " (write-to-string (length polygon-meshes))
+            "  Model groups: "
+            (write-to-string
+              (+ (length model-groups)
+                 (tscn-viewer-scroll-group-count scroll-data 7)))
+            "  Texture groups: "
+            (write-to-string
+              (+ (length texture-groups)
+                 (tscn-viewer-scroll-group-count scroll-data 8)))))
+        (entity-set tscn-viewer-state "controls-line"
+          "Drag orbit  wheel zoom  WASD pan  R/F up-down  Home reset  L lighting")
+        #t)))
+
+; Rebuild batches from in-memory scene data while keeping model/texture caches
+; and the current viewer camera. Used by the map editor for live scene edits.
+(define (tscn-viewer-replace scene path title)
+  (tscn-viewer-populate scene path title #t))
+
+(define (tscn-viewer-open path title)
+  (tscn-viewer-populate (tscn-read path) path title #f))
+
+(define (tscn-viewer-camera) (entity-get tscn-viewer-state "camera"))
+(define (tscn-viewer-actors) (entity-get tscn-viewer-state "actors"))
+(define (tscn-viewer-actor-count)
+  (let ((n (entity-get tscn-viewer-state "actor-count")))
+    (if (number? n) n 0)))
+(define (tscn-viewer-loaded?)
+  (equal? (entity-get tscn-viewer-state "loaded") #t))
+(define (tscn-viewer-clear)
+  (entity-set tscn-viewer-state "loaded" #f)
+  (entity-set tscn-viewer-state "actors" nil)
+  (entity-set tscn-viewer-state "actor-count" 0)
+  #t)
+
+(define (tscn-viewer-reset-camera)
+  (let ((cam (tscn-viewer-camera))
+        (home (entity-get tscn-viewer-state "home-camera")))
+    (if (and cam home)
+        (begin
+          (entity-set cam "yaw" (nth 0 home))
+          (entity-set cam "pitch" (nth 1 home))
+          (entity-set cam "distance" (nth 2 home))
+          (entity-set cam "tx" (nth 3 home))
+          (entity-set cam "ty" (nth 4 home))
+          (entity-set cam "tz" (nth 5 home))
+          #t)
+        #f)))
+
+; --------------------------------------------------------------- update/input
+
+(define (tscn-viewer-pan-camera dt)
+  (let* ((cam (tscn-viewer-camera))
+         (yaw (entity-get cam "yaw"))
+         (speed (if (or (key-held? KEY-LSHIFT) (key-held? KEY-RSHIFT)) 90 36))
+         (fwd (if (or (key-held? KEY-W) (key-held? KEY-UP)) 1
+                   (if (or (key-held? KEY-S) (key-held? KEY-DOWN)) -1 0)))
+         (strafe (if (key-held? KEY-D) 1 (if (key-held? KEY-A) -1 0)))
+         (vertical (if (key-held? KEY-R) 1 (if (key-held? KEY-F) -1 0))))
+    (let ((fx (* (- (sin yaw)) fwd speed dt))
+          (fz (* (- (cos yaw)) fwd speed dt))
+          (rx (* (cos yaw) strafe speed dt))
+          (rz (* (- (sin yaw)) strafe speed dt)))
+      (if (or (not (= fwd 0)) (not (= strafe 0)))
+          (begin
+            (entity-set cam "tx" (+ (entity-get cam "tx") (+ fx rx)))
+            (entity-set cam "tz" (+ (entity-get cam "tz") (+ fz rz)))))
+      (if (not (= vertical 0))
+          (entity-set cam "ty" (+ (entity-get cam "ty") (* vertical speed dt)))))))
+
+(define (tscn-viewer-update dt)
+  (if (tscn-viewer-camera)
+      (tscn-viewer-pan-camera dt)
+      nil)
+  (let ((blocks (entity-get tscn-viewer-state "scroll-blocks")))
+    (if (pair? blocks)
+        (entity-set tscn-viewer-state "scroll-blocks"
+          (tscn-viewer-update-scroll-blocks blocks dt))
+        nil)))
+
+(define (tscn-viewer-on-mouse-button-pressed button mx my)
+  (if (or (= button MOUSE-LEFT) (= button MOUSE-RIGHT) (= button MOUSE-MIDDLE))
+      (let ((cam (tscn-viewer-camera)))
+        (if cam
+            (entity-set tscn-viewer-state "drag"
+              (list mx my (entity-get cam "yaw") (entity-get cam "pitch")))
+            nil))
+      nil))
+
+(define (tscn-viewer-on-mouse-button-released button mx my)
+  (if (or (= button MOUSE-LEFT) (= button MOUSE-RIGHT) (= button MOUSE-MIDDLE))
+      (entity-set tscn-viewer-state "drag" nil)
+      nil))
+
+(define (tscn-viewer-on-mouse-move mx my)
+  (let ((drag (entity-get tscn-viewer-state "drag")))
+    (if drag
+        (let ((cam (tscn-viewer-camera))
+              (dx (- mx (nth 0 drag)))
+              (dy (- my (nth 1 drag))))
+          (if cam
+              (begin
+                (entity-set cam "yaw" (- (nth 2 drag) (* dx 0.007)))
+                (entity-set cam "pitch"
+                  (clamp (+ (nth 3 drag) (* dy 0.007)) -1.45 1.45)))
+              nil))
+        nil)))
+
+(define (tscn-viewer-on-mouse-wheel dx dy)
+  (if (not (= dy 0))
+      (let ((cam (tscn-viewer-camera)))
+        (if cam
+            (entity-set cam "distance"
+              (clamp (* (entity-get cam "distance")
+                        (if (> dy 0) 0.88 1.14))
+                     0.5 10000))
+            nil))
+      nil))
+
+(define (tscn-viewer-on-key-pressed key)
+  (cond
+    ((= key KEY-HOME) (tscn-viewer-reset-camera))
+    ((= key KEY-L) (tscn-viewer-cycle-lighting))
+    (else nil)))
+
+; ------------------------------------------------------------------- drawing
+
+(define (tscn-viewer-model-id path)
+  (let ((cache (entity-get tscn-viewer-state "model-cache")))
+    (if (not cache)
+        0
+        (let ((cached (entity-get cache path)))
+          (if (number? cached)
+              cached
+              (let ((id (renderer3d-load-model path)))
+                (let ((normalized (if (number? id) id 0)))
+                  (entity-set cache path normalized)
+                  normalized)))))))
+
+(define (tscn-viewer-texture-id path)
+  (let ((cache (entity-get tscn-viewer-state "texture-cache")))
+    (if (not cache)
+        0
+        (let ((cached (entity-get cache path)))
+          (if (number? cached)
+              cached
+              (let ((id (renderer3d-load-texture path)))
+                (let ((normalized (if (number? id) id 0)))
+                  (entity-set cache path normalized)
+                  normalized)))))))
+
+(define (tscn-viewer-draw-model-groups groups)
+  (if (null? groups)
+      nil
+      (let* ((group (car groups))
+             (path (nth 0 group))
+             (batch (nth 1 group))
+             (id (tscn-viewer-model-id path)))
+        (if (and (> id 0) (pair? batch))
+            (renderer3d-draw-model-batch id batch)
+            nil)
+        (tscn-viewer-draw-model-groups (cdr groups)))))
+
+(define (tscn-viewer-draw-primitive-texture-groups kind groups)
+  (if (null? groups)
+      nil
+      (let* ((group (car groups))
+             (path (nth 0 group))
+             (batch (nth 1 group))
+             (id (tscn-viewer-texture-id path)))
+        (if (and (> id 0) (pair? batch))
+            (renderer3d-draw-primitive-textured-batch kind id batch)
+            nil)
+        (tscn-viewer-draw-primitive-texture-groups kind (cdr groups)))))
+
+(define (tscn-viewer-draw-model-groups-offset groups dx dy dz)
+  (if (null? groups)
+      nil
+      (let* ((group (car groups))
+             (path (nth 0 group))
+             (batch (nth 1 group))
+             (id (tscn-viewer-model-id path)))
+        (if (and (> id 0) (pair? batch))
+            (renderer3d-draw-model-batch-offset id batch dx dy dz)
+            nil)
+        (tscn-viewer-draw-model-groups-offset (cdr groups) dx dy dz))))
+
+(define (tscn-viewer-draw-primitive-texture-groups-offset
+         kind groups dx dy dz)
+  (if (null? groups)
+      nil
+      (let* ((group (car groups))
+             (path (nth 0 group))
+             (batch (nth 1 group))
+             (id (tscn-viewer-texture-id path)))
+        (if (and (> id 0) (pair? batch))
+            (renderer3d-draw-primitive-textured-batch-offset
+              kind id batch dx dy dz)
+            nil)
+        (tscn-viewer-draw-primitive-texture-groups-offset
+          kind (cdr groups) dx dy dz))))
+
+(define (tscn-viewer-draw-scroll-blocks blocks)
+  (if (null? blocks)
+      nil
+      (let* ((block (car blocks))
+             (path (nth 0 block))
+             (dx (- (nth 2 block) (nth 1 block)))
+             (models (nth 7 block))
+             (textures (nth 8 block))
+             (cubes (nth 9 block))
+             (spheres (nth 10 block))
+             (sphere-textures (nth 11 block)))
+        (tscn-viewer-draw-primitive-texture-groups-offset
+          "cube" textures dx 0 0)
+        (tscn-viewer-draw-primitive-texture-groups-offset
+          "sphere" sphere-textures dx 0 0)
+        (if (pair? cubes)
+            (renderer3d-draw-primitive-batch-offset "cube" cubes dx 0 0)
+            nil)
+        (if (pair? spheres)
+            (renderer3d-draw-primitive-batch-offset "sphere" spheres dx 0 0)
+            nil)
+        (tscn-viewer-draw-model-groups-offset models dx 0 0)
+        (tscn-viewer-draw-scroll-blocks (cdr blocks)))))
+
+(define (tscn-viewer-draw-texture-groups groups)
+  (tscn-viewer-draw-primitive-texture-groups "cube" groups))
+
+(define (tscn-viewer-draw-polygon-entity e)
+  (let ((mesh-id (entity-get e "mesh-id")))
+    (if (not (and (number? mesh-id) (> mesh-id 0)))
+        (let ((created (renderer3d-create-mesh
+                         (entity-get e "vertices")
+                         (entity-get e "indices"))))
+          (set! mesh-id (if (and (number? created) (> created 0)) created 0))
+          (entity-set e "mesh-id" mesh-id))
+        #t)
+    (if (and (number? mesh-id) (> mesh-id 0))
+        (let ((r (entity-get e "record"))
+              (tex-path (entity-get e "texture")))
+          (if (string? tex-path)
+              (let ((tex-id (tscn-viewer-texture-id tex-path)))
+                (if (> tex-id 0)
+                    (renderer3d-draw-model-textured mesh-id tex-id
+                      (nth 0 r) (nth 1 r) (nth 2 r)
+                      (nth 3 r) (nth 4 r) (nth 5 r)
+                      (nth 6 r) (nth 7 r) (nth 8 r)
+                      (nth 9 r) (nth 10 r) (nth 11 r) (nth 12 r))
+                    #f))
+              (renderer3d-draw-model mesh-id
+                (nth 0 r) (nth 1 r) (nth 2 r)
+                (nth 3 r) (nth 4 r) (nth 5 r)
+                (nth 6 r) (nth 7 r) (nth 8 r)
+                (nth 9 r) (nth 10 r) (nth 11 r) (nth 12 r))))
+        #f)))
+
+(define (tscn-viewer-draw-polygons bis)
+  (if (null? bis)
+      nil
+      (begin
+        (tscn-viewer-draw-polygon-entity (car bis))
+        (tscn-viewer-draw-polygons (cdr bis)))))
+
+(define (tscn-viewer-draw-ground)
+  (let ((ground (entity-get tscn-viewer-state "ground-batch")))
+    (if ground
+        (renderer3d-draw-primitive-batch "plane" ground)
+        nil)))
+
+(define (tscn-viewer-draw-overlay)
+  (let ((title (entity-get tscn-viewer-state "title"))
+        (source-line (entity-get tscn-viewer-state "source-line"))
+        (stats-line (entity-get tscn-viewer-state "stats-line"))
+        (controls-line (entity-get tscn-viewer-state "controls-line"))
+        (mode (tscn-viewer-lighting-mode)))
+    (renderer-draw-rect 16 14 900 106 18 22 30 220 1)
+    (renderer-draw-text title 28 22 235 240 255 255 0.9)
+    (renderer-draw-text source-line 28 46 175 195 220 255 0.68)
+    (renderer-draw-text stats-line 28 66 190 205 230 255 0.68)
+    (renderer-draw-text
+      (string-append controls-line "  (" mode ")")
+      28 86 150 170 195 255 0.68)))
+
+(define (tscn-viewer-apply-sky sky)
+  (if (pair? sky)
+      (let ((top (nth 0 sky))
+            (horizon (nth 1 sky))
+            (ground-horizon (nth 2 sky))
+            (ground-bottom (nth 3 sky)))
+        (renderer3d-set-sky
+          (nth 0 top) (nth 1 top) (nth 2 top)
+          (nth 0 horizon) (nth 1 horizon) (nth 2 horizon)
+          (nth 0 ground-horizon) (nth 1 ground-horizon) (nth 2 ground-horizon)
+          (nth 0 ground-bottom) (nth 1 ground-bottom) (nth 2 ground-bottom)
+          (nth 4 sky) (nth 5 sky) (nth 6 sky)))
+      (renderer3d-clear-sky)))
+
+(define (tscn-viewer-apply-lighting sky mode)
+  (cond
+    ((equal? mode "unlit")
+     (renderer3d-set-shadows #f)
+     (renderer3d-set-ambient 1 1 1)
+     (renderer3d-set-light 0.45 0.82 0.36 0 0 0)
+     (renderer3d-set-shader "unlit"))
+    ((equal? mode "sky")
+     (let ((ambient (tscn-viewer-sky-ambient sky)))
+       (renderer3d-set-shadows #t)
+       (renderer3d-set-ambient
+         (* (nth 0 ambient) 0.82)
+         (* (nth 1 ambient) 0.82)
+         (* (nth 2 ambient) 0.82))
+       (renderer3d-set-light 0.45 0.82 0.36 0.32 0.24 0.26)
+       (renderer3d-set-shader "default")))
+    (else
+     (renderer3d-set-shadows #t)
+     (renderer3d-set-ambient 0.36 0.38 0.44)
+     (renderer3d-set-light 0.45 0.82 0.36 0.94 0.90 0.84)
+     (renderer3d-set-shader "default"))))
+
+; Prepare renderer state (sky, lighting, unlit policy) for a converted scene.
+; Call before renderer3d-begin when embedding the scene in another 3D viewport.
+(define (tscn-viewer-apply-scene-lighting)
+  (let ((sky (entity-get tscn-viewer-state "sky"))
+        (mode (tscn-viewer-lighting-mode))
+        (fog (entity-get tscn-viewer-state "fog")))
+    (tscn-viewer-apply-sky sky)
+    (tscn-viewer-apply-lighting sky mode)
+    (renderer3d-set-ignore-unlit (tscn-viewer-ignore-unlit?))
+    (renderer3d-set-draw-distance (tscn-viewer-draw-distance))
+    (if (pair? fog)
+        (renderer3d-set-fog (nth 0 fog) (nth 1 fog) (nth 2 fog)
+                            (nth 3 fog) (nth 4 fog))
+        (renderer3d-clear-fog))
+    #t))
+
+; Draw the loaded scene batches inside an active renderer3d-begin/end block.
+(define (tscn-viewer-draw-loaded)
+  (if (not (tscn-viewer-loaded?))
+      nil
+      (let ((backdrop (tscn-viewer-backdrop-drawer))
+            (cubes (entity-get tscn-viewer-state "cube-batch"))
+            (spheres (entity-get tscn-viewer-state "sphere-batch"))
+            (textures (entity-get tscn-viewer-state "texture-groups"))
+            (sphere-textures
+              (entity-get tscn-viewer-state "sphere-texture-groups"))
+            (models (entity-get tscn-viewer-state "model-groups")))
+        (if backdrop (backdrop) nil)
+        (tscn-viewer-draw-ground)
+        (tscn-viewer-draw-texture-groups textures)
+        (tscn-viewer-draw-primitive-texture-groups
+          "sphere" sphere-textures)
+        (tscn-viewer-draw-polygons (entity-get tscn-viewer-state "polygon-meshes"))
+        (if cubes (renderer3d-draw-primitive-batch "cube" cubes) nil)
+        (if spheres (renderer3d-draw-primitive-batch "sphere" spheres) nil)
+        (tscn-viewer-draw-model-groups models)
+        (tscn-viewer-draw-scroll-blocks
+          (entity-get tscn-viewer-state "scroll-blocks"))
+        (let ((post (tscn-viewer-post-drawer)))
+          (if post (post) nil))
+        #t)))
+
+(define (tscn-viewer-render)
+  (if (not (tscn-viewer-loaded?))
+      nil
+      (let* ((cam (tscn-viewer-camera))
+             (eye (camera3d-eye cam)))
+        (renderer-clear 12 15 22 255)
+        (renderer3d-set-viewport 0 0 0 0)
+        (renderer3d-set-clear 0.07 0.09 0.13 1)
+        (tscn-viewer-apply-scene-lighting)
+        (renderer3d-begin
+          (nth 0 eye) (nth 1 eye) (nth 2 eye)
+          (entity-get cam "tx") (entity-get cam "ty") (entity-get cam "tz")
+          0 1 0 55 0.1 (tscn-viewer-camera-far))
+        (tscn-viewer-draw-loaded)
+        (renderer3d-end)
+        (tscn-viewer-draw-overlay))))

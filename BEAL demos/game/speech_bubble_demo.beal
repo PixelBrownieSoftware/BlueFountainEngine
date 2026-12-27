@@ -1,0 +1,51 @@
+; Speech bubble style showcase (BEAL). Mimics the light-grey chamfered box,
+; dark outline, pointed tail and dark text from the reference screenshot.
+;
+; Controls: Space replay typewriter   T cycle tail side   Wheel scale
+
+(load-file "examples/lib/input.beal")
+(load-file "examples/lib/speech-bubble.beal")
+
+(define sb-demo (entity-create "speech-bubble-demo"))
+(entity-set sb-demo "time" 0)
+(entity-set sb-demo "side-index" 0)
+(entity-set sb-demo "scale" 0.9)
+
+(define sb-demo-sides (list "top" "bottom" "left" "right"))
+
+(define (sb-demo-side)
+  (nth (entity-get sb-demo "side-index") sb-demo-sides))
+
+(define (update dt)
+  (entity-set sb-demo "time" (+ (entity-get sb-demo "time") dt))
+  (if (key-pressed? KEY-SPACE)
+      (entity-set sb-demo "time" 0))
+  (if (key-pressed? KEY-T)
+      (entity-set sb-demo "side-index"
+                  (mod (+ (entity-get sb-demo "side-index") 1) 4)))
+  (let ((wheel (mouse-wheel-y)))
+    (if (not (= wheel 0))
+        (entity-set sb-demo "scale"
+          (clamp (+ (entity-get sb-demo "scale") (* wheel 0.05)) 0.5 1.4)))))
+
+(define (render)
+  (renderer-clear 18 20 26 255)
+  ; simple backdrop panel so the bubble stands out
+  (renderer-draw-rect 40 40 1200 560 30 34 42 255 1)
+  (renderer-draw-text "Speech bubble showcase - reference style in BEAL"
+                      60 56 220 224 232 255 0.7)
+  (renderer-draw-text "Space: replay   T: cycle tail side   Mouse wheel: scale"
+                      60 80 150 160 178 255 0.55)
+  (let* ((time (entity-get sb-demo "time"))
+         (reveal (clamp (/ time 1.2) 0 1))
+         (side (sb-demo-side))
+         (scale (entity-get sb-demo "scale")))
+    ; The hero bubble, anchored where the tail tip points.
+    (speech-bubble-draw-anchored
+      "Finally." 470 300 430 scale side 0.35 reveal -6)
+    ; Multiline example
+    (speech-bubble-draw-anchored
+      "The bridge was up and the cafe ran out of oat milk, so I took the long way."
+      840 250 360 0.62 "bottom" 0.55 (clamp (/ time 0.9) 0 1) 4)
+    ; Small box variant
+    (speech-bubble-draw-box "Ready when you are." 90 590 280 0.58 1)))

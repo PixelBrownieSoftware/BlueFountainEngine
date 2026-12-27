@@ -1,0 +1,141 @@
+; 3D level data format ("bfe-level3d-v1") used by the Hammer-style 3D editor:
+;   ("bfe-level3d-v1" name (spawn-x spawn-y spawn-z) objects)
+;
+; Objects:
+;   ("block"    x y z sx sy sz yaw)              axis-aligned box (center pos)
+;   ("building" x y z preset yaw floors scale)   stackable building
+;
+; Positions are world units; yaw is degrees; building y is the base/ground y.
+; Blocks use their center y (so a block resting on y=0 has y = sy / 2).
+
+(load-file "examples/lib/math3d.beal")
+(load-file "examples/lib/buildings3d.beal")
+
+(define (level3d-list? value)
+  (or (null? value) (and (pair? value) (level3d-list? (cdr value)))))
+
+(define (level3d-number? value)
+  (and (number? value) (= value value)))
+
+(define (level3d-vector3? value)
+  (and (level3d-list? value) (= (length value) 3)
+       (level3d-number? (nth 0 value))
+       (level3d-number? (nth 1 value))
+       (level3d-number? (nth 2 value))))
+
+(define (level3d-block? obj)
+  (and (level3d-list? obj) (= (length obj) 8)
+       (equal? (nth 0 obj) "block")
+       (level3d-number? (nth 1 obj))
+       (level3d-number? (nth 2 obj))
+       (level3d-number? (nth 3 obj))
+       (level3d-number? (nth 4 obj)) (> (nth 4 obj) 0)
+       (level3d-number? (nth 5 obj)) (> (nth 5 obj) 0)
+       (level3d-number? (nth 6 obj)) (> (nth 6 obj) 0)
+       (level3d-number? (nth 7 obj))))
+
+(define (level3d-building? obj)
+  (and (level3d-list? obj) (= (length obj) 8)
+       (equal? (nth 0 obj) "building")
+       (level3d-number? (nth 1 obj))
+       (level3d-number? (nth 2 obj))
+       (level3d-number? (nth 3 obj))
+       (string? (nth 4 obj))
+       (building3d-preset-exists? (nth 4 obj))
+       (level3d-number? (nth 5 obj))
+       (level3d-number? (nth 6 obj)) (>= (nth 6 obj) 0) (= (nth 6 obj) (floor (nth 6 obj)))
+       (level3d-number? (nth 7 obj)) (> (nth 7 obj) 0)))
+
+(define (level3d-object? obj)
+  (or (level3d-block? obj) (level3d-building? obj)))
+
+(define (level3d-object-list? objects)
+  (if (null? objects)
+      #t
+      (and (level3d-object? (car objects))
+           (level3d-object-list? (cdr objects)))))
+
+(define (level3d-valid? data)
+  (and (level3d-list? data) (= (length data) 4)
+       (equal? (nth 0 data) "bfe-level3d-v1")
+       (string? (nth 1 data))
+       (level3d-vector3? (nth 2 data))
+       (level3d-object-list? (nth 3 data))))
+
+(define (level3d-make name spawn objects)
+  (list "bfe-level3d-v1" name spawn objects))
+
+(define (level3d-name data) (nth 1 data))
+(define (level3d-spawn data) (nth 2 data))
+(define (level3d-objects data) (nth 3 data))
+
+(define (level3d-default)
+  (list "bfe-level3d-v1" "Demo city block"
+        (list 0 0 24)
+        (list
+          (list "block" 0 -8 0 400 16 400 0)
+          (list "block" -16 2 14 12 4 8 0)
+          (list "block" 16 2 14 12 4 8 0)
+          (list "block" 0 1 24 20 2 6 0)
+          (list "building" -14 0 -12 "intro-shop" 0 3 1)
+          (list "building" 0 0 -16 "south-resd" 0 4 1)
+          (list "building" 14 0 -12 "oka-tall" 0 3 1)
+          (list "building" -14 0 2 "horz-shop" 90 2 1)
+          (list "building" 14 0 2 "horz-ruin" 270 2 1))))
+
+(define (level3d-read-safe path)
+  (if (not (file-exists? path))
+      nil
+      (let ((data (read-data-file path)))
+        (if (level3d-valid? data) data nil))))
+
+(define (level3d-read path)
+  (let ((data (level3d-read-safe path)))
+    (if data data (error (string-append "3D level file: invalid or missing: " path)))))
+
+(define (level3d-write path data)
+  (if (level3d-valid? data)
+      (file-write path (write-data data))
+      (error "3D level file: refusing to write invalid level data")))
+
+(define (level3d-object-bounds obj)
+  (if (level3d-block? obj)
+      (let ((x (nth 1 obj)) (y (nth 2 obj)) (z (nth 3 obj))
+            (sx (nth 4 obj)) (sy (nth 5 obj)) (sz (nth 6 obj))
+            (yaw (nth 7 obj)))
+        (let ((rad (* yaw (/ 3.141592653589793 180))))
+          (let ((hx (/ (+ (* (abs (cos rad)) sx) (* (abs (sin rad)) sz)) 2))
+                (hz (/ (+ (* (abs (sin rad)) sx) (* (abs (cos rad)) sz)) 2)))
+            (list (- x hx) (- y (/ sy 2)) (- z hz)
+                  (+ x hx) (+ y (/ sy 2)) (+ z hz)))))
+      (if (level3d-building? obj)
+          (building3d-bounds (nth 4 obj) (nth 1 obj) (nth 2 obj) (nth 3 obj)
+                             (nth 5 obj) (nth 6 obj) (nth 7 obj))
+          (list -1 -1 -1 1 1 1))))
+
+(define (level3d-block-center-for-ground x z sx sy sz)
+  (list x (/ sy 2) z))
+
+(define (level3d-assoc-set alist key value)
+  (if (null? alist)
+      (list (list key value))
+      (if (equal? (car (car alist)) key)
+          (cons (list key value) (cdr alist))
+          (cons (car alist) (level3d-assoc-set (cdr alist) key value)))))
+
+(define (level3d-ray-pick objects ray)
+  (let ((origin (list (nth 0 ray) (nth 1 ray) (nth 2 ray)))
+        (dir (list (nth 3 ray) (nth 4 ray) (nth 5 ray))))
+    (letrec
+      ((walk
+         (lambda (items index best-index best-t)
+           (if (null? items)
+               (if (>= best-index 0) (list best-index best-t) nil)
+               (let ((b (level3d-object-bounds (car items))))
+                 (let ((hit (ray3d-aabb origin dir
+                                        (list (nth 0 b) (nth 1 b) (nth 2 b))
+                                        (list (nth 3 b) (nth 4 b) (nth 5 b)))))
+                   (if (and hit (or (< best-index 0) (< hit best-t)))
+                       (walk (cdr items) (+ index 1) index hit)
+                       (walk (cdr items) (+ index 1) best-index best-t))))))))
+      (walk objects 0 -1 0))))

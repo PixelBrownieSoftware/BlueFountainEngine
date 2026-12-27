@@ -1,0 +1,500 @@
+; examples/lib/glb-tool.beal
+; BEAL GLB (glTF 2.0 binary) inspection and node extraction helpers.
+;
+; Used by tools/extract_glb_nodes.beal and tests. JSON is parsed through
+; examples/lib/json.beal; binary chunks are kept as BEAL strings while reading
+; and converted to byte lists only when writing.
+
+(require "examples/lib/json.beal")
+
+; --------------------------------------------------------------- byte helpers
+
+(define (glb-u32-le text offset)
+  (let ((b0 (string-byte-code text offset))
+        (b1 (string-byte-code text (+ offset 1)))
+        (b2 (string-byte-code text (+ offset 2)))
+        (b3 (string-byte-code text (+ offset 3))))
+    (bit-or b0 (bit-or (bit-shl b1 8)
+                       (bit-or (bit-shl b2 16) (bit-shl b3 24))))))
+
+(define (glb-u32-le-bytes value)
+  (list (bit-and value 255)
+        (bit-and (bit-shr value 8) 255)
+        (bit-and (bit-shr value 16) 255)
+        (bit-and (bit-shr value 24) 255)))
+
+(define (glb-string-bytes-loop text index length acc)
+  (if (>= index length)
+      (reverse acc)
+      (glb-string-bytes-loop text (+ index 1) length
+        (cons (string-byte-code text index) acc))))
+
+(define (glb-string-bytes text)
+  (glb-string-bytes-loop text 0 (string-byte-length text) nil))
+
+(define (glb-string-slice-bytes-loop text index end acc)
+  (if (>= index end)
+      (reverse acc)
+      (glb-string-slice-bytes-loop text (+ index 1) end
+        (cons (string-byte-code text index) acc))))
+
+(define (glb-string-slice-bytes text start length)
+  (glb-string-slice-bytes-loop text start (+ start length) nil))
+
+(define (glb-zero-bytes count)
+  (letrec ((loop (lambda (n acc)
+                   (if (= n 0) acc (loop (- n 1) (cons 0 acc))))))
+    (loop count nil)))
+
+(define (glb-space-bytes count)
+  (letrec ((loop (lambda (n acc)
+                   (if (= n 0) acc (loop (- n 1) (cons 32 acc))))))
+    (loop count nil)))
+
+(define (glb-pad-bytes bytes align pad)
+  (let ((remainder (mod (length bytes) align)))
+    (if (= remainder 0)
+        bytes
+        (append bytes (letrec ((loop (lambda (n acc)
+                                       (if (= n 0) acc
+                                           (loop (- n 1) (cons pad acc))))))
+                       (loop (- align remainder) nil))))))
+
+; ------------------------------------------------------------------ GLB read
+
+(define (glb-match-bytes text offset bytes)
+  (letrec ((loop (lambda (index items)
+                   (cond
+                     ((null? items) #t)
+                     ((not (equal? (string-byte-code text (+ offset index))
+                                   (car items))) #f)
+                     (else (loop (+ index 1) (cdr items)))))))
+    (loop 0 bytes)))
+
+(define (glb-load-string text)
+  (if (not (glb-match-bytes text 0 (list 103 108 84 70)))
+      (error "glb: not a binary glTF file"))
+  (let ((version (glb-u32-le text 4))
+        (total (glb-u32-le text 8)))
+    (if (not (= version 2))
+        (error "glb: expected glTF 2.0"))
+    (if (not (= total (string-byte-length text)))
+        (error "glb: declared length does not match file size"))
+    (letrec
+      ((loop (lambda (pos json binary)
+               (if (> (+ pos 8) total)
+                   (list json binary)
+                   (let* ((clen (glb-u32-le text pos))
+                          (ctype-offset (+ pos 4))
+                          (data-start (+ pos 8))
+                          (data-end (+ data-start clen))
+                          (chunk (string-byte-slice text data-start data-end))
+                          (next-pos (let ((rem (mod data-end 4)))
+                                      (if (= rem 0) data-end
+                                          (+ data-end (- 4 rem))))))
+                     (cond
+                       ((equal? (string-byte-slice text ctype-offset
+                                                   (+ ctype-offset 4))
+                                "JSON")
+                        (loop next-pos (json-parse chunk) binary))
+                       ((glb-match-bytes text ctype-offset
+                          (list 66 73 78 0))
+                        (loop next-pos json chunk))
+                       (else (loop next-pos json binary))))))))
+      (let ((result (loop 12 nil "")))
+        (if (not (json-object? (car result)))
+            (error "glb: missing JSON chunk"))
+        result))))
+
+(define (glb-load-file path)
+  (let ((text (file-read path)))
+    (if (not (string? text))
+        (error (string-append "glb: cannot read " path))
+        (glb-load-string text))))
+
+; ----------------------------------------------------------------- GLB write
+
+(define (glb-write-bytes json binary-bytes)
+  (let* ((json-text (json-stringify json))
+         (json-padded (glb-pad-bytes (glb-string-bytes json-text) 4 32))
+         (bin-padded (glb-pad-bytes binary-bytes 4 0))
+         (has-bin (> (length bin-padded) 0))
+         (total (+ 12 8 (length json-padded)
+                   (if has-bin (+ 8 (length bin-padded)) 0))))
+    (append
+      (list 103 108 84 70)
+      (glb-u32-le-bytes 2)
+      (glb-u32-le-bytes total)
+      (glb-u32-le-bytes (length json-padded))
+      (list 74 83 79 78)
+      json-padded
+      (if has-bin
+          (append (glb-u32-le-bytes (length bin-padded))
+                  (list 66 73 78 0)
+                  bin-padded)
+          nil))))
+
+(define (glb-write-file path json binary-bytes)
+  (let ((bytes (glb-write-bytes json binary-bytes)))
+    (if (file-write-bytes path bytes)
+        (length bytes)
+        (error (string-append "glb: cannot write " path)))))
+
+; ------------------------------------------------------------- extract state
+
+(define glb-x-json nil)
+(define glb-x-bin "")
+(define glb-x-new-bin nil)
+(define glb-x-bv-map nil)
+(define glb-x-acc-map nil)
+(define glb-x-mat-map nil)
+(define glb-x-tex-map nil)
+(define glb-x-img-map nil)
+(define glb-x-sampler-map nil)
+(define glb-x-new-bvs nil)
+(define glb-x-new-accs nil)
+(define glb-x-new-mats nil)
+(define glb-x-new-textures nil)
+(define glb-x-new-imgs nil)
+(define glb-x-new-samplers nil)
+
+(define (glb-cache-get cache key)
+  (let ((entry (assoc key cache)))
+    (if entry (nth 1 entry) nil)))
+
+(define (glb-cache-has? cache key)
+  (if (assoc key cache) #t #f))
+
+(define (glb-array-or-empty value)
+  (if (json-array? value)
+      value
+      (list "array")))
+
+(define (glb-map-buffer-view index)
+  (if (glb-cache-has? glb-x-bv-map index)
+      (glb-cache-get glb-x-bv-map index)
+      (let* ((views (json-get glb-x-json "bufferViews" (list "array")))
+             (bv (json-array-get views index))
+             (start (json-get bv "byteOffset" 0))
+             (byte-length (json-get bv "byteLength" 0))
+             (remainder (mod (length glb-x-new-bin) 4))
+             (pad (if (= remainder 0) 0 (- 4 remainder)))
+             (new-offset (+ (length glb-x-new-bin) pad))
+             (slice (glb-string-slice-bytes glb-x-bin start byte-length))
+             (new-bv (json-object-set
+                       (json-object-set bv "byteOffset" new-offset)
+                       "buffer" 0))
+             (new-index (length glb-x-new-bvs)))
+        (set! glb-x-new-bin
+              (append glb-x-new-bin (glb-zero-bytes pad) slice))
+        (set! glb-x-new-bvs (append glb-x-new-bvs (list new-bv)))
+        (set! glb-x-bv-map
+              (cons (list index new-index) glb-x-bv-map))
+        new-index)))
+
+(define (glb-map-accessor index)
+  (if (glb-cache-has? glb-x-acc-map index)
+      (glb-cache-get glb-x-acc-map index)
+      (let* ((accessors (json-get glb-x-json "accessors" (list "array")))
+             (acc (json-array-get accessors index)))
+        (if (json-object-has? acc "sparse")
+            (error "glb: sparse accessor unsupported"))
+        (let* ((remapped
+                 (if (json-object-has? acc "bufferView")
+                     (json-object-set acc "bufferView"
+                       (glb-map-buffer-view (json-get acc "bufferView")))
+                     acc))
+               (new-index (length glb-x-new-accs)))
+          (set! glb-x-new-accs (append glb-x-new-accs (list remapped)))
+          (set! glb-x-acc-map (cons (list index new-index) glb-x-acc-map))
+          new-index))))
+
+(define (glb-map-sampler index)
+  (if (equal? index nil)
+      nil
+      (if (glb-cache-has? glb-x-sampler-map index)
+          (glb-cache-get glb-x-sampler-map index)
+          (let* ((samplers (json-get glb-x-json "samplers" (list "array")))
+                 (sampler (json-array-get samplers index))
+                 (new-index (length glb-x-new-samplers)))
+            (set! glb-x-new-samplers
+                  (append glb-x-new-samplers (list sampler)))
+            (set! glb-x-sampler-map
+                  (cons (list index new-index) glb-x-sampler-map))
+            new-index))))
+
+(define (glb-map-image index)
+  (if (glb-cache-has? glb-x-img-map index)
+      (glb-cache-get glb-x-img-map index)
+      (let* ((images (json-get glb-x-json "images" (list "array")))
+             (img (json-array-get images index))
+             (remapped
+               (if (json-object-has? img "bufferView")
+                   (json-object-set img "bufferView"
+                     (glb-map-buffer-view (json-get img "bufferView")))
+                   img))
+             (new-index (length glb-x-new-imgs)))
+        (set! glb-x-new-imgs (append glb-x-new-imgs (list remapped)))
+        (set! glb-x-img-map (cons (list index new-index) glb-x-img-map))
+        new-index)))
+
+(define (glb-map-texture index)
+  (if (glb-cache-has? glb-x-tex-map index)
+      (glb-cache-get glb-x-tex-map index)
+      (let* ((textures (json-get glb-x-json "textures" (list "array")))
+             (tex (json-array-get textures index))
+             (with-source
+               (if (json-object-has? tex "source")
+                   (json-object-set tex "source"
+                     (glb-map-image (json-get tex "source")))
+                   tex))
+             (with-sampler
+               (if (json-object-has? with-source "sampler")
+                   (json-object-set with-source "sampler"
+                     (glb-map-sampler (json-get with-source "sampler")))
+                   with-source))
+             (new-index (length glb-x-new-textures)))
+        (set! glb-x-new-textures (append glb-x-new-textures (list with-sampler)))
+        (set! glb-x-tex-map (cons (list index new-index) glb-x-tex-map))
+        new-index)))
+
+(define (glb-texinfo-keys-ok? entries allowed)
+  (cond
+    ((null? entries) #t)
+    ((member (car (car entries)) allowed)
+     (glb-texinfo-keys-ok? (cdr entries) allowed))
+    (else #f)))
+
+(define (glb-texinfo-value? value)
+  (and (json-object? value)
+       (json-object-has? value "index")
+       (glb-texinfo-keys-ok?
+         (json-object-entries value)
+         (list "index" "texCoord" "scale" "strength" "extensions" "extras"))))
+
+(define (glb-remap-texture-refs value)
+  (cond
+    ((json-array? value)
+     (cons "array"
+       (map (lambda (item) (glb-remap-texture-refs item))
+            (json-array-items value))))
+    ((json-object? value)
+     (cons "object"
+       (map (lambda (entry)
+              (let ((key (nth 0 entry))
+                    (val (nth 1 entry)))
+                (if (glb-texinfo-value? val)
+                    (list key
+                          (json-object-set val "index"
+                            (glb-map-texture (json-get val "index"))))
+                    (list key (glb-remap-texture-refs val)))))
+            (json-object-entries value))))
+    (else value)))
+
+(define (glb-map-material index)
+  (if (equal? index nil)
+      nil
+      (if (glb-cache-has? glb-x-mat-map index)
+          (glb-cache-get glb-x-mat-map index)
+          (let* ((materials (json-get glb-x-json "materials" (list "array")))
+                 (mat (json-array-get materials index))
+                 (remapped (glb-remap-texture-refs mat))
+                 (new-index (length glb-x-new-mats)))
+            (set! glb-x-new-mats (append glb-x-new-mats (list remapped)))
+            (set! glb-x-mat-map (cons (list index new-index) glb-x-mat-map))
+            new-index))))
+
+(define (glb-remap-attributes attributes)
+  (if (json-object? attributes)
+      (cons "object"
+        (map (lambda (entry)
+               (list (nth 0 entry)
+                     (glb-map-accessor (nth 1 entry))))
+             (json-object-entries attributes)))
+      (list "object")))
+
+(define (glb-copy-primitive prim)
+  (let* ((with-attributes
+           (json-object-set prim "attributes"
+             (glb-remap-attributes
+               (json-get prim "attributes" (list "object")))))
+         (with-indices
+           (if (json-object-has? with-attributes "indices")
+               (json-object-set with-attributes "indices"
+                 (glb-map-accessor (json-get with-attributes "indices")))
+               with-attributes)))
+    (if (json-object-has? with-indices "material")
+        (json-object-set with-indices "material"
+          (glb-map-material (json-get with-indices "material")))
+        with-indices)))
+
+(define (glb-extract-node-from json binary node-name)
+  (set! glb-x-json json)
+  (set! glb-x-bin binary)
+  (set! glb-x-new-bin nil)
+  (set! glb-x-bv-map nil)
+  (set! glb-x-acc-map nil)
+  (set! glb-x-mat-map nil)
+  (set! glb-x-tex-map nil)
+  (set! glb-x-img-map nil)
+  (set! glb-x-sampler-map nil)
+  (set! glb-x-new-bvs nil)
+  (set! glb-x-new-accs nil)
+  (set! glb-x-new-mats nil)
+  (set! glb-x-new-textures nil)
+  (set! glb-x-new-imgs nil)
+  (set! glb-x-new-samplers nil)
+  (let* ((nodes (json-get json "nodes" (list "array")))
+         (node-index
+           (letrec
+             ((find (lambda (i)
+                      (if (>= i (json-array-length nodes))
+                          nil
+                          (let ((node (json-array-get nodes i)))
+                            (if (equal? (json-get node "name") node-name)
+                                i
+                                (find (+ i 1))))))))
+             (find 0))))
+    (if (equal? node-index nil)
+        (error (string-append "glb: node not found: " node-name)))
+    (let ((node (json-array-get nodes node-index)))
+      (if (not (json-object-has? node "mesh"))
+          (error (string-append "glb: node has no mesh: " node-name)))
+      (if (json-object-has? node "children")
+          (error (string-append "glb: node has children (unsupported): " node-name)))
+      (let* ((meshes (json-get json "meshes" (list "array")))
+             (mesh (json-array-get meshes (json-get node "mesh")))
+             (prims (map (lambda (prim) (glb-copy-primitive prim))
+                         (json-array-items
+                           (glb-array-or-empty (json-get mesh "primitives")))))
+             (new-mesh-base
+               (cons "object" (list (list "primitives" (cons "array" prims)))))
+             (new-mesh
+               (if (json-object-has? mesh "name")
+                   (json-object-set new-mesh-base "name" (json-get mesh "name"))
+                   new-mesh-base))
+             (out-entries
+               (list
+                 (list "asset"
+                   (cons "object"
+                     (list (list "version" "2.0")
+                           (list "generator" "BFE extract_glb_nodes"))))
+                 (list "scene" 0)
+                 (list "scenes"
+                   (list "array"
+                     (cons "object"
+                       (list (list "nodes" (list "array" 0))))))
+                 (list "nodes"
+                   (list "array"
+                     (cons "object"
+                       (list (list "name" node-name)
+                             (list "mesh" 0)))))
+                 (list "meshes" (list "array" new-mesh))
+                 (list "accessors" (cons "array" glb-x-new-accs))
+                 (list "bufferViews" (cons "array" glb-x-new-bvs))
+                 (list "buffers"
+                   (list "array"
+                     (cons "object"
+                       (list (list "byteLength"
+                                   (length glb-x-new-bin)))))))))
+        (list
+          (cons "object"
+            (append out-entries
+              (if (> (length glb-x-new-mats) 0)
+                  (list (list "materials" (cons "array" glb-x-new-mats)))
+                  nil)
+              (if (> (length glb-x-new-textures) 0)
+                  (list (list "textures" (cons "array" glb-x-new-textures)))
+                  nil)
+              (if (> (length glb-x-new-imgs) 0)
+                  (list (list "images" (cons "array" glb-x-new-imgs)))
+                  nil)
+              (if (> (length glb-x-new-samplers) 0)
+                  (list (list "samplers" (cons "array" glb-x-new-samplers)))
+                  nil)))
+          glb-x-new-bin)))))
+
+; --------------------------------------------------------------- extract all
+
+(define (glb-alnum-code? code)
+  (or (and (>= code 48) (<= code 57))
+      (and (>= code 65) (<= code 90))
+      (and (>= code 97) (<= code 122))))
+
+(define (glb-char-string code)
+  (if (and (>= code 32) (<= code 126))
+      (string-byte-slice json-ascii-table (- code 32) (- code 31))
+      ""))
+
+(define (glb-slug-loop text index length prev-underscore acc)
+  (if (>= index length)
+      acc
+      (let ((c (string-byte-code text index)))
+        (if (glb-alnum-code? c)
+            (let ((lc (if (and (>= c 65) (<= c 90)) (+ c 32) c)))
+              (glb-slug-loop text (+ index 1) length #f
+                (string-append acc (glb-char-string lc))))
+            (if prev-underscore
+                (glb-slug-loop text (+ index 1) length #t acc)
+                (glb-slug-loop text (+ index 1) length #t
+                  (string-append acc "_")))))))
+
+(define (glb-trim-underscore text)
+  (let ((n (string-byte-length text)))
+    (letrec
+      ((left (lambda (start)
+               (if (and (< start n)
+                        (= (string-byte-code text start) 95))
+                   (left (+ start 1)) start)))
+       (right (lambda (end)
+                (if (and (> end 0)
+                         (= (string-byte-code text (- end 1)) 95))
+                    (right (- end 1)) end))))
+      (let ((start (left 0)))
+        (let ((end (right n)))
+          (if (>= start end)
+              "_"
+              (string-byte-slice text start end)))))))
+
+(define (glb-slug name)
+  (glb-trim-underscore
+    (glb-slug-loop name 0 (string-byte-length name) #f "")))
+
+(define (glb-mkdir-p path)
+  (cond
+    ((or (not (string? path)) (= (string-byte-length path) 0)) #f)
+    ((file-directory? path) #t)
+    (else
+      (letrec
+        ((last-slash (lambda (i)
+                       (cond
+                         ((< i 0) -1)
+                         ((or (= (string-byte-code path i) 47)
+                              (= (string-byte-code path i) 92)) i)
+                         (else (last-slash (- i 1)))))))
+        (let ((slash (last-slash (- (string-byte-length path) 1))))
+          (if (> slash 0)
+              (glb-mkdir-p (string-byte-slice path 0 slash))
+              #t)
+          (if (file-directory? path) #t (mkdir path)))))))
+
+(define (glb-extract-all src out-dir)
+  (let* ((loaded (glb-load-file src))
+         (json (nth 0 loaded))
+         (binary (nth 1 loaded))
+         (nodes (json-array-items
+                  (glb-array-or-empty (json-get json "nodes" (list "array"))))))
+    (glb-mkdir-p out-dir)
+    (for-each
+      (lambda (node)
+        (let ((name (json-get node "name")))
+          (if (and (string? name) (json-object-has? node "mesh"))
+              (let* ((extracted (glb-extract-node-from json binary name))
+                     (out-json (nth 0 extracted))
+                     (out-bin (nth 1 extracted))
+                     (path (string-append out-dir "/" (glb-slug name) ".glb"))
+                     (size (glb-write-file path out-json out-bin)))
+                (print name "->" path "(" size "bytes)")
+                #t)
+              #t)))
+      nodes)))

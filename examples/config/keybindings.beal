@@ -1,0 +1,161 @@
+; Engine action-binding configuration, written in BEAL.
+;
+; Each action has a list of descriptors from examples/lib/input-actions.beal:
+;   (key code), (mouse button), (gamepad button), (axis axis direction threshold)
+; Keyboard, mouse and gamepad sources can drive the same action. Runtime edits
+; go through engine-action-set-bindings / engine-action-add-binding and can be
+; persisted with engine-bindings-save / loaded with engine-bindings-load.
+
+(require "examples/lib/input.beal")
+(require "examples/lib/input-actions.beal")
+
+(define engine-default-keybindings
+  (list
+    (list "command-menu"
+      (list (ia-key KEY-F1) (ia-gamepad GAMEPAD-START)))
+    (list "options-menu"
+      (list (ia-key KEY-F2) (ia-gamepad GAMEPAD-BACK)))
+    (list "menu-up"
+      (list (ia-key KEY-UP) (ia-gamepad GAMEPAD-DPAD-UP)
+            (ia-axis GAMEPAD-LY -1 0.6)))
+    (list "menu-down"
+      (list (ia-key KEY-DOWN) (ia-gamepad GAMEPAD-DPAD-DOWN)
+            (ia-axis GAMEPAD-LY 1 0.6)))
+    (list "menu-left"
+      (list (ia-key KEY-LEFT) (ia-gamepad GAMEPAD-DPAD-LEFT)
+            (ia-axis GAMEPAD-LX -1 0.6)))
+    (list "menu-right"
+      (list (ia-key KEY-RIGHT) (ia-gamepad GAMEPAD-DPAD-RIGHT)
+            (ia-axis GAMEPAD-LX 1 0.6)))
+    (list "menu-confirm"
+      (list (ia-key KEY-ENTER) (ia-gamepad GAMEPAD-A)))
+    (list "menu-cancel"
+      (list (ia-key KEY-ESCAPE) (ia-gamepad GAMEPAD-B)))
+    (list "menu-prev-tab"
+      (list (ia-key KEY-Q) (ia-gamepad GAMEPAD-LB)))
+    (list "menu-next-tab"
+      (list (ia-key KEY-E) (ia-gamepad GAMEPAD-RB)))
+    (list "move-left"
+      (list (ia-key KEY-A) (ia-gamepad GAMEPAD-DPAD-LEFT)
+            (ia-axis GAMEPAD-LX -1 0.25)))
+    (list "move-right"
+      (list (ia-key KEY-D) (ia-gamepad GAMEPAD-DPAD-RIGHT)
+            (ia-axis GAMEPAD-LX 1 0.25)))
+    (list "move-up"
+      (list (ia-key KEY-W) (ia-gamepad GAMEPAD-DPAD-UP)
+            (ia-axis GAMEPAD-LY -1 0.25)))
+    (list "move-down"
+      (list (ia-key KEY-S) (ia-gamepad GAMEPAD-DPAD-DOWN)
+            (ia-axis GAMEPAD-LY 1 0.25)))))
+
+(define engine-keybindings engine-default-keybindings)
+
+; Action descriptors are cached per bindings-list identity: every tick checks
+; several actions, and rescanning the binding list caused heavy GC churn.
+(define engine-action-cache (entity-create "engine-action-cache"))
+(define engine-action-cache-source nil)
+
+(define (engine-action-cache-fill entries)
+  (if (null? entries)
+      #t
+      (let ((entry (car entries)))
+        (if (and (pair? entry) (string? (car entry)))
+            (entity-set engine-action-cache (car entry)
+                        (ia-entry-bindings entry))
+            nil)
+        (engine-action-cache-fill (cdr entries)))))
+
+(define (engine-action-cache-sync)
+  (if (not (eq? engine-action-cache-source engine-keybindings))
+      (begin
+        (set! engine-action-cache (entity-create "engine-action-cache"))
+        (engine-action-cache-fill engine-keybindings)
+        (set! engine-action-cache-source engine-keybindings))
+      #t))
+
+; Legacy helper: returns the first keyboard key bound to an action, or nil.
+(define (engine-keybinding-find name bindings)
+  (let ((entry (ia-action-find name bindings)))
+    (if entry
+        (engine-first-key-binding (ia-entry-bindings entry))
+        nil)))
+
+(define (engine-first-key-binding descriptors)
+  (cond
+    ((null? descriptors) nil)
+    ((equal? (ia-binding-kind (car descriptors)) "key")
+     (ia-binding-code (car descriptors)))
+    (else (engine-first-key-binding (cdr descriptors)))))
+
+(define (engine-action-bindings name)
+  (engine-action-cache-sync)
+  (let ((cached (entity-get engine-action-cache name)))
+    (if cached cached nil)))
+
+(define (engine-action-pressed? name)
+  (ia-any-pressed? (engine-action-bindings name)))
+
+(define (engine-action-held? name)
+  (ia-any-held? (engine-action-bindings name)))
+
+(define (engine-action-released? name)
+  (ia-any-released? (engine-action-bindings name)))
+
+; Strongest active source in [0, 1] (or 0 when inactive). Useful for analog
+; movement from a stick, key or D-pad bound to the same action.
+(define (engine-action-value name)
+  (ia-any-value (engine-action-bindings name) 0))
+
+(define (engine-action-describe name)
+  (ia-describe-bindings (engine-action-bindings name)))
+
+(define (engine-action-set-bindings name descriptors)
+  (if (not (ia-descriptors-valid? descriptors))
+      (error "Engine bindings: invalid descriptor list")
+      nil)
+  (if (not (string? name))
+      (error "Engine bindings: action name must be a string")
+      nil)
+  (set! engine-keybindings
+    (ia-bindings-set engine-keybindings name descriptors))
+  #t)
+
+(define (engine-action-add-binding name descriptor)
+  (if (not (ia-binding-valid? descriptor))
+      (error "Engine bindings: invalid descriptor")
+      nil)
+  (set! engine-keybindings
+    (ia-bindings-add-binding engine-keybindings name descriptor))
+  #t)
+
+(define (engine-bindings-conflict action descriptor)
+  (ia-find-conflict engine-keybindings descriptor action))
+
+(define (engine-bindings-save path)
+  (if (not (string? path))
+      (error "Engine bindings: save path must be a string")
+      nil)
+  (file-write path
+    (write-data (list "bfe-keybindings-v1" engine-keybindings))))
+
+(define (engine-bindings-load path)
+  (if (or (not (string? path)) (not (file-exists? path)))
+      #f
+      (let ((data (read-data-file path)))
+        (if (and (ia-proper-list? data)
+                 (= (length data) 2)
+                 (equal? (car data) "bfe-keybindings-v1")
+                 (ia-bindings-valid? (nth 1 data)))
+            (begin
+              (set! engine-keybindings (nth 1 data))
+              #t)
+            #f))))
+
+(define (engine-bindings-reset)
+  (set! engine-keybindings engine-default-keybindings)
+  #t)
+
+(define engine-user-keybindings-path (user-data-path "keybindings.beal"))
+(if (file-exists? engine-user-keybindings-path)
+    (engine-bindings-load engine-user-keybindings-path)
+    nil)

@@ -1,0 +1,248 @@
+; BlueFountainEngine platformer placeholder.
+; The player character is loaded from BEAL demos/character-look.beal (character editor
+; format v3) through examples/lib/character-look.beal. The room is loaded from
+; BEAL demos/levels/demo.beal ("bfe-level-v1") and edited by BEAL demos/level-editor/main.beal.
+; Move with A/D or arrows, jump with Space/W/Up. The camera follows the player.
+; Saving BEAL demos/character-look.beal hot-reloads the look while the game is running.
+
+(load-file "examples/lib/input.beal")
+(load-file "examples/lib/text-ui.beal")
+(load-file "examples/lib/character-look.beal")
+(load-file "examples/lib/camera2d.beal")
+(load-file "examples/lib/level-file.beal")
+
+(define PLAYER-W 82)
+(define PLAYER-H 128)
+(define SCREEN-W 1280)
+(define SCREEN-H 720)
+(define LOOK-PATH "BEAL demos/character-look.beal")
+(define LEVEL-PATH "BEAL demos/levels/demo.beal")
+
+(define-persistent platformer-state (entity-create "platformer-state"))
+
+(define (platformer-look-reload! new-look)
+  (let ((old-textures (entity-get platformer-state "textures")))
+    (if (not (null? old-textures)) (cl-free-textures old-textures)))
+  (entity-set platformer-state "layers" (car new-look))
+  (entity-set platformer-state "swaps" (nth 1 new-look))
+  (entity-set platformer-state "textures" nil))
+
+(define-persistent platformer-init
+  (begin
+    (let ((look (cl-try-read-look LOOK-PATH))
+          (level (let ((loaded (level-read-safe LEVEL-PATH)))
+                   (if loaded loaded (level-default)))))
+      (if (not look) (error "Platformer: could not read BEAL demos/character-look.beal"))
+      (entity-set platformer-state "level" level)
+      (entity-set platformer-state "world" (level-world level))
+      (entity-set platformer-state "platforms" (level-platforms level))
+      (entity-set platformer-state "goals" (level-goals level))
+      (entity-set platformer-state "spawn" (level-spawn level))
+      (entity-set platformer-state "x" (nth 0 (level-spawn level)))
+      (entity-set platformer-state "y" (nth 1 (level-spawn level)))
+      (entity-set platformer-state "vx" 0)
+      (entity-set platformer-state "vy" 0)
+      (entity-set platformer-state "on-ground" #f)
+      (entity-set platformer-state "facing" 1)
+      (entity-set platformer-state "ticks" 0)
+      (entity-set platformer-state "status" "Loaded look + level")
+      (entity-set platformer-state "look-mtime" (file-mtime LOOK-PATH))
+      (entity-set platformer-state "level-mtime" (file-mtime LEVEL-PATH))
+      (entity-set platformer-state "layers" (car look))
+      (entity-set platformer-state "swaps" (nth 1 look))
+      (entity-set platformer-state "textures" nil)
+      (let ((cam (camera2d-create SCREEN-W SCREEN-H
+                                  (nth 0 (level-world level))
+                                  (nth 1 (level-world level)))))
+        (entity-set platformer-state "camera" cam)
+        (camera2d-center-on cam
+                            (+ (nth 0 (level-spawn level)) (/ PLAYER-W 2))
+                            (+ (nth 1 (level-spawn level)) (/ PLAYER-H 2)))))
+    #t))
+
+(define (platformer-ensure-textures)
+  (if (null? (entity-get platformer-state "textures"))
+      (entity-set platformer-state "textures"
+        (cl-load-textures (entity-get platformer-state "layers")
+                          (entity-get platformer-state "swaps")))))
+
+(define (platformer-poll-files)
+  (let ((look-mtime (file-mtime LOOK-PATH)))
+    (if (and look-mtime
+             (not (equal? look-mtime (entity-get platformer-state "look-mtime"))))
+        (begin
+          (entity-set platformer-state "look-mtime" look-mtime)
+          (let ((new-look (cl-try-read-look LOOK-PATH)))
+            (if new-look
+                (begin
+                  (platformer-look-reload! new-look)
+                  (entity-set platformer-state "status" "Look reloaded"))
+                (entity-set platformer-state "status" "Look reload failed; keeping previous")))))
+  (let ((level-mtime (file-mtime LEVEL-PATH)))
+    (if (and level-mtime
+             (not (equal? level-mtime (entity-get platformer-state "level-mtime"))))
+        (begin
+          (entity-set platformer-state "level-mtime" level-mtime)
+          (let ((new-level (level-read-safe LEVEL-PATH)))
+            (if new-level
+                (begin
+                  (entity-set platformer-state "level" new-level)
+                  (entity-set platformer-state "world" (level-world new-level))
+                  (entity-set platformer-state "platforms" (level-platforms new-level))
+                  (entity-set platformer-state "goals" (level-goals new-level))
+                  (camera2d-set-world (entity-get platformer-state "camera")
+                                      (nth 0 (level-world new-level))
+                                      (nth 1 (level-world new-level)))
+                  (entity-set platformer-state "status" "Level reloaded"))
+                (entity-set platformer-state "status" "Level reload failed; keeping previous"))))))))
+
+(define (platformer-ground-y)
+  (- (nth 1 (entity-get platformer-state "world")) 100))
+
+(define (platformer-horizontal-overlap? x width platform)
+  (and (< x (+ (nth 0 platform) (nth 2 platform)))
+       (> (+ x width) (nth 0 platform))))
+
+(define (platformer-find-landing platforms old-bottom new-bottom x)
+  (if (null? platforms)
+      nil
+      (let ((platform (car platforms)))
+        (if (and (<= old-bottom (+ (nth 1 platform) 4))
+                 (>= new-bottom (nth 1 platform))
+                 (platformer-horizontal-overlap? x PLAYER-W platform))
+            (nth 1 platform)
+            (platformer-find-landing (cdr platforms) old-bottom new-bottom x)))))
+
+(define (platformer-resolve-vertical old-bottom new-bottom vy)
+  (let ((ground-y (platformer-ground-y)))
+    (if (>= new-bottom ground-y)
+        (begin
+          (entity-set platformer-state "y" (- ground-y PLAYER-H))
+          (entity-set platformer-state "vy" 0)
+          (entity-set platformer-state "on-ground" #t))
+        (if (<= vy 0)
+            (begin
+              (entity-set platformer-state "y" (- new-bottom PLAYER-H))
+              (entity-set platformer-state "on-ground" #f))
+            (let ((landing (platformer-find-landing
+                             (entity-get platformer-state "platforms")
+                             old-bottom new-bottom
+                             (entity-get platformer-state "x"))))
+              (if landing
+                  (begin
+                    (entity-set platformer-state "y" (- landing PLAYER-H))
+                    (entity-set platformer-state "vy" 0)
+                    (entity-set platformer-state "on-ground" #t))
+                  (begin
+                    (entity-set platformer-state "y" (- new-bottom PLAYER-H))
+                    (entity-set platformer-state "on-ground" #f))))))))
+
+(define (platformer-player-rect)
+  (list (entity-get platformer-state "x")
+        (entity-get platformer-state "y")
+        PLAYER-W PLAYER-H))
+
+(define (platformer-any-goal? goals)
+  (if (null? goals)
+      #f
+      (if (level-overlap? (platformer-player-rect) (car goals))
+          #t
+          (platformer-any-goal? (cdr goals)))))
+
+(define (platformer-update-player dt)
+  (let ((left (or (key-held? KEY-A) (key-held? KEY-LEFT)))
+        (right (or (key-held? KEY-D) (key-held? KEY-RIGHT)))
+        (jump (or (key-pressed? KEY-SPACE)
+                  (key-pressed? KEY-W)
+                  (key-pressed? KEY-UP))))
+    (let ((vx (if (and left (not right)) -220
+                  (if (and right (not left)) 220 0))))
+      (entity-set platformer-state "vx" vx)
+      (if (< vx 0) (entity-set platformer-state "facing" -1)
+          (if (> vx 0) (entity-set platformer-state "facing" 1)))
+      (let ((world-w (nth 0 (entity-get platformer-state "world")))
+            (next-x (+ (entity-get platformer-state "x") (* vx dt))))
+        (let ((clamped-x (if (< next-x 0) 0
+                             (if (> next-x (- world-w PLAYER-W))
+                                 (- world-w PLAYER-W)
+                                 next-x))))
+          (entity-set platformer-state "x" clamped-x))))
+    (let ((vy (+ (entity-get platformer-state "vy") (* 1400 dt))))
+      (if (and jump (entity-get platformer-state "on-ground"))
+          (entity-set platformer-state "vy" -520)
+          (entity-set platformer-state "vy" vy)))
+    (let ((old-y (entity-get platformer-state "y"))
+          (vy (entity-get platformer-state "vy")))
+      (let ((new-y (+ old-y (* vy dt))))
+        (platformer-resolve-vertical (+ old-y PLAYER-H) (+ new-y PLAYER-H) vy))))
+  (entity-set platformer-state "ticks"
+              (+ (entity-get platformer-state "ticks") 1)))
+
+(define (update dt)
+  (platformer-poll-files)
+  (platformer-update-player dt)
+  (let ((cam (entity-get platformer-state "camera")))
+    (camera2d-follow cam
+                     (+ (entity-get platformer-state "x") (/ PLAYER-W 2))
+                     (+ (entity-get platformer-state "y") (/ PLAYER-H 2))
+                     dt 7))
+  (if (platformer-any-goal? (entity-get platformer-state "goals"))
+      (entity-set platformer-state "status" "Goal reached!")))
+
+(define (platformer-draw-rect-world rect red green blue alpha filled)
+  (let ((cam (entity-get platformer-state "camera"))
+        (screen (camera2d-world-rect (entity-get platformer-state "camera")
+                                    (nth 0 rect) (nth 1 rect)
+                                    (nth 2 rect) (nth 3 rect))))
+    (renderer-draw-rect (nth 0 screen) (nth 1 screen)
+                        (nth 2 screen) (nth 3 screen)
+                        red green blue alpha filled)))
+
+(define (platformer-draw-platforms platforms)
+  (if (null? platforms)
+      nil
+      (begin
+        (platformer-draw-rect-world (car platforms) 96 112 140 255 1)
+        (platformer-draw-platforms (cdr platforms)))))
+
+(define (platformer-draw-goals goals)
+  (if (null? goals)
+      nil
+      (begin
+        (platformer-draw-rect-world (car goals) 255 210 70 255 1)
+        (platformer-draw-goals (cdr goals)))))
+
+(define (render)
+  (platformer-ensure-textures)
+  (let ((cam (entity-get platformer-state "camera"))
+        (world (entity-get platformer-state "world")))
+    (renderer-clear 24 32 54 255)
+    (platformer-draw-rect-world (list 0 (platformer-ground-y)
+                                      (nth 0 world)
+                                      (- (nth 1 world) (platformer-ground-y)))
+                                52 74 58 255 1)
+    (platformer-draw-platforms (entity-get platformer-state "platforms"))
+    (platformer-draw-goals (entity-get platformer-state "goals"))
+    (let ((screen (camera2d-world-to-screen cam
+                                            (entity-get platformer-state "x")
+                                            (- (entity-get platformer-state "y") 20))))
+      (cl-draw (entity-get platformer-state "layers")
+               (entity-get platformer-state "textures")
+               (nth 0 screen) (nth 1 screen)
+               (= (entity-get platformer-state "facing") -1)
+               (* 2 (entity-get cam "zoom"))))
+    (ui-draw-label 24 22 "BlueFountainEngine — platformer placeholder"
+                   760 30 "left" 1 #f)
+    (ui-draw-label 24 58
+      "A/D or arrows: move   Space/W/Up: jump   Camera follows player   Level: BEAL demos/levels/demo.beal"
+      1220 24 "left" 1 #f)
+    (ui-draw-label 24 86
+      (string-append "layers: "
+                     (write-to-string (length (entity-get platformer-state "layers")))
+                     "   swaps: "
+                     (write-to-string (length (entity-get platformer-state "swaps")))
+                     "   camera-x: "
+                     (write-to-string (floor (entity-get cam "x")))
+                     "   status: "
+                     (entity-get platformer-state "status"))
+      1180 22 "left" 1 #f)))

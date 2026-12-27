@@ -1,0 +1,331 @@
+; Phantom-Camera-inspired virtual camera system for BlueFountainEngine (3D).
+;
+; Inspired by Godot's Phantom Camera addon: multiple virtual cameras with
+; priorities, follow targets, offsets, damping, limits, shake, and eased
+; transitions between cameras. Written in BEAL; camera entities reuse the
+; orbit camera fields from camera3d.beal (yaw pitch distance tx ty tz).
+;
+; Usage:
+;   (define mgr (phantom-manager-create))
+;   (define cam (phantom-camera-create 0.6 0.3 10 0 1 0))
+;   (phantom-manager-add mgr cam)
+;   (phantom-camera-follow cam target 0 1.2 0)
+;   (phantom-camera-set-priority cam 5)
+;   (phantom-manager-transition-to mgr cam 0.6)
+;   ; each frame:
+;   (phantom-manager-update mgr dt)
+;   (phantom-manager-begin mgr)   ; calls renderer3d-begin
+
+(require "examples/lib/math3d.beal")
+(require "examples/lib/camera3d.beal")
+
+(define (phantom-camera-create yaw pitch distance tx ty tz)
+  (let ((cam (camera3d-create yaw pitch distance tx ty tz)))
+    (entity-set cam "kind" "phantom-camera3d")
+    (entity-set cam "fov" 55)
+    (entity-set cam "near" 0.05)
+    (entity-set cam "far" 500)
+    (entity-set cam "priority" 0)
+    (entity-set cam "enabled" #t)
+    (entity-set cam "home-tx" tx)
+    (entity-set cam "home-ty" ty)
+    (entity-set cam "home-tz" tz)
+    (entity-set cam "follow" nil)
+    (entity-set cam "follow-ox" 0)
+    (entity-set cam "follow-oy" 0)
+    (entity-set cam "follow-oz" 0)
+    (entity-set cam "offset-x" 0)
+    (entity-set cam "offset-y" 0)
+    (entity-set cam "offset-z" 0)
+    (entity-set cam "damping" 0)
+    (entity-set cam "limits" nil)
+    (entity-set cam "transition" 0.5)
+    (entity-set cam "shake-amp" 0)
+    (entity-set cam "shake-freq" 0)
+    (entity-set cam "shake-time" 0)
+    (entity-set cam "shake-duration" 0)
+    cam))
+
+(define (phantom-camera-set-priority cam priority)
+  (entity-set cam "priority" priority) cam)
+
+(define (phantom-camera-set-enabled cam enabled)
+  (entity-set cam "enabled" enabled) cam)
+
+(define (phantom-camera-set-fov cam fov)
+  (entity-set cam "fov" (clamp fov 5 170)) cam)
+
+(define (phantom-camera-set-target cam tx ty tz)
+  (entity-set cam "home-tx" tx)
+  (entity-set cam "home-ty" ty)
+  (entity-set cam "home-tz" tz)
+  ; Snap the smoothed target too so fixed cameras edit immediately.
+  (entity-set cam "tx" tx)
+  (entity-set cam "ty" ty)
+  (entity-set cam "tz" tz)
+  cam)
+
+(define (phantom-camera-set-follow cam target ox oy oz)
+  (entity-set cam "follow" target)
+  (entity-set cam "follow-ox" ox)
+  (entity-set cam "follow-oy" oy)
+  (entity-set cam "follow-oz" oz)
+  cam)
+
+(define (phantom-camera-set-offset cam ox oy oz)
+  (entity-set cam "offset-x" ox)
+  (entity-set cam "offset-y" oy)
+  (entity-set cam "offset-z" oz)
+  cam)
+
+(define (phantom-camera-set-damping cam damping)
+  (entity-set cam "damping" (max 0 damping)) cam)
+
+(define (phantom-camera-set-limits cam limits)
+  (entity-set cam "limits" limits) cam)
+
+(define (phantom-camera-set-transition cam duration)
+  (entity-set cam "transition" (max 0 duration)) cam)
+
+(define (phantom-camera-shake cam amplitude frequency duration)
+  (entity-set cam "shake-amp" (max 0 amplitude))
+  (entity-set cam "shake-freq" frequency)
+  (entity-set cam "shake-time" 0)
+  (entity-set cam "shake-duration" (max 0 duration))
+  cam)
+
+(define (phantom-camera-shake-offset cam)
+  (let ((duration (entity-get cam "shake-duration"))
+        (time (entity-get cam "shake-time"))
+        (amp (entity-get cam "shake-amp"))
+        (freq (entity-get cam "shake-freq")))
+    (if (or (<= duration 0) (>= time duration) (<= amp 0))
+        (list 0 0 0)
+        (let ((envelope (- 1 (/ time duration))))
+          (let ((phase (* time freq 6.283185307179586)))
+            (list (* amp envelope (sin (* phase 1.0)))
+                  (* amp envelope 0.55 (cos (* phase 1.37)))
+                  (* amp envelope 0.3 (sin (+ (* phase 0.71) 1.2)))))))))
+
+(define (phantom-camera-advance cam dt)
+  (let ((follow (entity-get cam "follow"))
+        (offset-x (entity-get cam "offset-x"))
+        (offset-y (entity-get cam "offset-y"))
+        (offset-z (entity-get cam "offset-z")))
+    (let ((desired-x (+ (if follow (entity-get follow "x") (entity-get cam "home-tx"))
+                        (if follow (entity-get cam "follow-ox") 0) offset-x))
+          (desired-y (+ (if follow (entity-get follow "y") (entity-get cam "home-ty"))
+                        (if follow (entity-get cam "follow-oy") 0) offset-y))
+          (desired-z (+ (if follow (entity-get follow "z") (entity-get cam "home-tz"))
+                        (if follow (entity-get cam "follow-oz") 0) offset-z)))
+      (let* ((limits (entity-get cam "limits"))
+             (lx (if limits (clamp desired-x (nth 0 limits) (nth 1 limits)) desired-x))
+             (ly (if limits (clamp desired-y (nth 2 limits) (nth 3 limits)) desired-y))
+             (lz (if limits (clamp desired-z (nth 4 limits) (nth 5 limits)) desired-z))
+             (damping (entity-get cam "damping"))
+             (factor (if (> damping 0) (clamp (* damping dt) 0 1) 1)))
+        (entity-set cam "tx" (+ (entity-get cam "tx") (* (- lx (entity-get cam "tx")) factor)))
+        (entity-set cam "ty" (+ (entity-get cam "ty") (* (- ly (entity-get cam "ty")) factor)))
+        (entity-set cam "tz" (+ (entity-get cam "tz") (* (- lz (entity-get cam "tz")) factor)))))
+    (let ((duration (entity-get cam "shake-duration"))
+          (time (entity-get cam "shake-time")))
+      (if (and (> duration 0) (< time duration))
+          (entity-set cam "shake-time" (+ time dt))
+          nil))
+    cam))
+
+; Resolved state list: (yaw pitch distance tx ty tz fov near far)
+(define (phantom-camera-snapshot cam)
+  (let ((shake (phantom-camera-shake-offset cam)))
+    (list (entity-get cam "yaw")
+          (entity-get cam "pitch")
+          (entity-get cam "distance")
+          (+ (entity-get cam "tx") (nth 0 shake))
+          (+ (entity-get cam "ty") (nth 1 shake))
+          (+ (entity-get cam "tz") (nth 2 shake))
+          (entity-get cam "fov")
+          (entity-get cam "near")
+          (entity-get cam "far"))))
+
+(define (phantom-state-lerp a b t)
+  (let ((e (* t t (- 3 (* 2 t)))))
+    (list (+ (nth 0 a) (* (- (nth 0 b) (nth 0 a)) e))
+          (+ (nth 1 a) (* (- (nth 1 b) (nth 1 a)) e))
+          (+ (nth 2 a) (* (- (nth 2 b) (nth 2 a)) e))
+          (+ (nth 3 a) (* (- (nth 3 b) (nth 3 a)) e))
+          (+ (nth 4 a) (* (- (nth 4 b) (nth 4 a)) e))
+          (+ (nth 5 a) (* (- (nth 5 b) (nth 5 a)) e))
+          (+ (nth 6 a) (* (- (nth 6 b) (nth 6 a)) e))
+          (+ (nth 7 a) (* (- (nth 7 b) (nth 7 a)) e))
+          (+ (nth 8 a) (* (- (nth 8 b) (nth 8 a)) e)))))
+
+(define (phantom-state-eye state)
+  (let ((yaw (nth 0 state))
+        (pitch (nth 1 state))
+        (dist (nth 2 state))
+        (tx (nth 3 state))
+        (ty (nth 4 state))
+        (tz (nth 5 state)))
+    (let ((horizontal (* dist (cos pitch))))
+      (list (+ tx (* horizontal (sin yaw)))
+            (+ ty (* dist (sin pitch)))
+            (+ tz (* horizontal (cos yaw)))))))
+
+(define (phantom-manager-create)
+  (let ((mgr (entity-create "phantom-camera-manager")))
+    (entity-set mgr "cameras" nil)
+    (entity-set mgr "active" nil)
+    (entity-set mgr "state" nil)
+    (entity-set mgr "transition-from" nil)
+    (entity-set mgr "transition-t" 0)
+    (entity-set mgr "transition-duration" 0)
+    (entity-set mgr "manual" #f)
+    mgr))
+
+(define (phantom-manager-add mgr cam)
+  (entity-set mgr "cameras" (append (entity-get mgr "cameras") (list cam)))
+  mgr)
+
+(define (phantom-manager-remove mgr cam)
+  (let ((active (entity-get mgr "active")))
+    (entity-set mgr "cameras"
+      (filter (lambda (entry) (not (eq? entry cam))) (entity-get mgr "cameras")))
+    (if (eq? active cam)
+        (begin
+          (entity-set mgr "active" nil)
+          (entity-set mgr "state" nil)
+          (entity-set mgr "transition-from" nil)
+          (entity-set mgr "manual" #f))
+        nil))
+  mgr)
+
+(define (phantom-camera-priority cam) (entity-get cam "priority"))
+
+(define (phantom-manager-pick mgr)
+  (letrec
+    ((scan (lambda (items best best-priority)
+             (if (null? items)
+                 best
+                 (let ((cam (car items)))
+                   (if (entity-get cam "enabled")
+                       (let ((p (phantom-camera-priority cam)))
+                         (if (or (not best) (> p best-priority))
+                             (scan (cdr items) cam p)
+                             (scan (cdr items) best best-priority)))
+                       (scan (cdr items) best best-priority)))))))
+    (scan (entity-get mgr "cameras") nil -1000000)))
+
+(define (phantom-manager-active mgr) (entity-get mgr "active"))
+(define (phantom-manager-state mgr) (entity-get mgr "state"))
+
+(define (phantom-manager-transition-to mgr cam duration)
+  (let ((state (entity-get mgr "state"))
+        (cameras (entity-get mgr "cameras")))
+    ; Bump this camera above all others so priority selection keeps it active.
+    (letrec
+      ((max-priority (lambda (items best)
+                       (if (null? items) best
+                           (max-priority (cdr items)
+                             (max best (phantom-camera-priority (car items))))))))
+      (entity-set cam "priority" (+ 1 (max-priority cameras -1000000))))
+    (entity-set cam "enabled" #t)
+    (entity-set mgr "manual" #t)
+    (entity-set mgr "active" cam)
+    (entity-set mgr "transition-from" (if state state (phantom-camera-snapshot cam)))
+    (entity-set mgr "transition-t" 0)
+    (entity-set mgr "transition-duration" (max 0 duration))
+    (if (<= duration 0)
+        (begin
+          (entity-set mgr "state" (phantom-camera-snapshot cam))
+          (entity-set mgr "transition-from" nil))
+        nil)
+    mgr))
+
+(define (phantom-manager-update mgr dt)
+  (let ((cameras (entity-get mgr "cameras")))
+    ; Advance follows/damping/shake on all cameras so switches are ready.
+    (letrec
+      ((advance (lambda (items)
+                  (if (null? items)
+                      nil
+                      (begin
+                        (phantom-camera-advance (car items) dt)
+                        (advance (cdr items)))))))
+      (advance cameras))
+    (let ((best (phantom-manager-pick mgr))
+          (active (entity-get mgr "active"))
+          (state (entity-get mgr "state"))
+          (manual (entity-get mgr "manual")))
+      (cond
+        ((not best) nil)
+        ((not active)
+         ; First activation snaps immediately with no transition.
+         (entity-set mgr "active" best)
+         (entity-set mgr "manual" #f)
+         (entity-set mgr "transition-from" nil)
+         (entity-set mgr "state" (phantom-camera-snapshot best)))
+        ((not (eq? best active))
+         ; Automatic switch due to priority/enable changes.
+         (begin
+           (entity-set mgr "active" best)
+           (entity-set mgr "manual" #f)
+           (entity-set mgr "transition-from" (if state state (phantom-camera-snapshot best)))
+           (entity-set mgr "transition-t" 0)
+           (entity-set mgr "transition-duration" (entity-get best "transition"))
+           (phantom-manager-advance-transition mgr dt)))
+        (else
+         ; Stay on the current active camera (even if manual flag set).
+         (phantom-manager-advance-transition mgr dt))))
+    (entity-get mgr "state")))
+
+(define (phantom-manager-update-active mgr dt)
+  ; Hot-path update for a manager whose active camera is selected manually
+  ; (cutscene playback): advance only the active camera instead of scanning
+  ; and advancing every shot camera each frame.
+  (let ((active (entity-get mgr "active")))
+    (if active (phantom-camera-advance active dt) nil)
+    (phantom-manager-advance-transition mgr dt)
+    (entity-get mgr "state")))
+
+(define (phantom-manager-advance-transition mgr dt)
+  (let ((active (entity-get mgr "active"))
+        (from (entity-get mgr "transition-from"))
+        (duration (entity-get mgr "transition-duration")))
+    (if (not active)
+        nil
+        (if (not from)
+            (begin
+              (entity-set mgr "state" (phantom-camera-snapshot active))
+              (entity-set mgr "transition-from" nil))
+            (if (<= duration 0)
+                (begin
+                  (entity-set mgr "state" (phantom-camera-snapshot active))
+                  (entity-set mgr "transition-from" nil))
+                (let ((t (+ (entity-get mgr "transition-t")
+                            (/ (max 0 dt) duration))))
+                  (if (>= t 1)
+                      (begin
+                        (entity-set mgr "transition-t" 1)
+                        (entity-set mgr "transition-from" nil)
+                        (entity-set mgr "state" (phantom-camera-snapshot active)))
+                      (begin
+                        (entity-set mgr "transition-t" t)
+                        (entity-set mgr "state"
+                          (phantom-state-lerp from (phantom-camera-snapshot active) t)))))))))
+  mgr)
+
+(define (phantom-state-begin state)
+  (let ((eye (phantom-state-eye state))
+        (tx (nth 3 state))
+        (ty (nth 4 state))
+        (tz (nth 5 state)))
+    (renderer3d-begin
+      (nth 0 eye) (nth 1 eye) (nth 2 eye)
+      tx ty tz 0 1 0
+      (nth 6 state) (nth 7 state) (nth 8 state))))
+
+(define (phantom-manager-begin mgr)
+  (let ((state (entity-get mgr "state")))
+    (if state
+        (phantom-state-begin state)
+        nil)))

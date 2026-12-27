@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-headless:
+    name: Linux headless build and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake --preset linux-headless-release
+      - name: Build engine, tests and bootstrap seed
+        run: cmake --build --preset linux-headless-release --parallel 4
+      - name: Run CTest suite
+        run: ctest --test-dir build/linux-headless-release --output-on-failure --timeout 600
+
+  bootstrap-seed-and-compiler:
+    name: Bootstrap seed integrity and Blue Stone Forge tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fast seed checksum and source digest check
+        run: sh test/bootstrap_seed_test.sh
+      - name: Verify redstone reproduces stage-0 byte-for-byte
+        run: sh tools/verify_bootstrap_seed.sh seed
+      - name: Configure with Blue Stone Forge tests
+        run: cmake --preset linux-headless-release -DBFE_BUILD_BLUESTONE=ON
+      - name: Build compiler and engine
+        run: cmake --build --preset linux-headless-release --parallel 4 --target bluestone game
+      - name: Blue Stone Forge CLI tests
+        run: sh test/bluestone_cli_test.sh build/linux-headless-release/bin/bluestone
+      - name: Blue Stone Forge parity tests
+        run: sh test/bluestone_parity_test.sh build/linux-headless-release/game build/linux-headless-release/bin/bluestone
+
+  linux-sdl-build:
+    name: Linux SDL build and unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure SDL build
+        run: cmake --preset linux-release -DBFE_WITH_SDL=ON
+      - name: Build SDL-enabled library and unit tests
+        run: cmake --build --preset linux-release --parallel 4 --target test_anima
+      - name: Run anima unit tests with dummy SDL devices
+        env:
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+        run: ./build/linux-release/test_anima
+
+  windows-msvc:
+    name: Windows x64 MSVC build and headless runtime tests
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake --preset windows-msvc
+      - name: Build engine and staged runtime image
+        run: cmake --build --preset windows-msvc --config Release --parallel 4
+      - name: Run Windows direct tests
+        run: ctest --test-dir build/windows-msvc -C Release --output-on-failure -R "AnimaTests|ProjectManifestTest|VesselTest"

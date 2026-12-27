@@ -1,0 +1,3696 @@
+; examples/lib/tscn-cutscene-export.beal
+; Pure BEAL export of a Godot scene CameraAnimation player + .dialogue file
+; into passive bfe-cutscene-v1 data.  This is the BEAL port of
+; tools/tscn_cutscene_export.py; the Python file is an optional reference
+; used by parity tests.
+
+(load-file "examples/lib/tscn.beal")
+(load-file "examples/lib/tscn-convert.beal")
+
+(define cse-pi 3.14159265358979323846)
+(define cse-identity
+  (list 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0))
+(define cse-warnings nil)
+
+; ------------------------------------------------------------------ helpers
+
+(define (cse-ws-code? c)
+  (or (= c 32) (= c 9) (= c 10) (= c 13) (= c 11) (= c 12)))
+
+(define (cse-string? value)
+  (string? value))
+
+(define (cse-nonempty-string? value)
+  (and (string? value) (> (string-byte-length value) 0)))
+
+(define (cse-len text)
+  (string-byte-length text))
+
+(define (cse-prefix? text prefix)
+  (and (string? text) (string? prefix)
+       (let ((p (string-byte-length prefix)))
+         (and (<= p (string-byte-length text))
+              (equal? (string-byte-slice text 0 p) prefix)))))
+
+(define (cse-suffix? text suffix)
+  (and (string? text) (string? suffix)
+       (let ((n (string-byte-length text)) (m (string-byte-length suffix)))
+         (and (<= m n)
+              (equal? (string-byte-slice text (- n m) n) suffix)))))
+
+(define (cse-find-substring-loop text needle start index limit)
+  (if (> index limit)
+      -1
+      (if (equal? (string-byte-slice text index (+ index (string-byte-length needle)))
+                  needle)
+          index
+          (cse-find-substring-loop text needle start (+ index 1) limit))))
+
+(define (cse-find-substring text needle start)
+  (if (or (not (string? text)) (not (string? needle))
+          (= (string-byte-length needle) 0)
+          (> start (string-byte-length text)))
+      -1
+      (let ((limit (- (string-byte-length text) (string-byte-length needle))))
+        (if (> start limit)
+            -1
+            (cse-find-substring-loop text needle start start limit)))))
+
+(define (cse-trim-left text start end)
+  (if (< start end)
+      (if (cse-ws-code? (string-byte-code text start))
+          (cse-trim-left text (+ start 1) end)
+          (string-byte-slice text start end))
+      ""))
+
+(define (cse-trim-right text start end)
+  (if (> end start)
+      (if (cse-ws-code? (string-byte-code text (- end 1)))
+          (cse-trim-right text start (- end 1))
+          (string-byte-slice text start end))
+      ""))
+
+(define (cse-trim text)
+  (if (not (string? text))
+      ""
+      (let ((left (cse-trim-left text 0 (string-byte-length text))))
+        (cse-trim-right left 0 (string-byte-length left)))))
+
+(define (cse-strip-cr text)
+  (let ((n (string-byte-length text)))
+    (if (and (> n 0) (= (string-byte-code text (- n 1)) 13))
+        (string-byte-slice text 0 (- n 1))
+        text)))
+
+(define (cse-split-lines-nonempty? line) (> (string-byte-length line) 0))
+
+(define (cse-join-strings items)
+  (if (null? items)
+      ""
+      (if (null? (cdr items))
+          (car items)
+          (string-append (car items) (cse-join-strings (cdr items))))))
+
+(define (cse-split-slash-loop text length index start acc)
+  (if (>= index length)
+      (reverse (cons (string-byte-slice text start length) acc))
+      (if (= (string-byte-code text index) 47)
+          (cse-split-slash-loop text length (+ index 1) (+ index 1)
+            (cons (string-byte-slice text start index) acc))
+          (cse-split-slash-loop text length (+ index 1) start acc))))
+
+(define (cse-split-slash text)
+  (if (not (string? text))
+      nil
+      (cse-split-slash-loop text (string-byte-length text) 0 0 nil)))
+
+(define (cse-join-slash parts)
+  (if (null? parts)
+      ""
+      (if (null? (cdr parts))
+          (car parts)
+          (string-append (car parts) "/" (cse-join-slash (cdr parts))))))
+
+(define (cse-path-dirname path)
+  (let ((n (string-byte-length path)))
+    (letrec
+      ((find (lambda (index)
+               (cond
+                 ((< index 0) ".")
+                 ((= (string-byte-code path index) 47)
+                  (if (= index 0) "/" (string-byte-slice path 0 index)))
+                 ((= (string-byte-code path index) 92)
+                  (if (= index 0) "/" (string-byte-slice path 0 index)))
+                 (else (find (- index 1)))))))
+      (find (- n 1)))))
+
+(define (cse-path-basename path)
+  (let ((n (string-byte-length path)))
+    (letrec
+      ((find (lambda (index)
+               (cond
+                 ((< index 0) path)
+                 ((or (= (string-byte-code path index) 47)
+                      (= (string-byte-code path index) 92))
+                  (string-byte-slice path (+ index 1) n))
+                 (else (find (- index 1)))))))
+      (find (- n 1)))))
+
+(define (cse-path-stem path)
+  (let* ((base (cse-path-basename path))
+         (n (string-byte-length base)))
+    (letrec
+      ((find-dot (lambda (index)
+                   (cond
+                     ((< index 0) base)
+                     ((= (string-byte-code base index) 46)
+                      (string-byte-slice base 0 index))
+                     (else (find-dot (- index 1)))))))
+      (find-dot (- n 1)))))
+
+(define (cse-path-join directory name)
+  (if (or (not (string? directory)) (= (string-byte-length directory) 0))
+      name
+      (let ((n (string-byte-length directory)))
+        (if (or (= (string-byte-code directory (- n 1)) 47)
+                (= (string-byte-code directory (- n 1)) 92))
+            (string-append directory name)
+            (string-append directory "/" name)))))
+
+(define (cse-res-path res)
+  (cond
+    ((not (cse-nonempty-string? res)) nil)
+    ((cse-prefix? res "res://")
+     (cse-path-join cse-scene-res-root (string-byte-drop res 6)))
+    (else res)))
+
+(define (cse-file? path)
+  (and (cse-nonempty-string? path)
+       (file-exists? path)
+       (not (file-directory? path))))
+
+(define (cse-first-token text)
+  (let ((n (string-byte-length text)))
+    (letrec
+      ((skip (lambda (i)
+               (if (and (< i n) (cse-ws-code? (string-byte-code text i)))
+                   (skip (+ i 1)) i)))
+       (find-end (lambda (i)
+                   (if (and (< i n)
+                            (not (cse-ws-code? (string-byte-code text i))))
+                       (find-end (+ i 1)) i))))
+      (let ((s (skip 0)))
+        (if (>= s n) "" (string-byte-slice text s (find-end s)))))))
+
+(define (cse-string-prefix? text prefix)
+  (cse-prefix? text prefix))
+
+(define (cse-list-replace value index new-value)
+  (cond
+    ((null? value) nil)
+    ((= index 0) (cons new-value (cdr value)))
+    (else (cons (car value)
+                (cse-list-replace (cdr value) (- index 1) new-value)))))
+
+(define (cse-list-set-range value start values)
+  (if (null? values)
+      value
+      (cse-list-set-range
+        (cse-list-replace value start (car values))
+        (+ start 1) (cdr values))))
+
+(define (cse-alist-put alist key value)
+  (cond
+    ((null? alist) (list (list key value)))
+    ((equal? (car (car alist)) key)
+     (cons (list key value) (cdr alist)))
+    (else (cons (car alist) (cse-alist-put (cdr alist) key value)))))
+
+(define (cse-list-append-unique items value)
+  (if (member value items) items (append items (list value))))
+
+(define (cse-proper-list? value)
+  (cond ((null? value) #t)
+        ((pair? value) (cse-proper-list? (cdr value)))
+        (else #f)))
+
+(define (cse-field alist key)
+  (tscn-field alist key))
+
+(define (cse-tag value)
+  (if (and (pair? value) (string? (car value)))
+      (car value)
+      nil))
+
+(define (cse-tagged? value tag)
+  (and (pair? value) (string? (car value)) (equal? (car value) tag)))
+
+(define (cse-string-value value)
+  (cond
+    ((string? value) value)
+    ((and (pair? value) (equal? (car value) "long-string"))
+     (cse-join-strings (cdr value)))
+    ((and (pair? value) (member (car value) (list "string-name" "node-path")))
+     (cse-string-value (nth 1 value)))
+    (else nil)))
+
+(define (cse-nodepath-value value)
+  (cond
+    ((string? value) value)
+    ((and (pair? value) (equal? (car value) "node-path"))
+     (cse-string-value (nth 1 value)))
+    ((and (pair? value) (equal? (car value) "long-string"))
+     (cse-string-value value))
+    (else nil)))
+
+(define (cse-ext-id value)
+  (if (and (pair? value) (equal? (car value) "ext-resource")
+           (pair? (cdr value)))
+      (cse-string-value (nth 1 value))
+      nil))
+
+(define (cse-sub-id value)
+  (if (and (pair? value) (equal? (car value) "sub-resource")
+           (pair? (cdr value)))
+      (cse-string-value (nth 1 value))
+      nil))
+
+(define (cse-vec3 value)
+  (cond
+    ((and (pair? value)
+          (or (equal? (car value) "vector3") (equal? (car value) "Vector3"))
+          (>= (length value) 4))
+     (list (nth 1 value) (nth 2 value) (nth 3 value)))
+    ((and (pair? value) (>= (length value) 3)
+          (number? (nth 0 value)) (number? (nth 1 value))
+          (number? (nth 2 value)))
+     (list (nth 0 value) (nth 1 value) (nth 2 value)))
+    (else nil)))
+
+(define (cse-array-elements value)
+  (cond
+    ((not (pair? value)) nil)
+    ((equal? (car value) "array") (cdr value))
+    ((equal? (car value) "typed-array")
+     (if (pair? (cdr value)) (cdr (cdr value)) nil))
+    ((and (string? (car value)) (cse-prefix? (car value) "packed-"))
+     (cdr value))
+    (else value)))
+
+(define (cse-pack-array value)
+  (cse-array-elements value))
+
+(define (cse-dict-pairs value)
+  (if (and (pair? value) (equal? (car value) "dict"))
+      (cdr value)
+      nil))
+
+(define (cse-dict-get value key)
+  (letrec
+    ((scan (lambda (pairs)
+             (cond
+               ((null? pairs) nil)
+               ((and (pair? (car pairs))
+                     (equal? (cse-string-value (nth 1 (car pairs))) key))
+                (nth 2 (car pairs)))
+               (else (scan (cdr pairs)))))))
+    (scan (cse-dict-pairs value))))
+
+(define (cse-dict-key-name key)
+  (cond
+    ((string? key) key)
+    ((pair? key) (let ((s (cse-string-value key))) (if s s (write-to-string key))))
+    (else (write-to-string key))))
+
+(define (cse-int value)
+  (if (number? value) (floor value) 0))
+
+(define (cse-bool value)
+  (if value #t #f))
+
+(define (cse-asin x)
+  (let ((v (clamp x -0.999 0.999)))
+    (atan2 v (sqrt (- 1.0 (* v v))))))
+
+(define (cse-deg rad)
+  (* rad (/ 180.0 cse-pi)))
+
+(define (cse-rad deg)
+  (* deg (/ cse-pi 180.0)))
+
+(define (cse-round-half-away x)
+  (if (>= x 0) (floor (+ x 0.5)) (- 0 (floor (+ (- 0 x) 0.5)))))
+
+(define (cse-clean-num value digits)
+  (if (not (number? value))
+      value
+      (let* ((scale (pow 10 digits))
+             (rounded (/ (cse-round-half-away (* value scale)) scale)))
+        (if (= rounded 0) 0.0 rounded))))
+
+(define (cse-clamp-number value lo hi)
+  (clamp value lo hi))
+
+(define (cse-lerp v0 v1 u)
+  (cond
+    ((pair? v0)
+     (letrec
+       ((loop (lambda (a b acc)
+                (if (null? a)
+                    (reverse acc)
+                    (loop (cdr a) (cdr b)
+                          (cons (+ (car a) (* (- (car b) (car a)) u)) acc))))))
+       (loop v0 v1 nil)))
+    (else (+ v0 (* (- v1 v0) u)))))
+
+; ----------------------------------------------------------- scene globals
+
+(define cse-scene-path "")
+(define cse-scene-res-root "")
+(define cse-ext nil)
+(define cse-subs nil)
+(define cse-nodes nil)
+(define cse-node-by-path nil)
+(define cse-root-node nil)
+(define cse-script-aliases nil)
+(define cse-node-name-map nil)
+(define cse-camera-nodes nil)
+(define cse-actor-nodes nil)
+(define cse-animations nil)
+(define cse-animation-order nil)
+(define cse-base-poses nil)
+
+(define (cse-ext-entry id)
+  (letrec
+    ((scan (lambda (rest)
+             (if (null? rest)
+                 nil
+                 (if (equal? (tscn-field (car rest) "id") id)
+                     (car rest)
+                     (scan (cdr rest)))))))
+    (scan cse-ext)))
+
+(define (cse-ext-path id)
+  (let ((entry (cse-ext-entry id)))
+    (if entry (cse-string-value (tscn-field entry "path")) nil)))
+
+(define (cse-sub-entry id)
+  (letrec
+    ((scan (lambda (rest)
+             (if (null? rest)
+                 nil
+                 (if (equal? (tscn-field (car rest) "id") id)
+                     (car rest)
+                     (scan (cdr rest)))))))
+    (scan cse-subs)))
+
+(define (cse-node-get node key)
+  (tscn-field node key))
+
+(define (cse-node-prop node key)
+  (tscn-field (cse-node-get node "props") key))
+
+(define (cse-ext-path-prop node prop)
+  (if (not node)
+      nil
+      (let ((id (cse-ext-id (cse-node-prop node prop))))
+        (if id (cse-ext-path id) nil))))
+
+(define (cse-path-nodes key)
+  (letrec
+    ((scan (lambda (rest)
+             (if (null? rest)
+                 nil
+                 (if (equal? (tscn-field (car rest) "path") key)
+                     (car rest)
+                     (scan (cdr rest)))))))
+    (scan cse-nodes)))
+
+(define (cse-node-at path)
+  (if (or (not (string? path)) (= (string-byte-length path) 0))
+      nil
+      (let ((entry (assoc path cse-node-by-path)))
+        (if entry (cdr entry) nil))))
+
+(define (cse-node-exists? path)
+  (if (not (string? path))
+      #f
+      (if (= (string-byte-length path) 0)
+          #f
+          (if (assoc path cse-node-by-path) #t #f))))
+
+(define (cse-node-path-path node)
+  (cse-node-get node "path"))
+
+(define (cse-classify-nodes)
+  (letrec
+    ((loop (lambda (rest camera actor)
+             (if (null? rest)
+                 (begin
+                   (set! cse-camera-nodes (reverse camera))
+                   (set! cse-actor-nodes (reverse actor)))
+                 (let* ((node (car rest))
+                        (path (cse-node-get node "path"))
+                        (script-res (cse-ext-path-prop node "script"))
+                        (is-camera
+                          (and (> (string-byte-length path) 0)
+                               (or (and script-res
+                                        (cse-suffix? script-res
+                                          "phantom_camera_3d.gd"))
+                                   (equal? (cse-node-get node "type") "Camera3D"))))
+                        (inst (cse-node-get node "instance"))
+                        (epath (if inst (cse-ext-path inst) ""))
+                        (is-actor
+                          (and (> (string-byte-length path) 0)
+                               (cse-nonempty-string? epath)
+                               (or (>= (cse-find-substring epath "/actors/actor" 0) 0)
+                                   (cse-prefix? (cse-path-basename epath)
+                                                "actor_")))))
+                   (loop (cdr rest)
+                         (if is-camera (cons (list path node) camera) camera)
+                         (if is-actor (cons (list path node) actor) actor)))))))
+    (loop cse-nodes nil nil)))
+
+; ----------------------------------------------------------- scene loading
+
+(define (cse-skip-ws-index text i)
+  (if (and (< i (string-byte-length text))
+           (cse-ws-code? (string-byte-code text i)))
+      (cse-skip-ws-index text (+ i 1))
+      i))
+
+(define (cse-ident-code? c)
+  (or (and (>= c 65) (<= c 90))
+      (and (>= c 97) (<= c 122))
+      (and (>= c 48) (<= c 57))
+      (= c 95)))
+
+(define (cse-ident-end text i)
+  (if (and (< i (string-byte-length text))
+           (cse-ident-code? (string-byte-code text i)))
+      (cse-ident-end text (+ i 1))
+      i))
+
+(define (cse-script-onready line)
+  (let ((start (cse-find-substring line "@onready" 0)))
+    (if (< start 0)
+        nil
+        (let ((vpos (cse-find-substring line "var" (+ start 8))))
+          (if (< vpos 0)
+              nil
+              (let* ((ns (cse-skip-ws-index line (+ vpos 3)))
+                     (ne (cse-ident-end line ns)))
+                (if (<= ne ns)
+                    nil
+                    (let* ((name (string-byte-slice line ns ne))
+                           (eqpos (cse-find-substring line "=" ne)))
+                      (if (< eqpos 0)
+                          nil
+                          (let ((p (cse-skip-ws-index line (+ eqpos 1))))
+                            (cond
+                              ((and (<= (+ p 2) (string-byte-length line))
+                                    (= (string-byte-code line p) 36)
+                                    (= (string-byte-code line (+ p 1)) 34))
+                               (let ((end (cse-find-substring line "\"" (+ p 2))))
+                                 (if (< end 0) nil
+                                     (list name
+                                       (string-byte-slice line (+ p 2) end)))))
+                              ((and (< p (string-byte-length line))
+                                    (= (string-byte-code line p) 36))
+                               (letrec
+                                 ((read (lambda (i)
+                                          (if (>= i (string-byte-length line))
+                                              i
+                                              (let ((c (string-byte-code line i)))
+                                                (if (or (cse-ws-code? c)
+                                                        (= c 35) (= c 44)
+                                                        (= c 41) (= c 59))
+                                                    i
+                                                    (read (+ i 1))))))))
+                                 (list name
+                                   (string-byte-slice line (+ p 1) (read (+ p 1))))))
+                              (else nil))))))))))))
+
+(define (cse-strip-leading-slashes text)
+  (let ((n (string-byte-length text)))
+    (letrec
+      ((loop (lambda (i)
+               (if (and (< i n) (= (string-byte-code text i) 47))
+                   (loop (+ i 1))
+                   (if (= i 0) text (string-byte-slice text i n))))))
+      (loop 0))))
+
+(define (cse-script-extends line)
+  (let ((trimmed (cse-trim line)))
+    (if (not (cse-prefix? trimmed "extends"))
+        nil
+        (let ((q1 (cse-find-substring trimmed "\"" 0)))
+          (if (< q1 0)
+              nil
+              (let ((q2 (cse-find-substring trimmed "\"" (+ q1 1))))
+                (if (< q2 0) nil (string-byte-slice trimmed (+ q1 1) q2))))))))
+
+(define (cse-scan-script-aliases-loop lines next)
+  (if (null? lines)
+      next
+      (let* ((line (cse-strip-cr (car lines)))
+             (entry (cse-script-onready line)))
+        (if entry
+            (let ((name (nth 0 entry))
+                  (value (cse-strip-leading-slashes (nth 1 entry))))
+              (if (not (assoc name cse-script-aliases))
+                  (set! cse-script-aliases
+                    (append cse-script-aliases (list (list name value)))))
+              (cse-scan-script-aliases-loop (cdr lines) next)))
+        (let ((ext (cse-script-extends line)))
+          (if ext
+              (cse-scan-script-aliases-loop (cdr lines) ext)
+              (cse-scan-script-aliases-loop (cdr lines) next))))))
+
+(define (cse-scan-script-aliases text)
+  (cse-scan-script-aliases-loop (string-split-lines text) nil))
+
+(define (cse-load-script-aliases-loop path seen)
+  (if (or (not (cse-nonempty-string? path))
+          (member path seen)
+          (not (cse-file? path)))
+      #t
+      (let ((text (file-read path)))
+        (if (not (string? text))
+            #t
+            (let ((next-res (cse-scan-script-aliases text)))
+              (if (not (cse-nonempty-string? next-res))
+                  #t
+                  (let ((next
+                          (if (cse-prefix? next-res "res://")
+                              (cse-res-path next-res)
+                              (if (= (string-byte-code next-res 0) 47)
+                                  next-res
+                                  (cse-path-join (cse-path-dirname path)
+                                                 next-res)))))
+                    (cse-load-script-aliases-loop next (cons path seen)))))))))
+
+(define (cse-load-script-aliases)
+  (set! cse-script-aliases nil)
+  (if (not cse-root-node)
+      #t
+      (let ((script-res (cse-ext-path-prop cse-root-node "script")))
+        (cse-load-script-aliases-loop (cse-res-path script-res) nil))))
+
+(define (cse-load-node-name-map)
+  (letrec
+    ((loop (lambda (rest acc)
+             (if (null? rest)
+                 (reverse acc)
+                 (let* ((node (car rest))
+                        (path (cse-node-get node "path"))
+                        (name (cse-node-get node "name")))
+                   (if (cse-nonempty-string? path)
+                       (if (assoc name acc)
+                           (loop (cdr rest) acc)
+                           (loop (cdr rest) (cons (list name path) acc)))
+                       (loop (cdr rest) acc)))))))
+    (loop cse-nodes nil)))
+
+(define (cse-build-scene data)
+  (set! cse-ext (tscn-ext-resources data))
+  (set! cse-subs (tscn-sub-resources data))
+  (set! cse-nodes nil)
+  (set! cse-node-by-path nil)
+  (set! cse-root-node nil)
+  (set! cse-camera-nodes nil)
+  (set! cse-actor-nodes nil)
+  (set! cse-animations nil)
+  (set! cse-animation-order nil)
+  (set! cse-base-poses nil)
+  (letrec
+    ((loop (lambda (rest nodes bypath root)
+             (if (null? rest)
+                 (begin
+                   (set! cse-nodes (reverse nodes))
+                   (set! cse-node-by-path (reverse bypath))
+                   (set! cse-root-node root)
+                   (set! cse-node-name-map (cse-load-node-name-map))
+                   (cse-load-script-aliases)
+                   (cse-classify-nodes)
+                   (cse-load-animations)
+                   (cse-load-base-poses))
+                 (let* ((raw (car rest))
+                        (props (tscn-field raw "properties"))
+                        (name (cse-string-value (tscn-field raw "name")))
+                        (type (cse-string-value (tscn-field raw "type")))
+                        (parent (tscn-field raw "parent"))
+                        (inst (cse-ext-id (tscn-field raw "instance")))
+                        (path
+                          (cond
+                            ((null? parent) "")
+                            ((equal? (cse-string-value parent) ".") name)
+                            (else (string-append (cse-string-value parent)
+                                                 "/" name))))
+                        (node
+                          (list (list "raw" raw)
+                                (list "props" props)
+                                (list "name" name)
+                                (list "type" type)
+                                (list "parent" (cse-string-value parent))
+                                (list "instance" inst)
+                                (list "path" path))))
+                   (if (null? parent)
+                       (if root
+                           (loop (cdr rest) (cons node nodes) bypath root)
+                           (loop (cdr rest) (cons node nodes) bypath node))
+                       (let ((bypath2
+                               (if (> (string-byte-length path) 0)
+                                   (cons (cons path node) bypath)
+                                   bypath)))
+                         (loop (cdr rest) (cons node nodes) bypath2 root))))))))
+    (loop (tscn-nodes data) nil nil nil)))
+
+; ---------------------------------------------------------------- geometry
+
+(define (cse-mat-from-transform value)
+  (if (and (cse-tagged? value "transform3d") (>= (length value) 13))
+      (list (nth 1 value) (nth 2 value) (nth 3 value)
+            (nth 4 value) (nth 5 value) (nth 6 value)
+            (nth 7 value) (nth 8 value) (nth 9 value)
+            (nth 10 value) (nth 11 value) (nth 12 value))
+      cse-identity))
+
+(define (cse-mat-mul a b)
+  (list
+    (+ (* (nth 0 a) (nth 0 b)) (* (nth 1 a) (nth 3 b)) (* (nth 2 a) (nth 6 b)))
+    (+ (* (nth 0 a) (nth 1 b)) (* (nth 1 a) (nth 4 b)) (* (nth 2 a) (nth 7 b)))
+    (+ (* (nth 0 a) (nth 2 b)) (* (nth 1 a) (nth 5 b)) (* (nth 2 a) (nth 8 b)))
+    (+ (* (nth 3 a) (nth 0 b)) (* (nth 4 a) (nth 3 b)) (* (nth 5 a) (nth 6 b)))
+    (+ (* (nth 3 a) (nth 1 b)) (* (nth 4 a) (nth 4 b)) (* (nth 5 a) (nth 7 b)))
+    (+ (* (nth 3 a) (nth 2 b)) (* (nth 4 a) (nth 5 b)) (* (nth 5 a) (nth 8 b)))
+    (+ (* (nth 6 a) (nth 0 b)) (* (nth 7 a) (nth 3 b)) (* (nth 8 a) (nth 6 b)))
+    (+ (* (nth 6 a) (nth 1 b)) (* (nth 7 a) (nth 4 b)) (* (nth 8 a) (nth 7 b)))
+    (+ (* (nth 6 a) (nth 2 b)) (* (nth 7 a) (nth 5 b)) (* (nth 8 a) (nth 8 b)))
+    (+ (* (nth 0 a) (nth 9 b)) (* (nth 1 a) (nth 10 b)) (* (nth 2 a) (nth 11 b)) (nth 9 a))
+    (+ (* (nth 3 a) (nth 9 b)) (* (nth 4 a) (nth 10 b)) (* (nth 5 a) (nth 11 b)) (nth 10 a))
+    (+ (* (nth 6 a) (nth 9 b)) (* (nth 7 a) (nth 10 b)) (* (nth 8 a) (nth 11 b)) (nth 11 a))))
+
+(define (cse-mat-point m p)
+  (list
+    (+ (* (nth 0 m) (nth 0 p)) (* (nth 1 m) (nth 1 p)) (* (nth 2 m) (nth 2 p)) (nth 9 m))
+    (+ (* (nth 3 m) (nth 0 p)) (* (nth 4 m) (nth 1 p)) (* (nth 5 m) (nth 2 p)) (nth 10 m))
+    (+ (* (nth 6 m) (nth 0 p)) (* (nth 7 m) (nth 1 p)) (* (nth 8 m) (nth 2 p)) (nth 11 m))))
+
+(define (cse-euler-matrix x y z)
+  (let* ((cx (cos x)) (sx (sin x))
+         (cy (cos y)) (sy (sin y))
+         (cz (cos z)) (sz (sin z)))
+    (list
+      (+ (* cy cz) (* sy sx sz))
+      (+ (- (* cy (- 0 sz))) (* sy sx cz))
+      (* sy cx)
+      (* cx sz)
+      (* cx cz)
+      (- 0 sx)
+      (+ (* (- 0 sy) cz) (* cy sx sz))
+      (+ (* sy sz) (* cy sx cz))
+      (* cy cx))))
+
+(define (cse-matrix-forward m)
+  (let* ((fx (- 0 (nth 2 m)))
+         (fy (- 0 (nth 5 m)))
+         (fz (- 0 (nth 8 m)))
+         (length (sqrt (+ (+ (* fx fx) (* fy fy)) (* fz fz))))
+         (len (if (> length 0.000000000001) length 1.0)))
+    (list (/ fx len) (/ fy len) (/ fz len))))
+
+(define (cse-yaw-from-matrix m)
+  (atan2 (nth 2 m) (nth 8 m)))
+
+(define (cse-camera-state-from-world world fov)
+  (let* ((eye (list (nth 9 world) (nth 10 world) (nth 11 world)))
+         (forward (cse-matrix-forward world))
+         (dist 5.0)
+         (tx (+ (nth 0 eye) (* (nth 0 forward) dist)))
+         (ty (+ (nth 1 eye) (* (nth 1 forward) dist)))
+         (tz (+ (nth 2 eye) (* (nth 2 forward) dist)))
+         (yaw (atan2 (- 0 (nth 0 forward)) (- 0 (nth 2 forward))))
+         (pitch (cse-asin (clamp (- 0 (nth 1 forward)) -0.999 0.999))))
+    (list yaw pitch dist tx ty tz (clamp fov 10.0 160.0) eye forward)))
+
+(define (cse-cs-yaw cs) (nth 0 cs))
+(define (cse-cs-pitch cs) (nth 1 cs))
+(define (cse-cs-distance cs) (nth 2 cs))
+(define (cse-cs-tx cs) (nth 3 cs))
+(define (cse-cs-ty cs) (nth 4 cs))
+(define (cse-cs-tz cs) (nth 5 cs))
+(define (cse-cs-fov cs) (nth 6 cs))
+(define (cse-cs-eye cs) (nth 7 cs))
+(define (cse-cs-forward cs) (nth 8 cs))
+
+(define (cse-euler-from-matrix m)
+  (list (cse-asin (clamp (- 0 (nth 5 m)) -1.0 1.0))
+        (atan2 (nth 2 m) (nth 8 m))
+        (atan2 (nth 3 m) (nth 4 m))))
+
+(define (cse-matrix-from-pos-rot pos rot)
+  (append (cse-euler-matrix (nth 0 rot) (nth 1 rot) (nth 2 rot))
+          (list (nth 0 pos) (nth 1 pos) (nth 2 pos))))
+
+(define (cse-mat-inverse m)
+  (let* ((r0 (nth 0 m)) (r1 (nth 3 m)) (r2 (nth 6 m))
+         (r3 (nth 1 m)) (r4 (nth 4 m)) (r5 (nth 7 m))
+         (r6 (nth 2 m)) (r7 (nth 5 m)) (r8 (nth 8 m))
+         (t0 (nth 9 m)) (t1 (nth 10 m)) (t2 (nth 11 m))
+         (tx (- 0 (+ (+ (* r0 t0) (* r1 t1)) (* r2 t2))))
+         (ty (- 0 (+ (+ (* r3 t0) (* r4 t1)) (* r5 t2))))
+         (tz (- 0 (+ (+ (* r6 t0) (* r7 t1)) (* r8 t2)))))
+    (list r0 r1 r2 r3 r4 r5 r6 r7 r8 tx ty tz)))
+
+(define (cse-look-at-basis origin target)
+  (let* ((dx (- (nth 0 target) (nth 0 origin)))
+         (dy (- (nth 1 target) (nth 1 origin)))
+         (dz (- (nth 2 target) (nth 2 origin)))
+         (length (sqrt (+ (+ (* dx dx) (* dy dy)) (* dz dz))))
+         (len (if (> length 0.000000000001) length 1.0))
+         (fx (/ dx len)) (fy (/ dy len)) (fz (/ dz len))
+         (zx (- 0 fx)) (zy (- 0 fy)) (zz (- 0 fz))
+         (xx (- 0 zy)) (xy zx) (xz 0.0)
+         (xl (sqrt (+ (+ (* xx xx) (* xy xy)) (* xz xz))))
+         (xl (if (> xl 0.000000000001) xl 1.0))
+         (xx (/ xx xl)) (xy (/ xy xl)) (xz (/ xz xl))
+         (yx (- (* zy xz) (* zz xy)))
+         (yy (- (* zz xx) (* zx xz)))
+         (yz (- (* zx xy) (* zy xx))))
+    (list xx yx zx xy yy zy xz yz zz)))
+
+(define (cse-angle-delta a b)
+  (letrec
+    ((wrap (lambda (d)
+             (cond
+               ((> d cse-pi) (wrap (- d (* 2.0 cse-pi))))
+               ((< d (- 0 cse-pi)) (wrap (+ d (* 2.0 cse-pi))))
+               (else d)))))
+    (wrap (- b a))))
+
+(define (cse-nearest-angle value reference)
+  (+ reference (cse-angle-delta reference value)))
+
+(define (cse-camera-states-close a b eps)
+  (if (or (not (pair? a)) (not (pair? b)))
+      (eq? a b)
+      (if (> (abs (cse-angle-delta (cse-cs-yaw a) (cse-cs-yaw b))) eps)
+          #f
+          (and (<= (abs (- (cse-cs-pitch a) (cse-cs-pitch b))) eps)
+               (<= (abs (- (cse-cs-distance a) (cse-cs-distance b))) eps)
+               (<= (abs (- (cse-cs-tx a) (cse-cs-tx b))) eps)
+               (<= (abs (- (cse-cs-ty a) (cse-cs-ty b))) eps)
+               (<= (abs (- (cse-cs-tz a) (cse-cs-tz b))) eps)
+               (<= (abs (- (cse-cs-fov a) (cse-cs-fov b))) eps)))))
+
+(define (cse-camera-state-distance a b)
+  (let* ((err (* (abs (cse-angle-delta (cse-cs-yaw a) (cse-cs-yaw b))) 0.7))
+         (err (max err (* (abs (- (cse-cs-pitch a) (cse-cs-pitch b))) 0.7)))
+         (err (max err (* (abs (- (cse-cs-distance a) (cse-cs-distance b))) 0.5)))
+         (err (max err (* (abs (- (cse-cs-tx a) (cse-cs-tx b))) 0.15)))
+         (err (max err (* (abs (- (cse-cs-ty a) (cse-cs-ty b))) 0.15)))
+         (err (max err (* (abs (- (cse-cs-tz a) (cse-cs-tz b))) 0.15))))
+    (max err (/ (abs (- (cse-cs-fov a) (cse-cs-fov b))) 75.0))))
+
+(define (cse-ease-value ease u)
+  (cond
+    ((equal? ease "in") (* u u))
+    ((equal? ease "out") (- 1.0 (* (- 1.0 u) (- 1.0 u))))
+    ((equal? ease "smooth") (* u u (- 3.0 (* 2.0 u))))
+    (else u)))
+
+(define (cse-interpolate-camera-state a b ease u)
+  (let* ((t (cse-ease-value ease u))
+         (end-yaw (cse-nearest-angle (cse-cs-yaw b) (cse-cs-yaw a)))
+         (yaw (+ (cse-cs-yaw a) (* (- end-yaw (cse-cs-yaw a)) t))))
+    (list
+      yaw
+      (+ (cse-cs-pitch a) (* (- (cse-cs-pitch b) (cse-cs-pitch a)) t))
+      (+ (cse-cs-distance a) (* (- (cse-cs-distance b) (cse-cs-distance a)) t))
+      (+ (cse-cs-tx a) (* (- (cse-cs-tx b) (cse-cs-tx a)) t))
+      (+ (cse-cs-ty a) (* (- (cse-cs-ty b) (cse-cs-ty a)) t))
+      (+ (cse-cs-tz a) (* (- (cse-cs-tz b) (cse-cs-tz a)) t))
+      (+ (cse-cs-fov a) (* (- (cse-cs-fov b) (cse-cs-fov a)) t))
+      (cse-cs-eye a) (cse-cs-forward a))))
+
+(define (cse-resolve-relative-node-path base-path rel)
+  (if (not (cse-nonempty-string? rel))
+      nil
+      (if (= (string-byte-code rel 0) 47)
+          (cse-strip-leading-slashes rel)
+          (let* ((base-parts (if (cse-nonempty-string? base-path)
+                                 (cse-split-slash base-path)
+                                 nil))
+                 (base-parts (if (pair? base-parts)
+                                 (reverse (cdr (reverse base-parts))) nil))
+                 (rel-parts (cse-split-slash rel)))
+            (letrec
+              ((loop (lambda (parts acc)
+                       (if (null? parts)
+                           (cse-join-slash (reverse acc))
+                           (let ((part (car parts)))
+                             (cond
+                               ((or (equal? part "") (equal? part "."))
+                                (loop (cdr parts) acc))
+                               ((equal? part "..")
+                                (loop (cdr parts) (if (null? acc) acc (cdr acc))))
+                               (else (loop (cdr parts) (cons part acc)))))))))
+              (loop rel-parts base-parts))))))
+
+(define (cse-paths-related a b)
+  (if (or (not (cse-nonempty-string? a)) (not (cse-nonempty-string? b)))
+      #f
+      (or (equal? a b)
+          (cse-prefix? a (string-append b "/"))
+          (cse-prefix? b (string-append a "/")))))
+
+(define (cse-godot-ease u curve)
+  (cond
+    ((<= u 0.0) 0.0)
+    ((>= u 1.0) 1.0)
+    ((or (= curve 1.0) (not (number? curve))) u)
+    ((<= curve 0.0) 0.0)
+    ((< curve 1.0) (- 1.0 (pow (- 1.0 u) (/ 1.0 curve))))
+    (else (pow u curve))))
+
+(define (cse-lerp-value v0 v1 u)
+  (if (pair? v0)
+      (letrec
+        ((loop (lambda (a b acc)
+                 (if (null? a)
+                     (reverse acc)
+                     (loop (cdr a) (cdr b)
+                           (cons (+ (car a) (* (- (car b) (car a)) u)) acc))))))
+        (loop v0 v1 nil))
+      (+ v0 (* (- v1 v0) u))))
+
+(define (cse-sample-track track time)
+  (let ((keys (cse-field track "keys")))
+    (cond
+      ((null? keys) nil)
+      ((<= time (nth 0 (nth 0 keys))) (nth 1 (nth 0 keys)))
+      ((>= time (nth 0 (car (reverse keys)))) (nth 1 (car (reverse keys))))
+      (else
+       (letrec
+         ((exact (lambda (rest found value)
+                   (if (or found (null? rest))
+                       (if found value nil)
+                       (if (< (abs (- time (nth 0 (car rest)))) 0.0000001)
+                           (exact rest #t (nth 1 (car rest)))
+                           (exact (cdr rest) #f nil)))))
+          (interp (lambda (rest index)
+                    (if (or (null? rest) (null? (cdr rest)))
+                        (nth 1 (car (reverse keys)))
+                        (let* ((k0 (car rest)) (k1 (car (cdr rest)))
+                               (t0 (nth 0 k0)) (t1 (nth 0 k1)))
+                          (if (and (<= t0 time) (<= time t1))
+                              (if (= (cse-field track "update") 1)
+                                  (nth 1 k0)
+                                  (let* ((u (if (<= t1 t0) 0.0 (/ (- time t0) (- t1 t0))))
+                                         (trs (cse-field track "transitions"))
+                                         (tr (if (and (pair? trs) (< index (length trs)))
+                                                 (nth index trs) 1.0)))
+                                    (if (<= tr 0.0)
+                                        (if (< time t1) (nth 1 k0) (nth 1 k1))
+                                        (cse-lerp-value (nth 1 k0) (nth 1 k1)
+                                          (cse-godot-ease u tr)))))
+                              (interp (cdr rest) (+ index 1))))))))
+         (let ((exact-val (exact keys #f nil)))
+           (if (or exact-val (equal? (nth 0 keys) (nth 0 (car (reverse keys)))))
+               exact-val
+               (interp keys 0))))))))
+
+(define (cse-sort-triples items)
+  (letrec
+    ((ins (lambda (a sorted)
+            (cond
+              ((null? sorted) (list a))
+              ((<= (nth 0 a) (nth 0 (car sorted))) (cons a sorted))
+              (else (cons (car sorted) (ins a (cdr sorted)))))))
+     (sort (lambda (rest sorted)
+             (if (null? rest) sorted
+                 (sort (cdr rest) (ins (car rest) sorted))))))
+    (sort items nil)))
+
+(define (cse-triples-to-pairs triples)
+  (letrec
+    ((loop (lambda (rest pairs trans)
+             (if (null? rest)
+                 (list (reverse pairs) (reverse trans))
+                 (let ((t (car rest)))
+                   (loop (cdr rest)
+                         (cons (list (nth 0 t) (nth 1 t)) pairs)
+                         (cons (nth 2 t) trans)))))))
+    (loop triples nil nil)))
+
+(define (cse-parse-clip-list keys-val times)
+  (let ((clip-vals (cse-pack-array (cse-dict-get keys-val "clips"))))
+    (letrec
+      ((loop (lambda (ts i acc)
+               (if (or (null? ts) (>= i (length ts)))
+                   acc
+                   (let* ((t (nth i ts))
+                          (clip (if (< i (length clip-vals))
+                                    (cse-string-value (nth i clip-vals)) nil)))
+                     (if (and (number? t) (cse-nonempty-string? clip))
+                         (loop ts (+ i 1) (append acc (list (list t clip))))
+                         (loop ts (+ i 1) acc)))))))
+      (loop times 0 nil))))
+
+(define (cse-parse-key-values keys-val times trans prop)
+  (let* ((values-list (cse-array-elements (cse-dict-get keys-val "values"))))
+    (letrec
+      ((loop (lambda (ts i acc)
+               (if (or (null? ts) (>= i (length ts)))
+                   acc
+                   (let* ((t (nth i ts))
+                          (iv (if (< i (length values-list))
+                                  (nth i values-list) nil))
+                          (v (cond
+                               ((or (equal? prop "position")
+                                    (equal? prop "rotation")) (cse-vec3 iv))
+                               ((equal? prop "fov") (if (number? iv) iv nil))
+                               (else iv)))
+                          (tr (if (and (< i (length trans)) (number? (nth i trans)))
+                                  (nth i trans) 1.0)))
+                     (if (and (number? t) v)
+                         (loop ts (+ i 1)
+                               (append acc (list (list t v tr))))
+                         (loop ts (+ i 1) acc)))))))
+      (cse-triples-to-pairs (cse-sort-triples (loop times 0 nil))))))
+
+(define (cse-parse-track props key)
+  (let* ((path-str (cse-nodepath-value (tscn-field props key)))
+         (prefix (string-byte-slice key 0 (- (string-byte-length key) 5))))
+    (if (not (cse-nonempty-string? path-str))
+        nil
+        (let* ((colon (cse-find-substring path-str ":" 0))
+               (kind (cse-string-value (tscn-field props (string-append prefix "/type"))))
+               (node-path
+                 (if (< colon 0) path-str
+                     (string-byte-slice path-str 0 colon)))
+               (raw-prop
+                 (if (< colon 0) "animation"
+                     (string-byte-slice path-str (+ colon 1)
+                       (string-byte-length path-str))))
+               (prop
+                 (if (or (equal? raw-prop "camera_3d_resource:fov")
+                         (cse-suffix? raw-prop "camera_3d_resource:fov"))
+                     "fov" raw-prop)))
+          (if (and (< colon 0) (not (equal? kind "animation")))
+              nil
+              (let* ((keys-val (tscn-field props (string-append prefix "/keys")))
+                     (is-anim-prop (equal? prop "animation"))
+                     (update-val (cse-dict-get keys-val "update"))
+                     (update (if (number? update-val) (floor update-val) 0))
+                     (times (cse-pack-array (cse-dict-get keys-val "times")))
+                     (trans (cse-pack-array (cse-dict-get keys-val "transitions")))
+                     (clips-list
+                       (if is-anim-prop (cse-parse-clip-list keys-val times) nil))
+                     (pair-trans
+                       (if is-anim-prop (list nil nil)
+                           (cse-parse-key-values keys-val times trans prop)))
+                     (pairs (nth 0 pair-trans))
+                     (transitions (nth 1 pair-trans)))
+                (list (list "node" node-path)
+                      (list "prop" prop)
+                      (list "kind" kind)
+                      (list "keys" (if is-anim-prop nil pairs))
+                      (list "transitions" (if is-anim-prop nil transitions))
+                      (list "update" update)
+                      (list "clips" clips-list))))))))
+
+(define (cse-parse-animation props)
+  (let* ((length-val (cse-field props "length"))
+         (length (if (number? length-val) length-val 1.0)))
+    (letrec
+      ((loop (lambda (rest tracks)
+               (if (null? rest)
+                   tracks
+                   (let* ((entry (car rest))
+                          (key (car entry)))
+                     (if (and (string? key)
+                              (cse-prefix? key "tracks/")
+                              (cse-suffix? key "/path"))
+                         (let ((track (cse-parse-track props key)))
+                           (if track
+                               (loop (cdr rest) (append tracks (list track)))
+                               (loop (cdr rest) tracks)))
+                         (loop (cdr rest) tracks)))))))
+      (let ((tracks (loop props nil)))
+        (letrec
+          ((dict-loop (lambda (rest by-key by-node)
+                        (if (null? rest)
+                            (list (list "length" length)
+                                  (list "tracks" tracks)
+                                  (list "by_key" (reverse by-key))
+                                  (list "by_node" (reverse by-node)))
+                            (let* ((track (car rest))
+                                   (node (cse-field track "node"))
+                                   (prop (cse-field track "prop"))
+                                   (by-key2 (cons (list node prop track) by-key))
+                                   (existing (assoc node by-node))
+                                   (by-node2
+                                     (if existing
+                                         (cse-alist-put by-node node
+                                           (append (nth 1 existing)
+                                             (list (list prop track))))
+                                         (append by-node
+                                           (list (list node
+                                             (list (list prop track))))))))
+                              (dict-loop (cdr rest) by-key2 by-node2))))))
+            (dict-loop tracks nil nil))))))
+
+(define (cse-animation-lookup name)
+  (let ((entry (assoc name cse-animations)))
+    (if entry (cdr entry) nil)))
+
+(define (cse-track-by-key anim path prop)
+  (letrec
+    ((scan (lambda (rest)
+             (cond
+               ((null? rest) nil)
+               ((and (equal? (nth 0 (car rest)) path)
+                     (equal? (nth 1 (car rest)) prop))
+                (nth 2 (car rest)))
+               (else (scan (cdr rest)))))))
+    (scan (cse-field anim "by_key"))))
+
+(define (cse-anim-tracks-for-node anim path)
+  (let ((entry (assoc path (cse-field anim "by_node"))))
+    (if entry (nth 1 entry) nil)))
+
+(define (cse-collect-library-ids props)
+  (letrec
+    ((from-value (lambda (value)
+                   (cond
+                     ((cse-tagged? value "sub-resource")
+                      (list (cse-sub-id value)))
+                     ((cse-tagged? value "dict")
+                      (letrec
+                        ((ploop (lambda (pairs acc)
+                                  (if (null? pairs) acc
+                                      (let* ((v (nth 2 (car pairs)))
+                                             (id (if (cse-tagged? v "sub-resource")
+                                                     (cse-sub-id v) nil)))
+                                        (ploop (cdr pairs)
+                                               (if id (append acc (list id)) acc)))))))
+                        (ploop (cse-dict-pairs value) nil)))
+                     (else nil))))
+     (loop (lambda (rest acc)
+             (if (null? rest)
+                 acc
+                 (let* ((entry (car rest))
+                        (key (car entry))
+                        (value (nth 1 entry)))
+                   (if (or (equal? key "libraries")
+                           (cse-prefix? key "libraries/"))
+                       (loop (cdr rest) (append acc (from-value value)))
+                       (loop (cdr rest) acc)))))))
+    (loop props nil)))
+
+(define (cse-lib-anim-refs data)
+  (letrec
+    ((loop (lambda (pairs acc)
+             (if (null? pairs)
+                 (reverse acc)
+                 (let* ((pair (car pairs))
+                        (name (cse-dict-key-name (nth 1 pair)))
+                        (ref (nth 2 pair))
+                        (anim-id (if (cse-tagged? ref "sub-resource")
+                                     (cse-sub-id ref) nil)))
+                   (loop (cdr pairs)
+                         (if anim-id
+                             (cons (list name anim-id) acc)
+                             acc)))))))
+    (loop (cse-dict-pairs data) nil)))
+
+(define (cse-load-library-refs refs seen animations order)
+  (if (null? refs)
+      (list seen animations order)
+      (let* ((ref (car refs))
+             (name (nth 0 ref))
+             (anim-id (nth 1 ref)))
+        (if (member anim-id seen)
+            (cse-load-library-refs (cdr refs) seen animations order)
+            (let ((anim (cse-sub-entry anim-id)))
+              (if (or (not anim)
+                      (not (equal? (tscn-field anim "type") "Animation")))
+                  (cse-load-library-refs (cdr refs) seen animations order)
+                  (let ((parsed (cse-parse-animation
+                                  (tscn-field anim "properties"))))
+                    (cse-load-library-refs (cdr refs)
+                      (cons anim-id seen)
+                      (cons (cons name parsed) animations)
+                      (cons name order)))))))))
+
+(define (cse-load-libraries libs seen animations order)
+  (if (null? libs)
+      (list seen animations order)
+      (let ((lib (cse-sub-entry (car libs))))
+        (if (or (not lib)
+                (not (equal? (tscn-field lib "type") "AnimationLibrary")))
+            (cse-load-libraries (cdr libs) seen animations order)
+            (let ((data (tscn-field (tscn-field lib "properties") "_data")))
+              (if (not (cse-tagged? data "dict"))
+                  (cse-load-libraries (cdr libs) seen animations order)
+                  (let ((result
+                          (cse-load-library-refs (cse-lib-anim-refs data)
+                            seen animations order)))
+                    (cse-load-libraries (cdr libs)
+                      (nth 0 result) (nth 1 result) (nth 2 result)))))))))
+
+(define (cse-load-animations)
+  (let ((player (cse-node-at "CameraAnimation")))
+    (let ((player
+            (if player player
+                (letrec
+                  ((scan (lambda (rest)
+                           (cond
+                             ((null? rest) nil)
+                             ((equal? (cse-node-get (car rest) "type")
+                                      "AnimationPlayer") (car rest))
+                             (else (scan (cdr rest)))))))
+                  (scan cse-nodes)))))
+      (if (not player)
+          (begin
+            (set! cse-animations nil)
+            (set! cse-animation-order nil))
+          (let* ((lib-ids (cse-collect-library-ids (cse-node-get player "props")))
+                 (result (cse-load-libraries lib-ids nil nil nil)))
+            (set! cse-animations (reverse (nth 1 result)))
+            (set! cse-animation-order (reverse (nth 2 result))))))))
+
+(define (cse-base-local-transform path)
+  (let ((node (cse-node-at path)))
+    (let ((base (if node
+                    (cse-mat-from-transform (cse-node-prop node "transform"))
+                    cse-identity)))
+      (let ((reset (cse-animation-lookup "RESET")))
+        (if (not reset)
+            base
+            (let* ((pos-track (cse-track-by-key reset path "position"))
+                   (rot-track (cse-track-by-key reset path "rotation"))
+                   (base2
+                     (if pos-track
+                         (let ((p (cse-sample-track pos-track 0.0)))
+                           (if (pair? p)
+                               (cse-list-set-range base 9 p)
+                               base))
+                         base)))
+              (if rot-track
+                  (let ((r (cse-sample-track rot-track 0.0)))
+                    (if (pair? r)
+                        (cse-list-set-range base2 0
+                          (cse-euler-matrix (nth 0 r) (nth 1 r) (nth 2 r)))
+                        base2))
+                  base2)))))))
+
+(define (cse-node-world-transform path)
+  (if (not (cse-nonempty-string? path))
+      cse-identity
+      (let ((node (cse-node-at path)))
+        (if (not node)
+            cse-identity
+            (let* ((local (cse-base-local-transform path))
+                   (top (cse-node-prop node "top_level"))
+                   (parent (cse-node-get node "parent")))
+              (if (eq? top #t)
+                  local
+                  (if (or (null? parent)
+                          (not (cse-nonempty-string? parent))
+                          (equal? parent "."))
+                      local
+                      (cse-mat-mul (cse-node-world-transform parent) local))))))))
+
+(define (cse-camera-base-fov path)
+  (let ((node (cse-node-at path)))
+    (if (not node)
+        75.0
+        (let ((reset (cse-animation-lookup "RESET")))
+          (let ((fov-track (if reset (cse-track-by-key reset path "fov") nil)))
+            (if fov-track
+                (let ((value (cse-sample-track fov-track 0.0)))
+                  (if (number? value) (clamp value 10.0 160.0) 75.0))
+                (let* ((resource (cse-node-prop node "camera_3d_resource"))
+                       (sid (cse-sub-id resource))
+                       (sub (if sid (cse-sub-entry sid) nil))
+                       (fov (if sub
+                                (tscn-field (tscn-field sub "properties") "fov")
+                                nil)))
+                  (if (number? fov) (clamp fov 10.0 160.0) 75.0))))))))
+
+(define (cse-load-base-poses)
+  (letrec
+    ((collect (lambda (rest acc)
+                (if (null? rest)
+                    acc
+                    (let* ((path (car (car rest)))
+                           (rest-paths (cdr rest)))
+                      (if (member path acc)
+                          (collect rest-paths acc)
+                          (collect rest-paths (cons path acc)))))))
+     (loop (lambda (paths acc)
+             (if (null? paths)
+                 (reverse acc)
+                 (loop (cdr paths)
+                       (cons (cons (car paths)
+                                   (cse-node-world-transform (car paths)))
+                             acc))))))
+    (let ((paths (append (collect cse-camera-nodes nil)
+                         (collect cse-actor-nodes nil))))
+      (set! cse-base-poses
+        (let ((unique
+                (letrec
+                  ((dedup (lambda (rest acc)
+                            (if (null? rest) acc
+                                (if (member (car rest) acc)
+                                    (dedup (cdr rest) acc)
+                                    (dedup (cdr rest) (cons (car rest) acc)))))))
+                  (reverse (dedup paths nil)))))
+          (loop unique nil))))))
+
+; ----------------------------------------------------------- dialogue parse
+
+(define cse-dlg-speakers nil)
+(define cse-dlg-labels nil)
+(define cse-dlg-current nil)
+(define cse-dlg-dialogue nil)
+(define cse-dlg-skip nil)
+
+(define (cse-rstrip text)
+  (cse-trim-right text 0 (string-byte-length text)))
+
+(define (cse-line-indent line)
+  (let ((n (string-byte-length line)))
+    (letrec
+      ((loop (lambda (i)
+               (if (and (< i n)
+                        (or (= (string-byte-code line i) 32)
+                            (= (string-byte-code line i) 9)))
+                   (loop (+ i 1)) i))))
+      (loop 0))))
+
+(define (cse-prefix-any? text prefixes)
+  (if (null? prefixes)
+      #f
+      (or (cse-prefix? text (car prefixes))
+          (cse-prefix-any? text (cdr prefixes)))))
+
+(define (cse-speaker-line line)
+  (let ((n (string-byte-length line)))
+    (if (<= n 0)
+        nil
+        (let ((c0 (string-byte-code line 0)))
+          (if (not (or (and (>= c0 65) (<= c0 90))
+                       (and (>= c0 97) (<= c0 122))))
+              nil
+              (let ((colon (cse-find-substring line ":" 1)))
+                (if (or (< colon 1) (> colon 73))
+                    nil
+                    (list (cse-trim (string-byte-slice line 0 colon))
+                          (string-byte-slice line (+ colon 1) n)))))))))
+
+(define (cse-collect-speakers lines)
+  (letrec
+    ((loop (lambda (rest acc)
+             (if (null? rest)
+                 acc
+                 (let ((raw (car rest)))
+                   (if (and (> (string-byte-length raw) 0)
+                            (or (= (string-byte-code raw 0) 32)
+                                (= (string-byte-code raw 0) 9)))
+                       (loop (cdr rest) acc)
+                       (let ((stripped (cse-trim raw)))
+                         (cond
+                           ((or (not (cse-nonempty-string? stripped))
+                                (cse-prefix? stripped "#")
+                                (cse-prefix? stripped "~")
+                                (cse-prefix? stripped "do ")
+                                (cse-prefix? stripped "do!")
+                                (cse-prefix? stripped "=>")
+                                (cse-prefix? stripped "if ")
+                                (cse-prefix? stripped "elif ")
+                                (cse-prefix? stripped "else"))
+                            (loop (cdr rest) acc))
+                           (else
+                            (let ((sp (cse-speaker-line stripped)))
+                              (if sp
+                                  (let ((name (nth 0 sp)))
+                                    (loop (cdr rest)
+                                      (if (member name acc) acc
+                                          (append acc (list name)))))
+                                  (loop (cdr rest) acc))))))))))))
+    (loop lines nil)))
+
+(define (cse-dlg-add-event event)
+  (if cse-dlg-current
+      (set! cse-dlg-current
+        (list (nth 0 cse-dlg-current)
+              (append (nth 1 cse-dlg-current) (list event))))
+      #t))
+
+(define (cse-dlg-join-parts parts)
+  (letrec
+    ((loop (lambda (rest acc)
+             (if (null? rest)
+                 acc
+                 (let ((part (cse-trim (car rest))))
+                   (loop (cdr rest)
+                         (if (= (string-byte-length part) 0)
+                             acc
+                             (if (= (string-byte-length acc) 0)
+                                 part
+                                 (string-append acc " " part)))))))))
+    (loop parts "")))
+
+(define (cse-dlg-flush)
+  (if cse-dlg-dialogue
+      (let* ((speaker (car cse-dlg-dialogue))
+             (parts (cdr cse-dlg-dialogue))
+             (text (cse-trim (cse-dlg-join-parts parts))))
+        (if (cse-nonempty-string? text)
+            (cse-dlg-add-event
+              (list (list "type" "say")
+                    (list "speaker" speaker)
+                    (list "text" text)))
+            #t)
+        (set! cse-dlg-dialogue nil))
+      #t))
+
+(define (cse-dlg-push-label)
+  (if cse-dlg-current
+      (begin
+        (set! cse-dlg-labels
+          (append cse-dlg-labels (list cse-dlg-current)))
+        (set! cse-dlg-current nil))
+      #t))
+
+(define (cse-split-args-loop text i n quote depth escape start acc)
+  (if (>= i n)
+      (let ((tail (cse-trim (string-byte-slice text start n))))
+        (reverse (if (> (string-byte-length tail) 0) (cons tail acc) acc)))
+      (let ((c (string-byte-code text i)))
+        (cond
+          ((> quote 0)
+           (cond
+             ((= escape 1) (cse-split-args-loop text (+ i 1) n quote depth 0 start acc))
+             ((= c 92) (cse-split-args-loop text (+ i 1) n quote depth 1 start acc))
+             ((= c quote) (cse-split-args-loop text (+ i 1) n 0 depth 0 start acc))
+             (else (cse-split-args-loop text (+ i 1) n quote depth 0 start acc))))
+          ((or (= c 34) (= c 39))
+           (cse-split-args-loop text (+ i 1) n c depth 0 start acc))
+          ((or (= c 40) (= c 91))
+           (cse-split-args-loop text (+ i 1) n quote (+ depth 1) 0 start acc))
+          ((or (= c 41) (= c 93))
+           (cse-split-args-loop text (+ i 1) n quote (- depth 1) 0 start acc))
+          ((and (= c 44) (= depth 0))
+           (let ((arg (cse-trim (string-byte-slice text start i))))
+             (cse-split-args-loop text (+ i 1) n quote depth 0 (+ i 1)
+               (if (> (string-byte-length arg) 0) (cons arg acc) acc))))
+          (else (cse-split-args-loop text (+ i 1) n quote depth 0 start acc))))))
+
+(define (cse-split-call-args text)
+  (cse-split-args-loop text 0 (string-byte-length text) 0 0 0 0 nil))
+
+(define (cse-ident-string? text)
+  (let ((n (string-byte-length text)))
+    (and (> n 0)
+         (let ((c0 (string-byte-code text 0)))
+           (and (or (and (>= c0 65) (<= c0 90))
+                    (and (>= c0 97) (<= c0 122))
+                    (= c0 95))
+                (letrec
+                  ((loop (lambda (i)
+                           (if (>= i n) #t
+                               (if (cse-ident-code? (string-byte-code text i))
+                                   (loop (+ i 1)) #f)))))
+                  (loop 1)))))))
+
+(define (cse-parse-call-body body)
+  (let ((trimmed (cse-rstrip body)))
+    (if (or (= (string-byte-length trimmed) 0)
+            (not (= (string-byte-code trimmed
+                      (- (string-byte-length trimmed) 1)) 41)))
+        nil
+        (let ((open (cse-find-substring trimmed "(" 0)))
+          (if (< open 1)
+              nil
+              (let* ((head (cse-trim (string-byte-slice trimmed 0 open)))
+                     (inner (string-byte-slice trimmed (+ open 1)
+                               (- (string-byte-length trimmed) 1)))
+                     (args (cse-split-call-args inner)))
+                (list head args)))))))
+
+(define (cse-parse-do body bang)
+  (let* ((event0
+           (list (list "type" "do")
+                 (list "raw" body)
+                 (list "bang" bang)
+                 (list "func" nil)
+                 (list "obj" nil)
+                 (list "method" nil)
+                 (list "args" nil)))
+         (parsed (cse-parse-call-body body)))
+    (if (not parsed)
+        event0
+        (let* ((head (nth 0 parsed))
+               (args (nth 1 parsed))
+               (dot (cse-find-substring head "." 0))
+               (obj (if (> dot 0)
+                        (string-byte-slice head 0 dot)
+                        nil))
+               (method (if (> dot 0)
+                           (string-byte-slice head (+ dot 1)
+                             (string-byte-length head))
+                           nil))
+               (func (if (> dot 0) nil head))
+               (valid-head
+                 (if (> dot 0)
+                     (and (cse-ident-string? obj) (cse-ident-string? method))
+                     (cse-ident-string? func))))
+          (if (not valid-head)
+              event0
+              (let* ((event1
+                       (cse-alist-put
+                         (cse-alist-put
+                           (cse-alist-put event0 "obj" obj)
+                           "method" method)
+                         "func" func))
+                     (event1 (cse-alist-put event1 "args" args))
+                     (arg-string
+                       (lambda (i)
+                         (if (or (< i 0) (>= i (length args)))
+                             nil
+                             (let* ((v (cse-trim (nth i args)))
+                                    (n (string-byte-length v)))
+                               (if (and (>= n 2)
+                                        (or (and (= (string-byte-code v 0) 34)
+                                                 (= (string-byte-code v (- n 1)) 34))
+                                            (and (= (string-byte-code v 0) 39)
+                                                 (= (string-byte-code v (- n 1)) 39))))
+                                   (string-byte-slice v 1 (- n 1))
+                                   v)))))
+                     (arg-number
+                       (lambda (i)
+                         (if (or (< i 0) (>= i (length args)))
+                             nil
+                             (let ((v (cse-trim (nth i args))))
+                               (if (and (> (string-byte-length v) 0)
+                                        (or (= (string-byte-code v 0) 34)
+                                            (= (string-byte-code v 0) 39)))
+                                   nil
+                                   (let ((n (string->number v)))
+                                     (if (number? n) n nil)))))))
+                     (arg-bool
+                       (lambda (i)
+                         (if (or (< i 0) (>= i (length args))) nil
+                             (let ((v (cse-trim (nth i args))))
+                               (cond
+                                 ((equal? v "true") #t)
+                                 ((equal? v "false") #f)
+                                 (else nil))))))
+                     (arg-vec3
+                       (lambda (i)
+                         (if (or (< i 0) (>= i (length args))) nil
+                             (let* ((v (cse-trim (nth i args)))
+                                    (n (string-byte-length v)))
+                               (if (not (cse-prefix? v "Vector3"))
+                                   nil
+                                   (let ((dot-paren (cse-find-substring v "(" 0)))
+                                     (if (or (< dot-paren 0)
+                                             (not (= (string-byte-code v (- n 1)) 41)))
+                                         nil
+                                         (let* ((inner (string-byte-slice v
+                                                         (+ dot-paren 1) (- n 1)))
+                                                (parts (cse-split-call-args inner)))
+                                           (if (not (= (length parts) 3))
+                                               nil
+                                               (let* ((a (string->number (cse-trim (nth 0 parts))))
+                                                      (b (string->number (cse-trim (nth 1 parts))))
+                                                      (c (string->number (cse-trim (nth 2 parts)))))
+                                                 (if (and (number? a) (number? b) (number? c))
+                                                     (list a b c) nil))))))))))))
+                (cond
+                  ((> dot 0)
+                   (let ((method (nth 0 (list method))))
+                     (cond
+                       ((equal? method "fade_bg")
+                        (let ((nums
+                                (letrec
+                                  ((loop (lambda (i acc)
+                                           (if (>= i (length args))
+                                               (reverse acc)
+                                               (let ((n (arg-number i)))
+                                                 (loop (+ i 1)
+                                                       (if (number? n) (cons n acc) acc)))))))
+                                  (loop 0 nil))))
+                          (cse-alist-put event1 "seconds"
+                            (if (pair? nums) (nth 0 (reverse nums)) 0.5))))
+                       ((equal? method "set_visible")
+                        (cse-alist-put event1 "visible" (arg-bool 0)))
+                       (else event1))))
+                  (else
+                   (let ((func (cse-field event1 "func")))
+                     (cond
+                       ((equal? func "wait")
+                        (cse-alist-put event1 "seconds" (arg-number 0)))
+                       ((equal? func "play_anim")
+                        (cse-alist-put event1 "clip" (arg-string 0)))
+                       ((or (equal? func "switch_cam")
+                            (equal? func "switch_cam_name"))
+                        (cse-alist-put event1 "cam" (arg-string 0)))
+                       ((equal? func "move_to_name")
+                        (let* ((sec (arg-number 2))
+                               (sec (if (number? sec) sec 1.5)))
+                          (cse-alist-put
+                            (cse-alist-put
+                              (cse-alist-put event1 "target" (arg-string 0))
+                              "place" (arg-string 1))
+                            "seconds" sec)))
+                       ((equal? func "walk_chara_name")
+                        (let* ((speed (arg-number 2))
+                               (speed (if (number? speed) speed 6.0)))
+                          (cse-alist-put
+                            (cse-alist-put
+                              (cse-alist-put event1 "target" (arg-string 0))
+                              "place" (arg-string 1))
+                            "speed" speed)))
+                       ((equal? func "turn_to_name")
+                        (let* ((sec (arg-number 2))
+                               (sec (if (number? sec) sec 1.0)))
+                          (cse-alist-put
+                            (cse-alist-put
+                              (cse-alist-put event1 "target" (arg-string 0))
+                              "rotation" (arg-vec3 1))
+                            "seconds" sec)))
+                       ((equal? func "set_cam_fov_name")
+                        (let* ((sec (arg-number 2))
+                               (sec (if (number? sec) sec 0.0)))
+                          (cse-alist-put
+                            (cse-alist-put
+                              (cse-alist-put event1 "target" (arg-string 0))
+                              "fov" (arg-number 1))
+                            "seconds" sec)))
+                       ((equal? func "play_chara_anim")
+                        (cse-alist-put
+                          (cse-alist-put event1 "target" (arg-string 0))
+                          "clip" (arg-string 1)))
+                       ((equal? func "tp_chara_name")
+                        (cse-alist-put
+                          (cse-alist-put event1 "target" (arg-string 0))
+                          "place" (arg-string 1)))
+                       ((or (equal? func "set_c_visible")
+                            (equal? func "set_c_visible_name")
+                            (equal? func "set_visible_chara"))
+                        (cse-alist-put
+                          (cse-alist-put event1 "target" (arg-string 0))
+                          "visible" (arg-bool 1)))
+                       ((equal? func "chara_face_obj")
+                        (cse-alist-put
+                          (cse-alist-put event1 "target" (arg-string 0))
+                          "other" (arg-string 1)))
+                       ((equal? func "activate_cam")
+                        (cse-alist-put
+                          (cse-alist-put event1 "target" (arg-string 0))
+                          "enabled" (arg-bool 1)))
+                       (else event1)))))))))))
+
+(define (cse-dlg-drop-indents stack indent)
+  (if (or (null? stack) (> indent (car stack)))
+      stack
+      (cse-dlg-drop-indents (cdr stack) indent)))
+
+(define (cse-dlg-if-line? stripped)
+  (or (cse-prefix? stripped "if ")
+      (cse-prefix? stripped "elif ")
+      (cse-prefix? stripped "else")))
+
+(define (cse-dlg-handle-skip stripped indent)
+  (if (null? cse-dlg-skip)
+      #f
+      (if (<= indent (car cse-dlg-skip))
+          (begin
+            (set! cse-dlg-skip (cse-dlg-drop-indents cse-dlg-skip indent))
+            (if (cse-dlg-if-line? stripped)
+                (begin
+                  (cse-dlg-flush)
+                  (set! cse-dlg-skip (cons indent cse-dlg-skip))
+                  #t)
+                #f))
+          #t)))
+
+(define (cse-dlg-strip-bang text)
+  (let ((n (string-byte-length text)))
+    (if (and (> n 0) (= (string-byte-code text (- n 1)) 33))
+        (cse-dlg-strip-bang (string-byte-slice text 0 (- n 1)))
+        text)))
+
+(define (cse-dlg-process-line raw)
+  (let* ((line (cse-rstrip (cse-strip-cr raw)))
+         (stripped (cse-trim line))
+         (indent (cse-line-indent line)))
+    (cond
+      ((not (cse-nonempty-string? stripped))
+       (cse-dlg-flush))
+      ((cse-prefix? stripped "#")
+       (cse-dlg-flush))
+      ((cse-dlg-handle-skip stripped indent)
+       #t)
+      ((cse-dlg-if-line? stripped)
+       (cse-dlg-flush)
+       (set! cse-dlg-skip (cons indent cse-dlg-skip)))
+      ((cse-prefix? stripped "~ ")
+       (cse-dlg-flush)
+       (cse-dlg-push-label)
+       (let ((name (cse-first-token
+                     (cse-trim (string-byte-slice stripped 2
+                                 (string-byte-length stripped))))))
+         (set! cse-dlg-current (list name nil))))
+      ((cse-prefix? stripped "=>")
+       (cse-dlg-flush)
+       (if cse-dlg-current
+           (let ((target (cse-dlg-strip-bang
+                           (cse-trim (string-byte-slice stripped 2
+                                       (string-byte-length stripped))))))
+             (cse-dlg-add-event
+               (list (list "type" "jump") (list "target" target))))
+           #t))
+      ((or (cse-prefix? stripped "do! ")
+           (cse-prefix? stripped "do "))
+       (cse-dlg-flush)
+       (let* ((bang (cse-prefix? stripped "do!"))
+              (body (cse-trim (string-byte-slice stripped (if bang 4 3)
+                                (string-byte-length stripped)))))
+         (if cse-dlg-current
+             (cse-dlg-add-event (cse-parse-do body bang))
+             #t)))
+      (else
+       (let ((sp (cse-speaker-line stripped)))
+         (if (and sp (or (= indent 0)
+                         (member (nth 0 sp) cse-dlg-speakers)))
+             (begin
+               (cse-dlg-flush)
+               (if cse-dlg-current
+                   (set! cse-dlg-dialogue
+                     (cons (nth 0 sp) (list (cse-trim (nth 1 sp)))))
+                   #t))
+             (if cse-dlg-dialogue
+                 (let ((parts (cdr cse-dlg-dialogue)))
+                   (set! cse-dlg-dialogue
+                     (cons (car cse-dlg-dialogue)
+                           (append parts (list stripped))))
+                   #t)
+                 #t)))))))
+
+(define (cse-dlg-process-lines lines)
+  (if (null? lines)
+      #t
+      (begin
+        (cse-dlg-process-line (car lines))
+        (cse-dlg-process-lines (cdr lines)))))
+
+(define (cse-parse-dialogue path known-speakers)
+  (let ((text (file-read path)))
+    (if (not (string? text))
+        (begin
+          (set! cse-dlg-labels nil)
+          nil)
+        (let* ((raw-lines (string-split-lines text))
+               (lines (map cse-strip-cr raw-lines))
+               (speakers (cse-collect-speakers lines)))
+          (letrec
+            ((add-known (lambda (rest acc)
+                          (if (null? rest) acc
+                              (add-known (cdr rest)
+                                (if (member (car rest) acc) acc
+                                    (append acc (list (car rest)))))))))
+            (set! cse-dlg-speakers
+              (add-known known-speakers speakers)))
+          (set! cse-dlg-labels nil)
+          (set! cse-dlg-current nil)
+          (set! cse-dlg-dialogue nil)
+          (set! cse-dlg-skip nil)
+          (cse-dlg-process-lines lines)
+          (cse-dlg-flush)
+          (cse-dlg-push-label)
+          cse-dlg-labels))))
+
+; ---------------------------------------------------------- speech sockets
+
+(define (cse-lower-code c)
+  (if (and (>= c 65) (<= c 90)) (+ c 32) c))
+
+(define (cse-match-ci text pos word)
+  (let ((n (string-byte-length word)) (len (string-byte-length text)))
+    (if (> (+ pos n) len)
+        #f
+        (letrec
+          ((loop (lambda (i)
+                   (if (>= i n) #t
+                       (if (= (cse-lower-code (string-byte-code text (+ pos i)))
+                              (cse-lower-code (string-byte-code word i)))
+                           (loop (+ i 1)) #f)))))
+          (loop 0)))))
+
+(define (cse-scan-number-text text pos)
+  (let ((len (string-byte-length text)))
+    (letrec
+      ((loop (lambda (i)
+               (if (and (< i len)
+                        (let ((c (string-byte-code text i)))
+                          (or (and (>= c 48) (<= c 57)) (= c 46))))
+                   (loop (+ i 1)) i))))
+      (if (> (loop pos) pos)
+          (let ((end (loop pos)))
+            (let ((n (string->number (string-byte-slice text pos end))))
+              (if (number? n) (list end n) nil)))
+          nil))))
+
+(define (cse-match-wait text pos)
+  (let ((len (string-byte-length text)))
+    (let ((bp
+            (cond
+              ((and (< (+ pos 0) len)
+                    (= (string-byte-code text pos) 91))
+               pos)
+              ((and (< (+ pos 1) len)
+                    (= (string-byte-code text pos) 92)
+                    (= (string-byte-code text (+ pos 1)) 91))
+               (+ pos 1))
+              (else -1))))
+      (if (< bp 0)
+          nil
+          (if (not (cse-match-ci text (+ bp 1) "wait"))
+              nil
+              (let ((p (cse-skip-ws-index text (+ bp 5))))
+                (if (or (>= p len) (not (= (string-byte-code text p) 61)))
+                    nil
+                    (let ((p (cse-skip-ws-index text (+ p 1))))
+                      (let ((num (cse-scan-number-text text p)))
+                        (if (not num)
+                            nil
+                            (let ((p (cse-skip-ws-index text (nth 0 num))))
+                              (if (and (< p len) (= (string-byte-code text p) 93))
+                                  (list (+ p 1) (nth 1 num))
+                                  nil))))))))))))
+
+(define (cse-match-shake text pos)
+  (let ((len (string-byte-length text)))
+    (if (or (>= pos len) (not (= (string-byte-code text pos) 42)))
+        nil
+        (letrec
+          ((find (lambda (i)
+                   (if (>= i len) nil
+                       (if (= (string-byte-code text i) 42)
+                           (if (> i (+ pos 1))
+                               (list (+ i 1)
+                                     (string-byte-slice text (+ pos 1) i))
+                               (find (+ i 1)))
+                           (find (+ i 1)))))))
+          (find (+ pos 1))))))
+
+(define (cse-speech-scan text pos chunk-start parts sockets)
+  (let ((len (string-byte-length text)))
+    (if (>= pos len)
+        (let* ((tail (string-byte-slice text chunk-start len))
+               (parts2 (if (> (string-byte-length tail) 0)
+                           (append parts (list tail)) parts))
+               (sockets2 (if (> (string-byte-length tail) 0)
+                             (append sockets
+                               (list (list "text" tail 0.0)))
+                             sockets)))
+          (list parts2 sockets2))
+        (let ((wait (cse-match-wait text pos)))
+          (if wait
+              (let* ((before (string-byte-slice text chunk-start pos))
+                     (parts2 (if (> (string-byte-length before) 0)
+                                 (append parts (list before)) parts))
+                     (sockets2
+                       (if (> (string-byte-length before) 0)
+                           (append sockets
+                             (list (list "text" before 0.0)))
+                           sockets))
+                     (sockets3 (append sockets2
+                                 (list (list "wait" "" (nth 1 wait)))))
+                     (end (nth 0 wait)))
+                (cse-speech-scan text end end parts2 sockets3))
+              (let ((shake (cse-match-shake text pos)))
+                (if shake
+                    (let* ((before (string-byte-slice text chunk-start pos))
+                           (parts2 (if (> (string-byte-length before) 0)
+                                       (append parts (list before)) parts))
+                           (sockets2
+                             (if (> (string-byte-length before) 0)
+                                 (append sockets
+                                   (list (list "text" before 0.0)))
+                                 sockets))
+                           (shake-text (nth 1 shake))
+                           (parts3 (append parts2 (list shake-text)))
+                           (sockets3 (append sockets2
+                                       (list (list "shake" shake-text 2.0))))
+                           (end (nth 0 shake)))
+                      (cse-speech-scan text end end parts3 sockets3))
+                    (cse-speech-scan text (+ pos 1) chunk-start parts sockets))))))))
+
+(define (cse-ws-code-space? c)
+  (or (= c 32) (= c 9) (= c 10) (= c 13) (= c 11) (= c 12)))
+
+(define (cse-collapse-ws text)
+  (let ((n (string-byte-length text)))
+    (letrec
+      ((loop (lambda (i acc pending-space)
+               (if (>= i n)
+                   acc
+                   (let ((c (string-byte-code text i)))
+                     (if (cse-ws-code-space? c)
+                         (loop (+ i 1) acc #t)
+                         (loop (+ i 1)
+                               (string-append acc
+                                 (if (and pending-space
+                                          (> (string-byte-length acc) 0))
+                                     " " "")
+                                 (string-byte-slice text i (+ i 1)))
+                               #f)))))))
+      (loop 0 "" #f))))
+(define (cse-speech-has-markup? sockets)
+  (and (pair? sockets)
+       (or (> (length sockets) 1)
+           (letrec
+             ((any (lambda (rest)
+                     (if (null? rest) #f
+                         (if (not (equal? (nth 0 (car rest)) "text")) #t
+                             (any (cdr rest)))))))
+             (any sockets)))))
+
+(define (cse-speech-sockets raw-text)
+  (let* ((scan (cse-speech-scan raw-text 0 0 nil nil))
+         (parts (nth 0 scan))
+         (sockets (nth 1 scan))
+         (visible (cse-collapse-ws (cse-join-strings parts))))
+    (if (cse-speech-has-markup? sockets)
+        (list visible sockets)
+        (list visible nil))))
+
+(define (cse-estimate-speech-seconds text sockets)
+  (let* ((chars
+           (if (pair? sockets)
+               (letrec
+                 ((loop (lambda (rest acc)
+                          (if (null? rest) acc
+                              (let ((s (car rest)))
+                                (loop (cdr rest)
+                                  (if (equal? (nth 0 s) "wait") acc
+                                      (+ acc (string-utf8-length (nth 1 s))))))))))
+                 (loop sockets 0))
+               (string-utf8-length text)))
+         (waits
+           (if (pair? sockets)
+               (letrec
+                 ((loop (lambda (rest acc)
+                          (if (null? rest) acc
+                              (let ((s (car rest)))
+                                (loop (cdr rest)
+                                  (if (equal? (nth 0 s) "wait")
+                                      (+ acc (nth 2 s)) acc)))))))
+                 (loop sockets 0.0))
+               0.0)))
+    (clamp (+ (* chars 0.052) waits 0.5) 1.2 16.0)))
+
+; ----------------------------------------------------------- timeline state
+
+(define cse-time 0.0)
+(define cse-speech nil)
+(define cse-segments nil)
+(define cse-channels nil)
+(define cse-segment-seq 0)
+(define cse-used-clips nil)
+(define cse-actors nil)
+(define cse-actor-id-by-path nil)
+(define cse-actor-path-by-id nil)
+(define cse-actor-anim-events nil)
+(define cse-switches nil)
+(define cse-camera-label-events nil)
+(define cse-current-label "")
+
+(define (cse-add-warning message)
+  (set! cse-warnings (append cse-warnings (list message))))
+
+(define (cse-reset-builder)
+  (set! cse-time 0.0)
+  (set! cse-speech nil)
+  (set! cse-segments nil)
+  (set! cse-channels nil)
+  (set! cse-segment-seq 0)
+  (set! cse-used-clips nil)
+  (set! cse-actors nil)
+  (set! cse-actor-id-by-path nil)
+  (set! cse-actor-path-by-id nil)
+  (set! cse-actor-anim-events nil)
+  (set! cse-switches nil)
+  (set! cse-camera-label-events nil)
+  (set! cse-current-label "")
+  (set! cse-warnings nil))
+
+(define (cse-actor-model-path scene-ext-path)
+  (if (not (cse-nonempty-string? scene-ext-path))
+      "none"
+      (let* ((base (cse-path-basename scene-ext-path))
+             (n (string-byte-length base)))
+        (if (and (cse-prefix? base "actor_")
+                 (cse-suffix? base ".tscn")
+                 (> n 11))
+            (let ((name (string-byte-slice base 6 (- n 5))))
+              (if (> (string-byte-length name) 0)
+                  (string-append "assets/models/characters/" name ".glb")
+                  "none"))
+            "none"))))
+
+(define (cse-actor-id-for-path path)
+  (let ((entry (assoc path cse-actor-id-by-path)))
+    (if entry (cdr entry) nil)))
+
+(define (cse-actor-path-for-id aid)
+  (let ((entry (assoc aid cse-actor-path-by-id)))
+    (if entry (cdr entry) nil)))
+
+(define (cse-build-actors)
+  (letrec
+    ((pick (lambda (base n used)
+             (let ((candidate
+                     (if (= n 1) base
+                         (string-append base "_" (write-to-string n)))))
+               (if (member candidate used)
+                   (pick base (+ n 1) used)
+                   candidate))))
+     (loop (lambda (rest used)
+             (if (null? rest)
+                 (begin
+                   (set! cse-actors (reverse cse-actors))
+                   #t)
+                 (let* ((node (car rest))
+                        (path (cse-node-get node "path")))
+                   (if (not (assoc path cse-actor-nodes))
+                       (loop (cdr rest) used)
+                       (let* ((leaf (cse-node-get node "name"))
+                              (aid0 (if (member leaf used)
+                                        (cse-replace-slash path) leaf))
+                              (aid (pick aid0 1 used))
+                              (used2 (append used (list aid)))
+                              (world (let ((entry (assoc path cse-base-poses)))
+                                       (if entry (cdr entry) cse-identity)))
+                              (x (nth 9 world)) (y (nth 10 world)) (z (nth 11 world))
+                              (yaw (cse-deg (cse-yaw-from-matrix world)))
+                              (inst (cse-node-get node "instance"))
+                              (epath (if inst (cse-ext-path inst) ""))
+                              (model (cse-actor-model-path epath)))
+                         (set! cse-actor-id-by-path
+                           (cons (cons path aid) cse-actor-id-by-path))
+                         (set! cse-actor-path-by-id
+                           (cons (cons aid path) cse-actor-path-by-id))
+                         (set! cse-actors
+                           (cons (list aid model
+                                       (cse-clean-num x 5)
+                                       (cse-clean-num y 5)
+                                       (cse-clean-num z 5)
+                                       (cse-clean-num yaw 3)
+                                       1.0)
+                                 cse-actors))
+                         (loop (cdr rest) used2))))))))
+    (loop cse-nodes nil)))
+(define (cse-replace-slash text)
+  (let ((n (string-byte-length text)))
+    (letrec
+      ((loop (lambda (i acc)
+               (if (>= i n)
+                   acc
+                   (let ((c (string-byte-code text i)))
+                     (loop (+ i 1)
+                           (string-append acc
+                             (if (= c 47) "_"
+                                 (string-byte-slice text i (+ i 1))))))))))
+      (loop 0 ""))))
+
+(define (cse-actor-for-node-path path)
+  (letrec
+    ((loop (lambda (rest best best-len)
+             (if (null? rest)
+                 best
+                 (let* ((entry (car rest))
+                        (actor-path (car entry))
+                        (aid (cdr entry))
+                        (plen (string-byte-length actor-path)))
+                   (if (and (or (equal? path actor-path)
+                                (cse-prefix? path (string-append actor-path "/")))
+                            (> plen best-len))
+                       (loop (cdr rest) aid plen)
+                       (loop (cdr rest) best best-len)))))))
+    (loop cse-actor-id-by-path nil -1)))
+
+(define (cse-ancestors path)
+  (letrec
+    ((loop (lambda (current acc)
+             (let ((node (cse-node-at current)))
+               (if (not node)
+                   (reverse acc)
+                   (let ((parent (cse-node-get node "parent")))
+                     (if (or (not (cse-nonempty-string? parent))
+                             (equal? parent "."))
+                         (reverse acc)
+                         (if (not (cse-node-exists? parent))
+                             (reverse acc)
+                             (loop parent (cons parent acc))))))))))
+    (loop path nil)))
+
+(define (cse-base-channel path channel)
+  (let ((node (cse-node-at path)))
+    (cond
+      ((equal? channel "pos")
+       (if node
+           (let ((base (cse-base-local-transform path)))
+             (list (nth 9 base) (nth 10 base) (nth 11 base)))
+           (list 0.0 0.0 0.0)))
+      ((equal? channel "rot")
+       (if node
+           (cse-euler-from-matrix (cse-base-local-transform path))
+           (list 0.0 0.0 0.0)))
+      ((equal? channel "vis")
+       (if node
+           (let ((v (cse-node-prop node "visible")))
+             (if (eq? v #f) #f #t))
+           #t))
+      ((equal? channel "fov")
+       (if (and node (assoc path cse-camera-nodes))
+           (cse-camera-base-fov path)
+           75.0))
+      (else nil))))
+
+(define (cse-seg-get seg key) (cse-field seg key))
+
+(define (cse-channel-add path channel seg)
+  (let ((key (list path channel))
+        (seq cse-segment-seq))
+    (set! cse-segment-seq (+ cse-segment-seq 1))
+    (let ((seg2
+            (append seg
+              (list (list "path" path)
+                    (list "channel" channel)
+                    (list "seq" seq)))))
+      (set! cse-segments (append cse-segments (list seg2)))
+      (let ((entry (assoc key cse-channels)))
+        (if entry
+            (set! cse-channels
+              (cse-alist-put cse-channels key
+                (append (nth 1 entry) (list seg2))))
+            (set! cse-channels
+              (append cse-channels (list (list key (list seg2)))))))
+      seg2)))
+
+(define (cse-add-segment path channel seg-fields)
+  (let ((seq cse-segment-seq))
+    (set! cse-segment-seq (+ cse-segment-seq 1))
+    (let ((seg
+            (append seg-fields
+              (list (list "path" path)
+                    (list "channel" channel)
+                    (list "seq" seq)))))
+      (set! cse-segments (append cse-segments (list seg)))
+      (let ((key (list path channel))
+            (entry (assoc (list path channel) cse-channels)))
+        (if entry
+            (set! cse-channels
+              (cse-alist-put cse-channels key
+                (append (nth 1 entry) (list seg))))
+            (set! cse-channels
+              (append cse-channels (list (list key (list seg)))))))
+      seg)))
+
+(define (cse-set-channel path channel value when)
+  (let ((w (if (number? when) when cse-time)))
+    (cse-add-segment path channel
+      (list (list "kind" "set") (list "start" w)
+            (list "value" value) (list "end" w)))))
+
+(define (cse-tween-channel path channel v0 v1 when duration ease)
+  (if (or (not (number? duration)) (<= duration 0.0))
+      (cse-set-channel path channel v1 when)
+      (cse-add-segment path channel
+        (list (list "kind" "tween") (list "start" when)
+              (list "duration" duration) (list "v0" v0)
+              (list "v1" v1) (list "ease" ease)
+              (list "end" (+ when duration))))))
+
+(define (cse-anim-channel path channel track when length clip)
+  (let ((keys (cse-field track "keys")))
+    (if (pair? keys)
+        (let ((key-times
+                (letrec
+                  ((loop (lambda (rest acc)
+                           (if (null? rest) (reverse acc)
+                               (let ((t (nth 0 (car rest))))
+                                 (loop (cdr rest)
+                                   (if (<= t (+ length 0.000001))
+                                       (cons t acc) acc)))))))
+                  (loop keys nil))))
+          (cse-add-segment path channel
+            (list (list "kind" "anim") (list "start" when)
+                  (list "duration" length) (list "length" length)
+                  (list "track" track) (list "key_times" key-times)
+                  (list "end" (+ when length)) (list "clip" clip))))
+        #t)))
+
+(define (cse-seg-value seg t)
+  (let ((kind (cse-seg-get seg "kind")))
+    (cond
+      ((equal? kind "set") (cse-seg-get seg "value"))
+      ((equal? kind "tween")
+       (let* ((dur (cse-seg-get seg "duration"))
+              (u (if (<= dur 0.0) 0.0
+                     (clamp (/ (- t (cse-seg-get seg "start")) dur) 0.0 1.0))))
+         (cse-lerp-value (cse-seg-get seg "v0") (cse-seg-get seg "v1") u)))
+      ((equal? kind "anim")
+       (let* ((start (cse-seg-get seg "start"))
+              (length (cse-seg-get seg "length"))
+              (elapsed (clamp (- t start) 0.0 length)))
+         (cse-sample-track (cse-seg-get seg "track") elapsed)))
+      (else nil))))
+
+(define (cse-seg-newer? a b)
+  (let ((as (cse-seg-get a "start")) (bs (cse-seg-get b "start"))
+        (aq (cse-seg-get a "seq")) (bq (cse-seg-get b "seq")))
+    (or (> as bs) (and (= as bs) (>= aq bq)))))
+
+(define (cse-value-at path channel t)
+  (let ((entry (assoc (list path channel) cse-channels)))
+    (letrec
+      ((scan (lambda (rest latest)
+               (if (null? rest)
+                   latest
+                   (let ((seg (car rest)))
+                     (if (<= (cse-seg-get seg "start") (+ t 0.000000001))
+                         (scan (cdr rest)
+                               (if (or (not latest) (cse-seg-newer? seg latest))
+                                   seg latest))
+                         (scan (cdr rest) latest)))))))
+      (let ((latest (if entry (scan (nth 1 entry) nil) nil)))
+        (if latest
+            (cse-seg-value latest t)
+            (cse-base-channel path channel))))))
+
+(define (cse-local-matrix-at path t)
+  (let ((pos (cse-value-at path "pos" t))
+        (rot (cse-value-at path "rot" t)))
+    (cse-matrix-from-pos-rot pos rot)))
+
+(define (cse-world-matrix-at path t)
+  (if (not (cse-nonempty-string? path))
+      cse-identity
+      (let* ((node (cse-node-at path))
+             (local (cse-local-matrix-at path t)))
+        (if (not node)
+            local
+            (let ((top (cse-node-prop node "top_level"))
+                  (parent (cse-node-get node "parent")))
+              (if (eq? top #t)
+                  local
+                  (if (or (not (cse-nonempty-string? parent))
+                          (equal? parent "."))
+                      local
+                      (cse-mat-mul (cse-world-matrix-at parent t) local))))))))
+
+(define (cse-world-pos-at path t)
+  (let ((m (cse-world-matrix-at path t)))
+    (list (nth 9 m) (nth 10 m) (nth 11 m))))
+
+(define (cse-local-target-pos path world-pos t)
+  (let ((node (cse-node-at path)))
+    (let ((parent (if node (cse-node-get node "parent") nil)))
+      (if (or (not (cse-nonempty-string? parent)) (equal? parent "."))
+          world-pos
+          (let* ((parent-world (cse-world-matrix-at parent t))
+                 (inv (cse-mat-inverse parent-world)))
+            (cse-mat-point inv world-pos))))))
+
+; -------------------------------------------------------------- name lookups
+
+(define (cse-strip-quotes name)
+  (let ((n (string-byte-length name)))
+    (if (and (>= n 2)
+             (or (and (= (string-byte-code name 0) 34)
+                      (= (string-byte-code name (- n 1)) 34))
+                 (and (= (string-byte-code name 0) 39)
+                      (= (string-byte-code name (- n 1)) 39))))
+        (string-byte-slice name 1 (- n 1))
+        name)))
+
+(define (cse-resolve-node-path name)
+  (if (not (cse-nonempty-string? name))
+      nil
+      (let ((name (cse-strip-quotes (cse-trim name))))
+        (cond
+          ((cse-node-exists? name) name)
+          ((assoc name cse-script-aliases)
+           (let* ((alias (nth 1 (assoc name cse-script-aliases))))
+             (cond
+               ((cse-node-exists? alias) alias)
+               (else
+                (letrec
+                  ((scan (lambda (rest)
+                           (if (null? rest) nil
+                               (let* ((entry (car rest))
+                                      (path (car entry)))
+                                 (if (or (equal? path alias)
+                                         (equal? (cse-path-basename path) alias))
+                                     path
+                                     (scan (cdr rest))))))))
+                  (scan cse-node-by-path))))))
+          ((cse-actor-path-for-id name) (cse-actor-path-for-id name))
+          ((assoc name cse-node-name-map)
+           (nth 1 (assoc name cse-node-name-map)))
+          (else
+           (letrec
+             ((scan (lambda (rest)
+                      (if (null? rest) nil
+                          (let ((path (car (car rest))))
+                            (if (equal? (cse-path-basename path) name)
+                                path
+                                (scan (cdr rest))))))))
+             (scan cse-node-by-path)))))))
+
+(define (cse-match-camera-path path)
+  (letrec
+    ((scan (lambda (rest)
+             (if (null? rest) nil
+                 (let ((cam (car (car rest))))
+                   (if (or (equal? cam path)
+                           (equal? (cse-path-basename cam)
+                                   (cse-path-basename path)))
+                       cam
+                       (scan (cdr rest))))))))
+    (scan cse-camera-nodes)))
+
+(define (cse-resolve-camera name)
+  (let ((path (cse-resolve-node-path name)))
+    (cond
+      ((and path (assoc path cse-camera-nodes)) path)
+      ((assoc name cse-camera-nodes) name)
+      (else (if path (cse-match-camera-path path) nil)))))
+(define (cse-resolve-thing name) (cse-resolve-node-path name))
+
+; --------------------------------------------------------------- camera state
+
+(define (cse-camera-raw-props cam-path)
+  (let ((node (cse-node-at cam-path)))
+    (if node (cse-node-get node "props") nil)))
+
+(define (cse-camera-dependencies cam-path)
+  (let ((deps (cons cam-path (cse-ancestors cam-path)))
+        (props (cse-camera-raw-props cam-path)))
+    (letrec
+      ((add-target (lambda (key acc)
+                     (let ((target (cse-nodepath-value (cse-field props key))))
+                       (if (not (cse-nonempty-string? target))
+                           acc
+                           (let ((resolved
+                                   (cse-resolve-relative-node-path cam-path target)))
+                             (if (not (cse-node-exists? resolved))
+                                 acc
+                                 (append acc
+                                   (cons resolved (cse-ancestors resolved))))))))))
+      (let ((deps2 (add-target "follow_target" deps)))
+        (add-target "look_at_target" deps2)))))
+
+(define (cse-camera-affected-by cam-path changed-path)
+  (if (or (not (cse-nonempty-string? cam-path))
+          (not (cse-nonempty-string? changed-path)))
+      #f
+      (letrec
+        ((scan (lambda (rest)
+                 (if (null? rest) #f
+                     (if (cse-paths-related (car rest) changed-path) #t
+                         (scan (cdr rest)))))))
+        (scan (cse-camera-dependencies cam-path)))))
+
+(define (cse-fallback-camera-state)
+  (list 0.75 0.3 12.0 0.0 1.5 0.0 55.0
+        (list 0.0 5.0 12.0) (list 0.0 0.0 1.0)))
+
+(define (cse-camera-state-at cam-path t)
+  (if (or (not (cse-nonempty-string? cam-path))
+          (not (assoc cam-path cse-camera-nodes)))
+      (cse-fallback-camera-state)
+      (let* ((node (cse-node-at cam-path))
+             (props (if node (cse-node-get node "props") nil))
+             (local-world (cse-world-matrix-at cam-path t))
+             (origin (list (nth 9 local-world) (nth 10 local-world)
+                           (nth 11 local-world)))
+             (basis (list (nth 0 local-world) (nth 1 local-world)
+                          (nth 2 local-world) (nth 3 local-world)
+                          (nth 4 local-world) (nth 5 local-world)
+                          (nth 6 local-world) (nth 7 local-world)
+                          (nth 8 local-world)))
+             (follow-val (cse-field props "follow_mode"))
+             (follow-mode (if (number? follow-val) (floor follow-val) 0))
+             (follow-target (cse-nodepath-value
+                              (cse-field props "follow_target")))
+             (origin+fmode
+               (if (cse-nonempty-string? follow-target)
+                   (let ((target-path
+                           (cse-resolve-relative-node-path cam-path follow-target)))
+                     (if (not (cse-node-exists? target-path))
+                         (list origin follow-mode basis)
+                         (let ((target-pos (cse-world-pos-at target-path t)))
+                           (cond
+                             ((= follow-mode 1)
+                              (list target-pos follow-mode basis))
+                             ((= follow-mode 2)
+                              (let ((offset (cse-vec3
+                                              (cse-field props "follow_offset"))))
+                                (let ((offset (if offset offset (list 0.0 0.0 0.0))))
+                                  (list
+                                    (list (+ (nth 0 target-pos) (nth 0 offset))
+                                          (+ (nth 1 target-pos) (nth 1 offset))
+                                          (+ (nth 2 target-pos) (nth 2 offset)))
+                                    follow-mode basis))))
+                             (else (list origin follow-mode basis))))))
+                   (list origin follow-mode basis)))
+             (origin (nth 0 origin+fmode))
+             (basis0 (nth 2 origin+fmode))
+             (look-val (cse-field props "look_at_mode"))
+             (look-mode (if (number? look-val) (floor look-val) 0))
+             (look-target (cse-nodepath-value
+                            (cse-field props "look_at_target")))
+             (basis2
+               (if (and (= look-mode 2) (cse-nonempty-string? look-target))
+                   (let ((target-path
+                           (cse-resolve-relative-node-path cam-path look-target)))
+                     (if (not (cse-node-exists? target-path))
+                         basis0
+                         (let* ((target-pos (cse-world-pos-at target-path t))
+                                (offset0 (cse-vec3
+                                           (cse-field props "look_at_offset")))
+                                (offset (if offset0 offset0 (list 0.0 0.0 0.0)))
+                                (target-pos
+                                  (list (+ (nth 0 target-pos) (nth 0 offset))
+                                        (+ (nth 1 target-pos) (nth 1 offset))
+                                        (+ (nth 2 target-pos) (nth 2 offset)))))
+                           (cse-look-at-basis origin target-pos))))
+                   basis0))
+             (world (append basis2 origin))
+             (fov-val (cse-value-at cam-path "fov" t))
+             (fov (if (number? fov-val) fov-val 75.0)))
+        (cse-camera-state-from-world world fov))))
+
+(define (cse-default-camera-path)
+  (letrec
+    ((scan (lambda (rest)
+             (if (null? rest) nil
+                 (let ((path (cse-node-get (car rest) "path")))
+                   (if (assoc path cse-camera-nodes) path
+                       (scan (cdr rest))))))))
+    (scan cse-nodes)))
+
+; ---------------------------------------------------------------- actions
+
+(define (cse-stringify value)
+  (if (string? value) value (write-to-string value)))
+
+(define (cse-anim-channel-for-prop prop node-path track when length clip-name)
+  (let ((channel
+          (cond
+            ((equal? prop "position") "pos")
+            ((equal? prop "rotation") "rot")
+            ((equal? prop "visible") "vis")
+            ((equal? prop "fov") "fov")
+            (else nil))))
+    (if channel
+        (cse-anim-channel node-path channel track when length clip-name)
+        #t)))
+
+(define (cse-anim-node-track node-path prop track when length clip-name)
+  (if (equal? prop "animation")
+      (let ((aid (cse-actor-for-node-path node-path)))
+        (if aid
+            (letrec
+              ((cloop (lambda (cs)
+                        (if (null? cs)
+                            #t
+                            (let ((ce (car cs)))
+                              (set! cse-actor-anim-events
+                                (append cse-actor-anim-events
+                                  (list (list (+ when (nth 0 ce))
+                                              cse-segment-seq
+                                              aid
+                                              (cse-stringify (nth 1 ce))))))
+                              (set! cse-segment-seq (+ cse-segment-seq 1))
+                              (cloop (cdr cs)))))))
+              (cloop (cse-field track "clips")))
+            #t))
+      (cse-anim-channel-for-prop prop node-path track when length clip-name)))
+
+(define (cse-place-clip-anim-node node-path tracks when length clip-name)
+  (letrec
+    ((track-loop (lambda (ts)
+                   (if (null? ts)
+                       #t
+                       (let* ((prop (nth 0 (car ts)))
+                              (track (nth 1 (car ts))))
+                         (cse-anim-node-track node-path prop track
+                           when length clip-name)
+                         (track-loop (cdr ts)))))))
+    (track-loop tracks)))
+(define (cse-place-clip clip-name label-name prefix blocking when)
+  (let ((anim (cse-animation-lookup clip-name)))
+    (if (not anim)
+        (begin
+          (cse-add-warning (string-append "unknown animation clip: " clip-name))
+          0.0)
+        (let* ((when (if (number? when) when cse-time))
+               (length-val (cse-field anim "length"))
+               (length (max 0.05 (if (number? length-val) length-val 1.0))))
+          (if (not (member clip-name cse-used-clips))
+              (set! cse-used-clips (cons clip-name cse-used-clips)))
+          (letrec
+            ((node-loop (lambda (nodes)
+                          (if (null? nodes)
+                              #t
+                              (let* ((entry (car nodes))
+                                     (node-path (nth 0 entry))
+                                     (tracks (nth 1 entry)))
+                                (cse-place-clip-anim-node node-path tracks when length clip-name)
+                                (node-loop (cdr nodes)))))))
+            (node-loop (cse-field anim "by_node")))
+          (let* ((base-prefix
+                   (if (and prefix (cse-nonempty-string? prefix))
+                       prefix label-name))
+                 (base (string-append base-prefix "/" clip-name)))
+            (set! cse-camera-label-events
+              (append cse-camera-label-events
+                (list (list when cse-segment-seq base))))
+            (set! cse-segment-seq (+ cse-segment-seq 1))
+            (if blocking length 0.0))))))
+(define (cse-switch-camera cam-name)
+  (let ((cam-path (cse-resolve-camera cam-name)))
+    (if (not cam-path)
+        (cse-add-warning (string-append "unknown camera: " (cse-stringify cam-name)))
+        (begin
+          (set! cse-switches
+            (append cse-switches
+              (list (list (list "time" cse-time)
+                          (list "cam" cam-path)
+                          (list "name" cam-name)
+                          (list "seq" cse-segment-seq)))))
+          (set! cse-segment-seq (+ cse-segment-seq 1))
+          (set! cse-camera-label-events
+            (append cse-camera-label-events
+              (list (list cse-time cse-segment-seq
+                          (string-append cse-current-label "/cam:"
+                            (cse-stringify cam-name))))))
+          (set! cse-segment-seq (+ cse-segment-seq 1))))))
+
+(define (cse-move-to-named target-name place-name seconds blocking)
+  (let ((target-path (cse-resolve-thing target-name))
+        (place-path (cse-resolve-thing place-name)))
+    (if (or (not target-path) (not place-path))
+        (cse-add-warning
+          (string-append "move_to_name unresolved: "
+            (cse-stringify target-name) " -> " (cse-stringify place-name)))
+        (let* ((start-world (cse-world-pos-at target-path cse-time))
+               (end-world (cse-world-pos-at place-path cse-time))
+               (start-local (cse-local-target-pos target-path start-world cse-time))
+               (end-local (cse-local-target-pos target-path end-world cse-time))
+               (secs (if (number? seconds) seconds 0.0)))
+          (if (<= secs 0.0)
+              (cse-set-channel target-path "pos" end-local cse-time)
+              (cse-tween-channel target-path "pos" start-local end-local
+                cse-time secs "linear"))
+          (set! cse-camera-label-events
+            (append cse-camera-label-events
+              (list (list cse-time cse-segment-seq
+                          (string-append cse-current-label "/move:"
+                            (cse-stringify target-name))))))
+          (set! cse-segment-seq (+ cse-segment-seq 1))
+          (if (and blocking (> secs 0.0))
+              (set! cse-time (+ cse-time secs))
+              #t)))))
+
+(define (cse-walk-chara-named target-name place-name speed blocking)
+  (let ((actor-path (cse-resolve-thing target-name))
+        (place-path (cse-resolve-thing place-name)))
+    (cond
+      ((or (not actor-path) (not (assoc actor-path cse-actor-nodes)))
+       (cse-add-warning
+         (string-append "walk_chara_name actor unresolved: "
+           (cse-stringify target-name))))
+      ((not place-path)
+       (cse-add-warning
+         (string-append "walk_chara_name place unresolved: "
+           (cse-stringify place-name))))
+      (else
+       (let* ((start-world (cse-world-pos-at actor-path cse-time))
+              (end-world (cse-world-pos-at place-path cse-time))
+              (start-local (cse-local-target-pos actor-path start-world cse-time))
+              (end-local (cse-local-target-pos actor-path end-world cse-time))
+              (dx (- (nth 0 end-world) (nth 0 start-world)))
+              (dy (- (nth 1 end-world) (nth 1 start-world)))
+              (dz (- (nth 2 end-world) (nth 2 start-world)))
+              (distance (sqrt (+ (+ (* dx dx) (* dy dy)) (* dz dz))))
+              (speed-val (if (number? speed) speed 0.0))
+              (duration (if (<= speed-val 0.0) 0.0 (/ distance speed-val))))
+         (if (<= duration 0.00001)
+             (cse-set-channel actor-path "pos" end-local cse-time)
+             (cse-tween-channel actor-path "pos" start-local end-local
+               cse-time duration "linear"))
+         (set! cse-camera-label-events
+           (append cse-camera-label-events
+             (list (list cse-time cse-segment-seq
+                         (string-append cse-current-label "/walk:"
+                           (cse-stringify target-name))))))
+         (set! cse-segment-seq (+ cse-segment-seq 1))
+         (if (and blocking (> duration 0.0))
+             (set! cse-time (+ cse-time duration))
+             #t))))))
+
+(define (cse-turn-to-named target-name rotation-deg seconds blocking)
+  (let ((target-path (cse-resolve-thing target-name)))
+    (cond
+      ((not target-path)
+       (cse-add-warning
+         (string-append "turn_to_name unresolved: "
+           (cse-stringify target-name))))
+      ((not (pair? rotation-deg)) #t)
+      (else
+       (let* ((target-rot
+                (list (cse-rad (nth 0 rotation-deg))
+                      (cse-rad (nth 1 rotation-deg))
+                      (cse-rad (nth 2 rotation-deg))))
+              (start-rot (cse-value-at target-path "rot" cse-time))
+              (secs (if (number? seconds) seconds 0.0)))
+         (if (<= secs 0.0)
+             (cse-set-channel target-path "rot" target-rot cse-time)
+             (cse-tween-channel target-path "rot" start-rot target-rot
+               cse-time secs "linear"))
+         (set! cse-camera-label-events
+           (append cse-camera-label-events
+             (list (list cse-time cse-segment-seq
+                         (string-append cse-current-label "/turn:"
+                           (cse-stringify target-name))))))
+         (set! cse-segment-seq (+ cse-segment-seq 1))
+         (if (and blocking (> secs 0.0))
+             (set! cse-time (+ cse-time secs))
+             #t))))))
+
+(define (cse-set-fov-named cam-name fov seconds blocking)
+  (let ((cam-path (cse-resolve-thing cam-name)))
+    (cond
+      ((or (not cam-path) (not (assoc cam-path cse-camera-nodes)))
+       (cse-add-warning
+         (string-append "set_cam_fov_name unresolved: "
+           (cse-stringify cam-name))))
+      ((not (number? fov)) #t)
+      (else
+       (let* ((start-value (cse-value-at cam-path "fov" cse-time))
+              (start-fov (if (number? start-value) start-value 75.0))
+              (target-fov fov)
+              (secs (if (number? seconds) seconds 0.0)))
+         (if (<= secs 0.0)
+             (cse-set-channel cam-path "fov" target-fov cse-time)
+             (cse-tween-channel cam-path "fov" start-fov target-fov
+               cse-time secs "linear"))
+         (set! cse-camera-label-events
+           (append cse-camera-label-events
+             (list (list cse-time cse-segment-seq
+                         (string-append cse-current-label "/fov:"
+                           (cse-stringify cam-name))))))
+         (set! cse-segment-seq (+ cse-segment-seq 1))
+         (if (and blocking (> secs 0.0))
+             (set! cse-time (+ cse-time secs))
+             #t))))))
+
+(define (cse-teleport-named target-name place-name)
+  (let ((target-path (cse-resolve-thing target-name))
+        (place-path (cse-resolve-thing place-name)))
+    (if (or (not target-path) (not place-path))
+        (cse-add-warning
+          (string-append "tp_chara_name unresolved: "
+            (cse-stringify target-name) " -> " (cse-stringify place-name)))
+        (let* ((end-world (cse-world-pos-at place-path cse-time))
+               (end-local (cse-local-target-pos target-path end-world cse-time)))
+          (cse-set-channel target-path "pos" end-local cse-time)))))
+
+(define (cse-play-chara-anim target-name clip)
+  (let* ((actor-path (cse-resolve-thing target-name))
+         (aid (if actor-path (cse-actor-id-for-path actor-path) nil)))
+    (cond
+      ((not aid)
+       (cse-add-warning
+         (string-append "play_chara_anim target unresolved: "
+           (cse-stringify target-name))))
+      ((not (cse-nonempty-string? clip)) #t)
+      (else
+       (set! cse-actor-anim-events
+         (append cse-actor-anim-events
+           (list (list cse-time cse-segment-seq aid (cse-stringify clip)))))
+       (set! cse-segment-seq (+ cse-segment-seq 1))))))
+
+(define (cse-set-visible target-name visible)
+  (let ((path (cse-resolve-thing target-name)))
+    (cond
+      ((and path (or (eq? visible #t) (eq? visible #f)))
+       (cse-set-channel path "vis" visible cse-time))
+      ((and (not path) (or (eq? visible #t) (eq? visible #f)))
+       (let ((alias-entry (assoc target-name cse-script-aliases)))
+         (if alias-entry
+             (let ((p (nth 1 alias-entry)))
+               (if (cse-node-exists? p)
+                   (cse-set-channel p "vis" visible cse-time)
+                   #t))
+             #t)))
+      (else #t))))
+
+(define (cse-speaker-sum speaker i)
+  (if (>= i (string-byte-length speaker))
+      0
+      (+ (string-byte-code speaker i) (cse-speaker-sum speaker (+ i 1)))))
+
+
+(define (cse-add-speech speaker raw-text)
+  (if (not (cse-nonempty-string? raw-text))
+      #t
+      (let* ((sp (cse-speech-sockets raw-text))
+             (text (nth 0 sp))
+             (sockets (nth 1 sp)))
+        (if (and (= (string-byte-length text) 0) (not sockets))
+            #t
+            (let* ((duration (cse-estimate-speech-seconds text sockets))
+                   (start cse-time)
+                   (slot (- (mod (cse-speaker-sum speaker 0) 5) 2))
+                   (u (clamp (+ 0.5 (* slot 0.055)) 0.25 0.75))
+                   (v 0.26)
+                   (tail 0.44)
+                   (bu u)
+                   (bv 0.40)
+                   (event
+                     (if sockets
+                         (let ((sockets-out
+                                 (letrec
+                                   ((loop (lambda (rest acc)
+                                            (if (null? rest) (reverse acc)
+                                                (let ((s (car rest)))
+                                                  (loop (cdr rest)
+                                                    (cons (list (nth 0 s) (nth 1 s)
+                                                                (cse-clean-num
+                                                                  (nth 2 s) 3))
+                                                          acc)))))))
+                                   (loop sockets nil))))
+                           (list (cse-clean-num start 4)
+                                 (cse-clean-num duration 4)
+                                 speaker text
+                                 (cse-clean-num u 3)
+                                 (cse-clean-num v 3)
+                                 (cse-clean-num tail 3)
+                                 (cse-clean-num bu 3)
+                                 (cse-clean-num bv 3)
+                                 sockets-out))
+                         (list (cse-clean-num start 4)
+                               (cse-clean-num duration 4)
+                               speaker text
+                               (cse-clean-num u 3)
+                               (cse-clean-num v 3)
+                               (cse-clean-num tail 3)))))
+              (set! cse-speech (append cse-speech (list event)))
+              (set! cse-time (+ start duration 0.12)))))))
+
+
+(define (cse-process-method event blocking)
+  (let ((method (cse-field event "method"))
+        (obj (cse-field event "obj")))
+    (cond
+      ((equal? method "fade_bg")
+       (let ((seconds (cse-field event "seconds")))
+         (if (and (number? seconds) (> seconds 0) blocking)
+             (set! cse-time (+ cse-time seconds))
+             #t)))
+      ((equal? method "set_visible")
+       (let ((visible (cse-field event "visible")))
+         (if (or (eq? visible #t) (eq? visible #f))
+             (let ((path (cse-resolve-thing obj)))
+               (if path
+                   (begin
+                     (cse-set-visible obj visible)
+                     (let ((prefix (string-append path "/")))
+                       (letrec
+                         ((loop (lambda (rest)
+                                  (if (null? rest) #t
+                                      (let ((p (car (car rest))))
+                                        (if (cse-prefix? p prefix)
+                                            (cse-set-visible p visible)
+                                            #t)
+                                        (loop (cdr rest)))))))
+                         (loop cse-node-by-path)))))
+                 #t)
+             #t)))
+      (else #t))))
+
+(define (cse-process-function event label-name blocking)
+  (let ((func (cse-field event "func")))
+    (cond
+      ((equal? func "wait")
+       (let ((seconds (cse-field event "seconds")))
+         (if (and (number? seconds) (> seconds 0) blocking)
+             (set! cse-time (+ cse-time seconds))
+             #t)))
+      ((equal? func "play_anim")
+       (let ((clip (cse-field event "clip")))
+         (if (cse-nonempty-string? clip)
+             (let ((length (cse-place-clip clip label-name nil blocking nil)))
+               (if blocking (set! cse-time (+ cse-time length)) #t))
+             #t)))
+      ((or (equal? func "switch_cam") (equal? func "switch_cam_name"))
+       (cse-switch-camera (cse-field event "cam")))
+      ((equal? func "move_to_name")
+       (cse-move-to-named (cse-field event "target") (cse-field event "place")
+         (cse-field event "seconds") blocking))
+      ((equal? func "walk_chara_name")
+       (cse-walk-chara-named (cse-field event "target") (cse-field event "place")
+         (cse-field event "speed") blocking))
+      ((equal? func "turn_to_name")
+       (cse-turn-to-named (cse-field event "target") (cse-field event "rotation")
+         (cse-field event "seconds") blocking))
+      ((equal? func "set_cam_fov_name")
+       (cse-set-fov-named (cse-field event "target") (cse-field event "fov")
+         (cse-field event "seconds") blocking))
+      ((equal? func "tp_chara_name")
+       (cse-teleport-named (cse-field event "target") (cse-field event "place")))
+      ((equal? func "play_chara_anim")
+       (cse-play-chara-anim (cse-field event "target") (cse-field event "clip")))
+      ((or (equal? func "set_visible_chara") (equal? func "set_c_visible")
+           (equal? func "set_c_visible_name"))
+       (cse-set-visible (cse-field event "target") (cse-field event "visible")))
+      ((equal? func "activate_cam")
+       (if (eq? (cse-field event "enabled") #t)
+           (cse-switch-camera (cse-field event "target"))
+           #t))
+      (else #t))))
+
+(define (cse-process-do event label-name)
+  (let ((method (cse-field event "method"))
+        (blocking (not (eq? (cse-field event "bang") #t))))
+    (if (cse-nonempty-string? method)
+        (cse-process-method event blocking)
+        (cse-process-function event label-name blocking))))
+; --------------------------------------------------------------- label flow
+
+(define (cse-label-by-name labels name)
+  (letrec
+    ((scan (lambda (rest)
+             (if (null? rest) nil
+                 (if (equal? (nth 0 (car rest)) name) (car rest)
+                     (scan (cdr rest)))))))
+    (scan labels)))
+
+(define (cse-label-next-jump label by-name seen)
+  (letrec
+    ((scan (lambda (rest)
+             (if (null? rest) nil
+                 (let ((ev (car rest)))
+                   (if (equal? (cse-field ev "type") "jump")
+                       (let ((tgt (cse-field ev "target")))
+                         (if (and (cse-label-by-name by-name tgt)
+                                  (not (member tgt seen)))
+                             tgt
+                             (scan (cdr rest))))
+                       (scan (cdr rest))))))))
+    (scan (nth 1 label) nil)))
+
+(define (cse-label-chain labels start-label)
+  (let* ((by-name labels)
+         (first-name (if (null? labels) nil (nth 0 (car labels))))
+         (cur (if (and (cse-nonempty-string? start-label)
+                       (cse-label-by-name labels start-label))
+                  start-label
+                  first-name)))
+    (letrec
+      ((loop (lambda (cur-name seen ordered reached)
+               (if (or (not (cse-nonempty-string? cur-name))
+                       (member cur-name seen))
+                   (let ((rest (letrec
+                                 ((append-unseen
+                                    (lambda (rest acc)
+                                      (if (null? rest) (reverse acc)
+                                          (let ((label (car rest)))
+                                            (append-unseen (cdr rest)
+                                              (if (member (nth 0 label) seen)
+                                                  acc
+                                                  (cons label acc))))))))
+                                 (append-unseen labels nil))))
+                     (list (append (reverse ordered) rest) reached))
+                   (let ((label (cse-label-by-name labels cur-name)))
+                     (if (not label)
+                         (list (reverse ordered) reached)
+                         (let ((next (cse-label-next-jump label by-name seen)))
+                           (loop next
+                                 (cons cur-name seen)
+                                 (cons label ordered)
+                                 (if next (cons next reached) reached)))))))))
+      (loop cur nil nil nil))))
+
+(define (cse-process-label-events events label-name)
+  (if (null? events)
+      #t
+      (let ((event (car events)))
+        (let ((etype (cse-field event "type")))
+          (cond
+            ((equal? etype "say")
+             (cse-add-speech (cse-field event "speaker") (cse-field event "text")))
+            ((equal? etype "do")
+             (cse-process-do event label-name))
+            (else #t)))
+        (cse-process-label-events (cdr events) label-name))))
+
+(define (cse-process-labels labels start-label include-unreferenced)
+  (let* ((chain (cse-label-chain labels start-label))
+         (ordered (nth 0 chain))
+         (reached (nth 1 chain)))
+    (letrec
+      ((loop (lambda (rest first)
+               (if (null? rest)
+                   #t
+                   (let ((label (car rest)))
+                     (if (and (not first)
+                              (not (member (nth 0 label) reached)))
+                         (set! cse-time (+ cse-time 0.4))
+                         #t)
+                     (set! cse-current-label (nth 0 label))
+                     (cse-process-label-events (nth 1 label) (nth 0 label))
+                     (loop (cdr rest) #f))))))
+      (loop ordered #t))
+    (if include-unreferenced
+        (letrec
+          ((remaining (lambda (rest)
+                        (if (null? rest) nil
+                            (if (or (equal? (car rest) "RESET")
+                                    (member (car rest) cse-used-clips))
+                                (remaining (cdr rest))
+                                (append (list (car rest)) (remaining (cdr rest)))))))
+           (cloop (lambda (clips)
+                    (if (null? clips) #t
+                        (begin
+                          (set! cse-time (+ cse-time 0.35))
+                          (set! cse-current-label "clips")
+                          (let ((length (cse-place-clip (car clips) "clips" "clip" #t nil)))
+                            (set! cse-time (+ cse-time length)))
+                          (cloop (cdr clips)))))))
+          (cloop (remaining cse-animation-order)))
+        #t)))
+
+(define (cse-root-start-label)
+  (if cse-root-node
+      (let ((label (cse-node-prop cse-root-node "label")))
+        (if (and (string? label) (cse-nonempty-string? (cse-trim label)))
+            (cse-trim label)
+            "start"))
+      "start"))
+
+(define (cse-find-dialogue-path override)
+  (if (cse-nonempty-string? override)
+      override
+      (if cse-root-node
+          (let* ((res (cse-ext-path-prop cse-root-node "starting_scene"))
+                 (path (cse-res-path res)))
+            (if (cse-file? path) path nil))
+          nil)))
+
+; ----------------------------------------------------------- actor tracks
+
+(define (cse-actor-visible-at actor-path t)
+  (letrec
+    ((loop (lambda (paths)
+             (if (null? paths)
+                 #t
+                 (let ((value (cse-value-at (car paths) "vis" t)))
+                   (if value
+                       (loop (cdr paths))
+                       #f))))))
+    (loop (cons actor-path (cse-ancestors actor-path)))))
+
+(define (cse-anim-event-newer? a b)
+  (let ((at (nth 0 a)) (bt (nth 0 b))
+        (as (nth 1 a)) (bs (nth 1 b)))
+    (or (< at bt) (and (= at bt) (< as bs)))))
+
+(define (cse-sort-anim-events events)
+  (letrec
+    ((ins (lambda (a sorted)
+            (cond
+              ((null? sorted) (list a))
+              ((cse-anim-event-newer? a (car sorted)) (cons a sorted))
+              (else (cons (car sorted) (ins a (cdr sorted)))))))
+     (loop (lambda (rest sorted)
+             (if (null? rest) sorted
+                 (loop (cdr rest) (ins (car rest) sorted))))))
+    (loop events nil)))
+
+(define (cse-sort-numbers items)
+  (letrec
+    ((ins (lambda (a sorted)
+            (cond
+              ((null? sorted) (list a))
+              ((<= a (car sorted)) (cons a sorted))
+              (else (cons (car sorted) (ins a (cdr sorted)))))))
+     (loop (lambda (rest sorted)
+             (if (null? rest) sorted
+                 (loop (cdr rest) (ins (car rest) sorted))))))
+    (loop items nil)))
+
+(define (cse-dedup-numbers items)
+  (letrec
+    ((loop (lambda (rest acc)
+             (if (null? rest)
+                 (reverse acc)
+                 (if (and (pair? acc)
+                          (< (abs (- (car acc) (car rest))) 0.0000001))
+                     (loop (cdr rest) acc)
+                     (loop (cdr rest) (cons (car rest) acc)))))))
+    (loop items nil)))
+
+(define (cse-add-time times value)
+  (if (member value times) times (cons value times)))
+
+(define (cse-add-boundary-times times values)
+  (if (null? values)
+      times
+      (cse-add-boundary-times (cse-add-time times (car values)) (cdr values))))
+
+(define (cse-segment-times-for-actor seg times vis-times)
+  (let ((channel (cse-seg-get seg "channel"))
+        (kind (cse-seg-get seg "kind"))
+        (start (cse-seg-get seg "start")))
+    (cond
+      ((equal? channel "vis")
+       (cond
+         ((equal? kind "anim")
+          (let* ((kts (cse-seg-get seg "key_times"))
+                 (vt (letrec
+                       ((loop (lambda (rest acc)
+                                (if (null? rest) acc
+                                    (loop (cdr rest)
+                                      (cse-add-time acc
+                                        (cse-clean-num (+ start (car rest)) 4)))))))
+                       (loop kts vis-times))))
+            (set! times times)
+            (list (cse-add-time vt (cse-clean-num start 4)) #t)))
+         ((equal? kind "tween")
+          (list (cse-add-time
+                  (cse-add-time vis-times (cse-clean-num start 4))
+                  (cse-clean-num (+ start (cse-seg-get seg "duration")) 4))
+                #t))
+         (else (list (cse-add-time vis-times (cse-clean-num start 4)) #t))))
+      ((or (equal? channel "pos") (equal? channel "rot"))
+       (cond
+         ((equal? kind "anim")
+          (let* ((kts (cse-seg-get seg "key_times"))
+                 (t2 (letrec
+                       ((loop (lambda (rest acc)
+                                (if (null? rest) acc
+                                    (loop (cdr rest)
+                                      (cse-add-time acc
+                                        (cse-clean-num (+ start (car rest)) 4)))))))
+                       (loop kts times))))
+            (list (cse-add-time t2 (cse-clean-num start 4)) #f)))
+         ((equal? kind "tween")
+          (list (cse-add-time
+                  (cse-add-time times (cse-clean-num start 4))
+                  (cse-clean-num (+ start (cse-seg-get seg "duration")) 4))
+                #f))
+         (else (list (cse-add-time times (cse-clean-num start 4)) #f))))
+      (else (list times #f)))))
+
+(define (cse-actor-key-string-less? a b)
+  (let ((na (string-byte-length a)) (nb (string-byte-length b)))
+    (letrec
+      ((loop (lambda (i)
+               (cond
+                 ((and (>= i na) (>= i nb)) #f)
+                 ((>= i na) #t)
+                 ((>= i nb) #f)
+                 (else
+                  (let ((ca (string-byte-code a i)) (cb (string-byte-code b i)))
+                    (if (= ca cb) (loop (+ i 1)) (< ca cb))))))))
+      (loop 0))))
+
+(define (cse-actor-row-less? a b)
+  (let ((ta (nth 1 a)) (tb (nth 1 b)))
+    (if (= ta tb)
+        (cse-actor-key-string-less? (nth 0 a) (nth 0 b))
+        (< ta tb))))
+
+(define (cse-sort-actor-rows rows)
+  (letrec
+    ((ins (lambda (a sorted)
+            (cond
+              ((null? sorted) (list a))
+              ((cse-actor-row-less? a (car sorted)) (cons a sorted))
+              (else (cons (car sorted) (ins a (cdr sorted)))))))
+     (loop (lambda (rest sorted)
+             (if (null? rest) sorted
+                 (loop (cdr rest) (ins (car rest) sorted))))))
+    (loop rows nil)))
+
+(define (cse-build-actor-keys-for actor-entry)
+  (let* ((actor-path (car actor-entry))
+         (aid (cdr actor-entry))
+         (related (cons actor-path (cse-ancestors actor-path)))
+         (times nil)
+         (vis-times nil)
+         (has-vis-segments #f))
+    (letrec
+      ((seg-loop (lambda (rest)
+                   (if (null? rest)
+                       #t
+                       (let ((seg (car rest)))
+                         (if (not (member (cse-seg-get seg "path") related))
+                             (seg-loop (cdr rest))
+                             (let ((result
+                                     (cse-segment-times-for-actor seg times vis-times)))
+                               (set! times (nth 0 result))
+                               (set! vis-times (nth 1 result))
+                               (if (equal? (cse-seg-get seg "channel") "vis")
+                                   (set! has-vis-segments #t)
+                                   #t)
+                               (seg-loop (cdr rest)))))))))
+      (seg-loop cse-segments))
+    (let* ((initial-visible (cse-actor-visible-at actor-path 0.0))
+           (has-visibility (or has-vis-segments (not initial-visible))))
+      (if has-visibility
+          (begin
+            (set! times (append times vis-times))
+            (if (not initial-visible)
+                (set! times (cse-add-time times 0.0))
+                #t))
+          #t)
+      (let ((anim-events
+              (letrec
+                ((loop (lambda (rest acc)
+                         (if (null? rest) (reverse acc)
+                             (let ((ev (car rest)))
+                               (if (equal? (nth 2 ev) aid)
+                                   (loop (cdr rest)
+                                     (cons (list (nth 0 ev) (nth 1 ev)
+                                                 (nth 3 ev)) acc))
+                                   (loop (cdr rest) acc)))))))
+                (cse-sort-anim-events
+                  (loop cse-actor-anim-events nil)))))
+        (letrec
+          ((ev-loop (lambda (rest)
+                      (if (null? rest) #t
+                          (begin
+                            (set! times
+                              (cse-add-time times
+                                (cse-clean-num (nth 0 (car rest)) 4)))
+                            (ev-loop (cdr rest)))))))
+          (ev-loop anim-events))
+        (if (null? times)
+            nil
+            (let* ((base-times
+                     (cse-dedup-numbers
+                       (cse-sort-numbers times)))
+                   (expanded base-times))
+              (letrec
+                ((expand-loop (lambda (rest)
+                                (if (null? rest)
+                                    #t
+                                    (let ((tv (car rest)))
+                                      (if (<= tv 0.002)
+                                          (expand-loop (cdr rest))
+                                          (let* ((hold-t
+                                                   (max 0.0
+                                                     (cse-clean-num (- tv 0.001) 4))))
+                                            (if (>= hold-t (- tv 0.0001))
+                                                (expand-loop (cdr rest))
+                                                (let* ((w-before
+                                                         (cse-world-matrix-at
+                                                           actor-path hold-t))
+                                                       (w-at
+                                                         (cse-world-matrix-at
+                                                           actor-path tv))
+                                                       (moved
+                                                         (max
+                                                           (abs (- (nth 9 w-before)
+                                                                   (nth 9 w-at)))
+                                                           (max
+                                                             (abs (- (nth 10 w-before)
+                                                                     (nth 10 w-at)))
+                                                             (abs (- (nth 11 w-before)
+                                                                     (nth 11 w-at))))))
+                                                       (yaw-before
+                                                         (cse-deg
+                                                           (cse-yaw-from-matrix w-before)))
+                                                       (yaw-at
+                                                         (cse-deg
+                                                           (cse-yaw-from-matrix w-at)))
+                                                       (yaw-delta
+                                                         (abs (- (mod (+ (- yaw-at
+                                                                           yaw-before)
+                                                                         180.0)
+                                                                       360.0)
+                                                                   180.0))))
+                                                  (if (or (> moved 0.01)
+                                                          (> yaw-delta 0.05))
+                                                      (set! expanded
+                                                        (cse-add-time expanded hold-t))
+                                                      #t)
+                                                  (expand-loop (cdr rest)))))))))))
+                (expand-loop base-times))
+              (let* ((times-sorted
+                       (cse-dedup-numbers
+                         (cse-sort-numbers expanded)))
+                     (base-world
+                       (let ((entry (assoc actor-path cse-base-poses)))
+                         (if entry (cdr entry) cse-identity)))
+                     (base-world (if base-world base-world cse-identity))
+                     (keys nil))
+                (letrec
+                  ((key-loop (lambda (rest prev-yaw)
+                               (if (null? rest)
+                                   keys
+                                   (let* ((time-value (car rest))
+                                          (t (max 0.0 time-value))
+                                          (world (cse-world-matrix-at actor-path t))
+                                          (x (nth 9 world)) (y (nth 10 world))
+                                          (z (nth 11 world))
+                                          (yaw-raw (cse-deg
+                                                     (cse-yaw-from-matrix world)))
+                                          (diff (- (mod (+ (- yaw-raw prev-yaw)
+                                                            180.0)
+                                                        360.0)
+                                                   180.0))
+                                          (yaw (+ prev-yaw diff))
+                                          (latest-clip
+                                            (letrec
+                                              ((evs (lambda (evrest acc)
+                                                      (if (null? evrest) acc
+                                                          (let ((ev (car evrest)))
+                                                            (if (<= (nth 0 ev)
+                                                                    (+ t 0.000001))
+                                                                (evs (cdr evrest)
+                                                                     (nth 2 ev))
+                                                                acc))))))
+                                              (evs anim-events nil)))
+                                          (row
+                                            (if has-visibility
+                                                (list aid (cse-clean-num t 4)
+                                                      (cse-clean-num x 5)
+                                                      (cse-clean-num y 5)
+                                                      (cse-clean-num z 5)
+                                                      (cse-clean-num yaw 3)
+                                                      (if latest-clip
+                                                          latest-clip "none")
+                                                      (cse-actor-visible-at actor-path t))
+                                                (if latest-clip
+                                                    (list aid (cse-clean-num t 4)
+                                                          (cse-clean-num x 5)
+                                                          (cse-clean-num y 5)
+                                                          (cse-clean-num z 5)
+                                                          (cse-clean-num yaw 3)
+                                                          latest-clip)
+                                                    (list aid (cse-clean-num t 4)
+                                                          (cse-clean-num x 5)
+                                                          (cse-clean-num y 5)
+                                                          (cse-clean-num z 5)
+                                                          (cse-clean-num yaw 3))))))
+                                     (set! keys (append keys (list row)))
+                                     (key-loop (cdr rest) yaw))))))
+                  (key-loop times-sorted
+                    (cse-deg (cse-yaw-from-matrix base-world)))))))))))
+
+(define (cse-build-actor-keys)
+  (letrec
+    ((one-loop (lambda (rest acc)
+                 (if (null? rest)
+                     acc
+                     (let ((rows (cse-build-actor-keys-for (car rest))))
+                       (one-loop (cdr rest)
+                         (if rows (append acc rows) acc))))))
+     (dedup-loop (lambda (rest map)
+                   (if (null? rest)
+                       map
+                       (let* ((row (car rest))
+                              (key (list (nth 0 row)
+                                         (cse-clean-num (nth 1 row) 4))))
+                         (dedup-loop (cdr rest)
+                           (cse-alist-put map key row))))))
+     (values (lambda (map)
+               (if (null? map) nil
+                   (cons (nth 1 (car map)) (values (cdr map)))))))
+    (let* ((rows (one-loop cse-actor-id-by-path nil))
+           (map (dedup-loop rows nil)))
+      (cse-sort-actor-rows (values map)))))
+
+; ----------------------------------------------------------- camera finalize
+
+(define (cse-switch-less? a b)
+  (let ((at (cse-field a "time")) (bt (cse-field b "time"))
+        (as (cse-field a "seq")) (bs (cse-field b "seq")))
+    (or (< at bt) (and (= at bt) (< as bs)))))
+
+(define (cse-sort-switches switches)
+  (letrec
+    ((ins (lambda (a sorted)
+            (cond
+              ((null? sorted) (list a))
+              ((cse-switch-less? a (car sorted)) (cons a sorted))
+              (else (cons (car sorted) (ins a (cdr sorted)))))))
+     (loop (lambda (rest sorted)
+             (if (null? rest) sorted
+                 (loop (cdr rest) (ins (car rest) sorted))))))
+    (loop switches nil)))
+
+(define (cse-collapse-switches sorted)
+  (letrec
+    ((loop (lambda (rest acc)
+             (if (null? rest)
+                 (reverse acc)
+                 (let ((sw (car rest)))
+                   (if (and (pair? acc)
+                            (< (abs (- (cse-field (car acc) "time")
+                                       (cse-field sw "time"))) 0.0001))
+                       (loop (cdr rest) (cons sw (cdr acc)))
+                       (loop (cdr rest) (cons sw acc))))))))
+    (loop sorted nil)))
+
+(define (cse-segment-boundary-times seg t0 t1)
+  (let ((kind (cse-seg-get seg "kind"))
+        (start (cse-seg-get seg "start"))
+        (out nil))
+    (cond
+      ((equal? kind "anim")
+       (let ((kts (cse-seg-get seg "key_times")))
+         (letrec
+           ((loop (lambda (rest)
+                    (if (null? rest) #t
+                        (let ((when (+ start (car rest))))
+                          (if (and (> when (+ t0 0.000001))
+                                   (< when (- t1 0.000001)))
+                              (set! out (cons when out)) #t)
+                          (loop (cdr rest)))))))
+           (loop kts)))
+       (let ((end (+ start (cse-seg-get seg "duration"))))
+         (if (and (> end (+ t0 0.000001)) (< end (- t1 0.000001)))
+             (set! out (cons end out)) #t))
+       out)
+      ((equal? kind "tween")
+       (let ((end (+ start (cse-seg-get seg "duration"))))
+         (if (and (> start (+ t0 0.000001)) (< start (- t1 0.000001)))
+             (set! out (cons start out)) #t)
+         (if (and (> end (+ t0 0.000001)) (< end (- t1 0.000001)))
+             (set! out (cons end out)) #t)
+         out))
+      (else
+       (if (and (> start (+ t0 0.000001)) (< start (- t1 0.000001)))
+           (cons start out) out)))))
+
+(define (cse-shot-label-for t)
+  (let* ((sorted
+           (letrec
+             ((less? (lambda (a b)
+                       (let ((at (nth 0 a)) (bt (nth 0 b))
+                             (as (nth 1 a)) (bs (nth 1 b)))
+                         (or (< at bt) (and (= at bt) (< as bs))))))
+              (ins (lambda (a sorted)
+                     (cond ((null? sorted) (list a))
+                           ((less? a (car sorted)) (cons a sorted))
+                           (else (cons (car sorted) (ins a (cdr sorted)))))))
+              (loop (lambda (rest sorted)
+                      (if (null? rest) sorted
+                          (loop (cdr rest) (ins (car rest) sorted))))))
+             (loop cse-camera-label-events nil))))
+    (letrec
+      ((scan (lambda (rest chosen)
+               (if (null? rest)
+                   chosen
+                   (let ((ev (car rest)))
+                     (if (<= (nth 0 ev) (+ t 0.000001))
+                         (scan (cdr rest) (nth 2 ev))
+                         chosen))))))
+      (scan sorted nil))))
+
+(define cse-final-shots nil)
+
+(define (cse-append-shot start duration state tween ease name)
+  (set! cse-final-shots
+    (append cse-final-shots
+      (list (list (list "start" start)
+                  (list "duration" duration)
+                  (list "state" state)
+                  (list "tween" tween)
+                  (list "ease" ease)
+                  (list "name" name))))))
+
+(define (cse-ease-sample-error samples s0 s1 ease)
+  (letrec
+    ((loop (lambda (rest err)
+             (if (null? rest)
+                 err
+                 (let* ((u (nth 0 (car rest)))
+                        (sample (nth 1 (car rest)))
+                        (pred (cse-interpolate-camera-state s0 s1 ease u))
+                        (d (cse-camera-state-distance pred sample)))
+                   (loop (cdr rest) (max err d)))))))
+    (loop samples 0.0)))
+
+(define (cse-best-ease samples s0 s1)
+  (letrec
+    ((loop (lambda (eases best-ease best-err)
+             (if (null? eases)
+                 (list best-ease best-err)
+                 (let ((err (cse-ease-sample-error samples s0 s1 (car eases))))
+                   (if (or (not best-err) (< err best-err))
+                       (loop (cdr eases) (car eases) err)
+                       (loop (cdr eases) best-ease best-err)))))))
+    (loop (list "linear" "in" "out" "smooth") "linear" nil)))
+
+(define (cse-emit-interval cam a b depth)
+  (let* ((s0 (cse-camera-state-at cam a))
+         (s1 (cse-camera-state-at cam b))
+         (dt (- b a)))
+    (if (<= dt 0.00001)
+        #t
+        (let ((base-label (let ((l (cse-shot-label-for a))) (if l l cam))))
+          (if (cse-camera-states-close s0 s1 0.0001)
+              (cse-append-shot a dt s0 nil nil base-label)
+              (let* ((mid (/ (+ a b) 2.0))
+                     (sm (cse-camera-state-at cam mid))
+                     (late (cse-camera-state-at cam (+ a (* 0.97 dt)))))
+                (if (and (cse-camera-states-close s0 sm 0.0002)
+                         (cse-camera-states-close s0 late 0.002))
+                    (cse-append-shot a dt s0 nil nil base-label)
+                    (let* ((samples
+                             (list
+                               (list 0.25 (cse-camera-state-at cam (+ a (* 0.25 dt))))
+                               (list 0.5 (cse-camera-state-at cam (+ a (* 0.5 dt))))
+                               (list 0.75 (cse-camera-state-at cam (+ a (* 0.75 dt))))))
+                           (best (cse-best-ease samples s0 s1))
+                           (best-ease (nth 0 best))
+                           (best-err (nth 1 best)))
+                      (if (and best-err (> best-err 0.06) (< depth 4))
+                          (begin
+                            (cse-emit-interval cam a mid (+ depth 1))
+                            (cse-emit-interval cam mid b (+ depth 1)))
+                          (let* ((s1-tween
+                                   (cse-list-replace s1 0
+                                     (cse-nearest-angle (cse-cs-yaw s1)
+                                                        (cse-cs-yaw s0)))))
+                            (cse-append-shot a dt s0 s1-tween
+                              best-ease base-label)))))))))))
+(define (cse-shot-name-update shots label-counts)
+  (if (null? shots)
+      (list nil label-counts)
+      (let* ((shot (car shots))
+             (base (cse-field shot "name"))
+             (entry (assoc base label-counts))
+             (count (if entry (nth 1 entry) 0))
+             (new-counts (if entry
+                             (cse-alist-put label-counts base (+ count 1))
+                             (append label-counts (list (list base 1)))))
+             (name (if (> count 0)
+                       (string-append base "#" (write-to-string count))
+                       base))
+             (shot2 (cse-alist-put shot "name" name))
+             (rest (cse-shot-name-update (cdr shots) new-counts)))
+        (list (cons shot2 (nth 0 rest)) (nth 1 rest)))))
+
+(define (cse-switch-bounds cam t-start t-end)
+  (let ((bounds (list t-start t-end)))
+    (letrec
+      ((seg-loop (lambda (segs)
+                   (if (null? segs)
+                       bounds
+                       (let ((seg (car segs)))
+                         (if (not (cse-camera-affected-by
+                                    cam (cse-seg-get seg "path")))
+                             (seg-loop (cdr segs))
+                             (let ((seg-start (cse-seg-get seg "start"))
+                                   (seg-end (let ((e (cse-seg-get seg "end")))
+                                              (if (number? e) e
+                                                  (cse-seg-get seg "start")))))
+                               (if (or (< seg-end (- t-start 0.000001))
+                                       (> seg-start (+ t-end 0.000001)))
+                                   (seg-loop (cdr segs))
+                                   (begin
+                                     (set! bounds
+                                       (append bounds
+                                         (cse-segment-boundary-times
+                                           seg t-start t-end)))
+                                     (seg-loop (cdr segs)))))))))))
+      (seg-loop cse-segments))))
+
+(define (cse-process-switch sw rest-switches duration)
+  (let* ((t-start (cse-field sw "time"))
+         (t-end (if (null? rest-switches)
+                    duration
+                    (cse-field (car rest-switches) "time")))
+         (cam (cse-field sw "cam")))
+    (if (or (not cam) (<= (- t-end t-start) 0.00001))
+        #t
+        (let* ((bounds (cse-switch-bounds cam t-start t-end))
+               (times (cse-dedup-numbers (cse-sort-numbers bounds))))
+          (letrec
+            ((interval-loop (lambda (ts)
+                              (if (or (null? ts) (null? (cdr ts)))
+                                  #t
+                                  (begin
+                                    (cse-emit-interval cam
+                                      (car ts) (car (cdr ts)) 0)
+                                    (interval-loop (cdr ts)))))))
+            (interval-loop times))))))
+
+(define (cse-finalize-camera timeline-end)
+  (let* ((switches0 (cse-collapse-switches (cse-sort-switches cse-switches)))
+         (duration (max 0.5 (+ timeline-end 0.25))))
+    (let* ((switches
+             (if (null? switches0)
+                 (let ((cam (cse-default-camera-path)))
+                   (list (list (list "time" 0.0)
+                               (list "cam" cam)
+                               (list "name" cam)
+                               (list "seq" -1))))
+                 switches0))
+           (switches
+             (if (> (cse-field (car switches) "time") 0.001)
+                 (let* ((first (car switches))
+                        (cam (let ((c (cse-field first "cam")))
+                               (if c c (cse-default-camera-path))))
+                        (name (string-append "scene:" (cse-stringify cam))))
+                   (cons (list (list "time" 0.0)
+                               (list "cam" cam)
+                               (list "name" name)
+                               (list "seq" -1))
+                         switches))
+                 switches)))
+      (set! cse-final-shots nil)
+      (letrec
+        ((switch-loop (lambda (rest)
+                        (if (null? rest)
+                            #t
+                            (begin
+                              (cse-process-switch (car rest) (cdr rest) duration)
+                              (switch-loop (cdr rest)))))))
+        (switch-loop switches))
+      (let* ((named (cse-shot-name-update cse-final-shots nil)))
+        (nth 0 named)))))
+(define (cse-timeline-end)
+  (let ((end cse-time))
+    (letrec
+      ((speech-loop (lambda (rest)
+                      (if (null? rest) #t
+                          (begin
+                            (set! end (max end (+ (nth 0 (car rest))
+                                                  (nth 1 (car rest)))))
+                            (speech-loop (cdr rest))))))
+       (seg-loop (lambda (rest)
+                   (if (null? rest) #t
+                       (let ((seg (car rest)))
+                         (set! end (max end
+                           (+ (cse-seg-get seg "start")
+                              (let ((d (cse-seg-get seg "duration")))
+                                (if (number? d) d 0.0)))))
+                         (seg-loop (cdr rest))))))
+       (event-loop (lambda (rest)
+                     (if (null? rest) #t
+                         (begin
+                           (set! end (max end (nth 0 (car rest))))
+                           (event-loop (cdr rest))))))
+       (switch-loop (lambda (rest)
+                      (if (null? rest) #t
+                          (begin
+                            (set! end (max end (cse-field (car rest) "time")))
+                            (switch-loop (cdr rest)))))))
+      (speech-loop cse-speech)
+      (seg-loop cse-segments)
+      (event-loop cse-actor-anim-events)
+      (switch-loop cse-switches)
+      end)))
+
+(define (cse-sort-speech speech)
+  (letrec
+    ((loop (lambda (rest sorted)
+             (if (null? rest) sorted
+                 (let ((ev (car rest)))
+                   (letrec
+                     ((ins (lambda (items)
+                             (cond
+                               ((null? items) (list ev))
+                               ((<= (nth 0 ev) (nth 0 (car items)))
+                                (cons ev items))
+                               (else (cons (car items) (ins (cdr items))))))))
+                     (loop (cdr rest) (ins sorted))))))))
+    (loop speech nil)))
+
+(define (cse-finalize include-unreferenced)
+  (let* ((base-end (cse-timeline-end))
+         (camera-shots (cse-finalize-camera base-end))
+         (actor-keys (cse-build-actor-keys))
+         (timeline-end
+           (letrec
+             ((loop (lambda (rest end)
+                      (if (null? rest) end
+                          (let ((shot (car rest)))
+                            (loop (cdr rest)
+                              (max end (+ (cse-field shot "start")
+                                          (cse-field shot "duration")))))))))
+             (loop camera-shots base-end)))
+         (duration (max 0.5 timeline-end)))
+    (letrec
+      ((shots-loop (lambda (rest acc)
+                     (if (null? rest)
+                         (reverse acc)
+                         (let* ((shot (car rest))
+                                (state (cse-field shot "state"))
+                                (tween-state (cse-field shot "tween"))
+                                (name (cse-field shot "name"))
+                                (name (if (> (string-byte-length name) 120)
+                                          (string-byte-slice name
+                                            (- (string-byte-length name) 120)
+                                            (string-byte-length name))
+                                          name))
+                                (row
+                                  (list
+                                    (cse-clean-num (cse-field shot "start") 4)
+                                    (cse-clean-num (max 0.02 (cse-field shot "duration")) 4)
+                                    name
+                                    (cse-clean-num (cse-cs-yaw state) 5)
+                                    (cse-clean-num (cse-cs-pitch state) 5)
+                                    (cse-clean-num (max 0.05 (cse-cs-distance state)) 4)
+                                    (cse-clean-num (cse-cs-tx state) 4)
+                                    (cse-clean-num (cse-cs-ty state) 4)
+                                    (cse-clean-num (cse-cs-tz state) 4)
+                                    (cse-clean-num (clamp (cse-cs-fov state) 10.0 160.0) 4)
+                                    0.0 nil))
+                                (row
+                                  (if tween-state
+                                      (append row
+                                        (list
+                                          (list "tween"
+                                            (cse-clean-num (cse-cs-yaw tween-state) 5)
+                                            (cse-clean-num (cse-cs-pitch tween-state) 5)
+                                            (cse-clean-num (max 0.05 (cse-cs-distance tween-state)) 4)
+                                            (cse-clean-num (cse-cs-tx tween-state) 4)
+                                            (cse-clean-num (cse-cs-ty tween-state) 4)
+                                            (cse-clean-num (cse-cs-tz tween-state) 4)
+                                            (cse-clean-num (clamp (cse-cs-fov tween-state) 10.0 160.0) 4)
+                                            (let ((e (cse-field shot "ease")))
+                                              (if e e "linear")))))
+                                      row)))
+                           (shots-loop (cdr rest) (cons row acc)))))))
+      (list (shots-loop camera-shots nil)
+            actor-keys
+            duration))))
+
+; ------------------------------------------------------------------ export
+
+(define (cse-line-eq-index text quote-code)
+  (let ((n (string-byte-length text)))
+    (letrec
+      ((loop (lambda (i)
+               (if (>= i n) -1
+                   (if (= (string-byte-code text i) quote-code) i
+                       (loop (+ i 1)))))))
+      (loop 0))))
+
+(define (cse-character-name-in-line line)
+  (let ((trimmed (cse-trim line)))
+    (if (not (cse-prefix? trimmed "character_name"))
+        nil
+        (let ((eqpos (cse-find-substring trimmed "=" 0)))
+          (if (< eqpos 0)
+              nil
+              (let* ((rest (cse-trim (string-byte-drop trimmed (+ eqpos 1))))
+                     (q1 (cse-find-substring rest "\"" 0)))
+                (if (< q1 0)
+                    nil
+                    (let ((q2 (cse-find-substring rest "\"" (+ q1 1))))
+                      (if (< q2 0)
+                          nil
+                          (string-byte-slice rest (+ q1 1) q2))))))))))
+
+(define (cse-character-names-in-text text names)
+  (letrec
+    ((loop (lambda (lines acc)
+             (if (null? lines)
+                 acc
+                 (let ((name (cse-character-name-in-line (car lines))))
+                   (if (and (cse-nonempty-string? name)
+                            (not (member name acc)))
+                       (loop (cdr lines) (append acc (list name)))
+                       (loop (cdr lines) acc)))))))
+    (loop (string-split-lines text) names)))
+
+(define (cse-character-names-for-actors)
+  (letrec
+    ((actor-loop (lambda (rest acc)
+                   (if (null? rest)
+                       acc
+                       (let* ((node (nth 1 (car rest)))
+                              (inst (cse-node-get node "instance"))
+                              (epath (if inst (cse-ext-path inst) ""))
+                              (full (cse-res-path epath)))
+                         (actor-loop (cdr rest)
+                           (if (cse-file? full)
+                               (let ((text (file-read full)))
+                                 (if (string? text)
+                                     (cse-character-names-in-text text acc)
+                                     acc))
+                               acc)))))))
+    (actor-loop cse-actor-nodes nil)))
+(define (cse-export-cutscene scene-path res-root output-path
+                            dialogue-override title include-unreferenced)
+  (set! cse-scene-path scene-path)
+  (set! cse-scene-res-root (if (string? res-root) res-root ""))
+  (let* ((data (tscn-convert-file scene-path scene-path)))
+    (cse-build-scene data)
+    (let ((dialogue-path (cse-find-dialogue-path dialogue-override)))
+      (if (or (not (cse-nonempty-string? dialogue-path))
+              (not (cse-file? dialogue-path)))
+          (error (string-append "no dialogue file found for " scene-path))
+          (let* ((known (cse-character-names-for-actors))
+                 (labels (cse-parse-dialogue dialogue-path known)))
+            (cse-reset-builder)
+            (cse-build-actors)
+            (cse-process-labels labels (cse-root-start-label)
+              include-unreferenced)
+            (let* ((final (cse-finalize include-unreferenced))
+                   (shots (nth 0 final))
+                   (actor-keys (nth 1 final))
+                   (duration (nth 2 final))
+                   (title
+                     (if (cse-nonempty-string? title)
+                         title
+                         (if cse-root-node
+                             (let ((name (cse-node-get cse-root-node "name")))
+                               (if (cse-nonempty-string? name) name
+                                   (cse-path-stem scene-path)))
+                             (cse-path-stem scene-path))))
+                   (out-data
+                     (list "bfe-cutscene-v1"
+                           title
+                           (cse-clean-num duration 3)
+                           cse-actors
+                           shots
+                           (cse-sort-speech cse-speech)
+                           actor-keys)))
+              (let ((parent (cse-path-dirname output-path)))
+                (if (and (cse-nonempty-string? parent)
+                         (not (equal? parent ".")))
+                    (tscn-mkdir-p parent)
+                    #t))
+              (file-write output-path (string-append (write-data out-data) "\n"))
+              (list (list "output" output-path)
+                    (list "dialogue" dialogue-path)
+                    (list "duration" duration)
+                    (list "actors" (length cse-actors))
+                    (list "shots" (length shots))
+                    (list "speech" (length cse-speech))
+                    (list "keys" (length actor-keys))
+                    (list "clips" (length cse-used-clips)))))))))

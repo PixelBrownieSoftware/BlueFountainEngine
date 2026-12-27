@@ -1,0 +1,2345 @@
+; BEAL headless native runtime bootstrap seed.
+;
+; Compiles with Red Stone Forge into a freestanding x86-64 Linux ELF and runs
+; beal/runtime/runtime.beal through the pure-BEAL evaluator/Regeneration Latch.
+; This is the first headless launch path that does not use the C interpreter.
+;
+; The host shims below are the BEAL-side boundary for platform/engine services
+; that will grow into the full runtime equivalents of anima/src/*.c. Starting
+; headless keeps the first seed small: project loading, global command state,
+; engine bootstrap, and one headless update tick.
+
+(load-file "compiler/bluestoneforge/reader.beal")
+(load-file "compiler/bluestoneforge/load.beal")
+(load-file "compiler/bluestoneforge/expand.beal")
+(load-file "compiler/bluestoneforge/eval.beal")
+(load-file "compiler/bluestoneforge/rvm_runtime.beal")
+(load-file "compiler/rvasm.beal")
+(load-file "compiler/beal_expr_compiler.beal")
+(load-file "beal/runtime/svg.beal")
+(load-file "beal/runtime/renderer3d_shapes.beal")
+(load-file "beal/runtime/export_native.beal")
+
+; --------------------------------------------------- native compiler support
+; BFE runtime currently evaluates bootstrap/projects through the BEAL
+; evaluator. The RVM compiler modules are kept in the tree for the next
+; compiled-world pass, but the runtime image does not embed rxc/rvasm yet.
+(set! bsfrg-eval-include-dispatch-bindings #t)
+; Long single-frame updates (large scene loads, data conversion, etc.) must be
+; able to collect temporary evaluator closures/pairs before the fixed 2 GiB
+; runtime heap fills up. GC safepoints are cheap at this interval.
+(set! bsfrg-eval-gc-safe-points #t)
+
+(define (value-location value) nil)
+(define (ceil value) (- 0 (floor (- 0 value))))
+
+(define (read-all text)
+  (let ((read (bsfrg-r-read-all-result text)))
+    (if (nth 0 read)
+        (map bsfrg->datum (nth 1 read))
+        (error (nth 1 read)))))
+
+(define (runtime-print-join values acc first)
+  (if (null? values)
+      acc
+      (let ((text (write-to-string (car values))))
+        (runtime-print-join (cdr values)
+          (if first text (string-append acc " " text))
+          #f))))
+
+(define (runtime-print-values values)
+  (host-stdout (runtime-print-join values "" #t))
+  nil)
+
+(define runtime-native-extra-host-bindings
+  (list 'draw-rect 'draw-line 'draw-texture 'draw-texture-region
+        'measure-text 'rvm-world-call
+        'gc-collect 'heap-live 'heap-used 'heap-allocated 'symbol-count
+        'simulation-time-us 'simulation-step-us 'engine-set-tick-rate
+        'engine-dispatch-input-event 'engine-dispatch-input-events
+        'engine-command-update 'engine-command-render
+        'engine-project-has-event-hooks?
+        'atan2
+        'bit-and
+        'bit-not
+        'bit-or
+        'bit-shl
+        'bit-shr
+        'bit-xor
+        'clipboard-get-text
+        'clipboard-set-text
+        'console-read-line
+        'console-write
+        'cos
+        'dir-list
+        'engine-run-project-test
+        'engine-user-config-path
+        'engine-world-project-entries
+        'engine-world-project-entries-in
+        'file-chmod
+        'file-delete
+        'file-directory?
+        'file-exists?
+        'file-mtime
+        'file-read
+        'file-read-lines
+        'file-write
+        'file-write-bytes
+        'floor
+        'gamepad-axis
+        'gamepad-axis-pressed?
+        'gamepad-axis-released?
+        'gamepad-button-held?
+        'gamepad-button-pressed?
+        'gamepad-button-released?
+        'gamepad-connected?
+        'gamepad-trigger-active?
+        'gamepad-trigger-value
+        'getenv
+        'input-events
+        'input-text
+        'input-text-mode
+        'key-held?
+        'key-pressed?
+        'key-released?
+        'key-repeated?
+        'load-file
+        'measure-text
+        'mkdir
+        'mouse-button-held?
+        'mouse-button-pressed?
+        'mouse-button-released?
+        'mouse-pos
+        'mouse-wheel-y
+        'mouse-x
+        'mouse-y
+        'pow
+        'project-file
+        'project-id
+        'read-data-file
+        'renderer3d-begin
+        'renderer3d-clear-fog
+        'renderer3d-clear-sky
+        'renderer3d-create-mesh
+        'renderer3d-draw-model
+        'renderer3d-draw-model-batch
+        'renderer3d-draw-model-batch-offset
+        'renderer3d-draw-model-textured
+        'renderer3d-draw-primitive
+        'renderer3d-draw-primitive-batch
+        'renderer3d-draw-primitive-batch-offset
+        'renderer3d-draw-primitive-textured
+        'renderer3d-draw-primitive-textured-batch
+        'renderer3d-draw-primitive-textured-batch-offset
+        'renderer3d-end
+        'renderer3d-free-model
+        'renderer3d-free-texture
+        'renderer3d-load-model
+        'renderer3d-load-texture
+        'renderer3d-model-animations
+        'renderer3d-model-bounds
+        'renderer3d-set-ambient
+        'renderer3d-set-clear
+        'renderer3d-set-draw-distance
+        'renderer3d-set-fog
+        'renderer3d-set-ignore-unlit
+        'renderer3d-set-light
+        'renderer3d-set-model-animation
+        'renderer3d-set-shader
+        'renderer3d-set-shader-invert
+        'renderer3d-set-shader-scroll
+        'renderer3d-load-shader
+        'renderer3d-reload-shaders
+        'renderer3d-shader-loaded?
+        'renderer3d-set-shader-uniform
+        'renderer3d-set-shadow-range
+        'renderer3d-set-shadows
+        'renderer3d-set-sky
+        'renderer3d-set-viewport
+        'renderer-available?
+        'renderer-begin-frame
+        'renderer-center-window
+        'renderer-clear
+        'renderer-display-usable-rect
+        'renderer-draw-batch
+        'renderer-draw-line
+        'renderer-draw-rect
+        'renderer-draw-text
+        'renderer-draw-texture
+        'renderer-draw-texture-region
+        'renderer-end-frame
+        'renderer-free-texture
+        'renderer-gradient-atlas
+        'renderer-image-pixel
+        'renderer-image-size
+        'renderer-init
+        'renderer-load-palette-texture
+        'renderer-load-texture
+        'renderer-mouse-pos
+        'renderer-present
+        'renderer-set-cursor
+        'renderer-set-font
+        'renderer-reset-font
+        'renderer-push-default-font
+        'renderer-pop-font
+        'renderer-set-size
+        'renderer-set-vsync
+        'renderer-set-window-mode
+        'renderer-shutdown
+        'renderer-size
+        'renderer-vsync?
+        'renderer-window-mode
+        'require
+        'sin
+        'sound-active-voices
+        'sound-available?
+        'sound-channel-volume
+        'sound-free
+        'sound-handle-channel
+        'sound-init
+        'sound-load
+        'sound-master-volume
+        'sound-play
+        'sound-play-voice
+        'sound-sample-rate
+        'sound-set-channel-volume
+        'sound-set-handle-channel
+        'sound-set-listener
+        'sound-set-master-volume
+        'sound-shutdown
+        'sound-stop
+        'sound-stop-all
+        'sound-voice-active?
+        'sound-voice-fade
+        'sound-voice-pause
+        'sound-voice-set-pan
+        'sound-voice-set-pitch
+        'sound-voice-set-position
+        'sound-voice-set-spatial
+        'sound-voice-set-volume
+        'sound-voice-stop
+        'sqrt
+        'tan
+        'touch-active?
+        'touch-count
+        'touch-pos
+        'touch-pressure
+        'touch-x
+        'touch-y
+        'user-data-path
+        'vessel-delete
+        'vessel-directory
+        'vessel-exists?
+        'vessel-list
+        'vessel-load
+        'vessel-path
+        'vessel-save
+        'runtime-print-values
+        'write-to-string))
+(define (runtime-native-dispatch-binding-names index count acc)
+  (if (>= index count)
+      acc
+      (runtime-native-dispatch-binding-names
+        (+ index 1) count
+        (cons (string->symbol (dispatch-name index)) acc))))
+
+(define (bindings)
+  (append
+    (runtime-native-dispatch-binding-names 0 (dispatch-count) nil)
+    bsfrg-eval-builtin-symbols
+    runtime-native-extra-host-bindings))
+
+(define (host-mkdir path) (mkdir path))
+(define (host-file-write-bytes path bytes) (file-write-bytes path bytes))
+(define (host-file-chmod path mode) (file-chmod path mode))
+(define (file-mtime path)
+  (if (nh-active)
+      (let ((value (native-host-call-double nh-op-file-mtime path)))
+        (if (< value 0) nil value))
+      nil))
+
+(define (engine-cache-path key)
+  (let ((directory (bsfrg-eval-cache-directory)))
+    (mkdir directory)
+    (bsfrg-eval-path-join directory
+      (string-append (bsfrg-eval-cache-key-name key) ".rvm"))))
+
+(define (runtime-native-stamp-sum text index length acc)
+  (if (>= index length)
+      acc
+      (runtime-native-stamp-sum text (+ index 1) length
+        (+ acc (string-byte-code text index)))))
+
+(define (runtime-native-stamp-file path)
+  (let ((text (file-read path)))
+    (if (string? text)
+        (let ((length (string-byte-length text)))
+          (list length (runtime-native-stamp-sum text 0 length 0)))
+        (list -1 0))))
+
+(define (runtime-native-stamp-loop paths acc)
+  (if (null? paths)
+      acc
+      (let* ((path (car paths))
+             (info (runtime-native-stamp-file path)))
+        (runtime-native-stamp-loop (cdr paths)
+          (string-append acc path ":"
+            (write-to-string (nth 0 info)) ":"
+            (write-to-string (nth 1 info)) ";")))))
+
+(define (engine-source-stamp paths)
+  (runtime-native-stamp-loop paths ""))
+
+; Interactive evaluator GC budgeted from host-loop boundaries.
+(define runtime-native-gc-last-alloc 0)
+(define runtime-native-gc-headroom 67108864)
+(define (runtime-native-gc-maybe)
+  (let ((allocated (heap-allocated)))
+    (if (or (= runtime-native-gc-last-alloc 0)
+            (>= (- allocated runtime-native-gc-last-alloc)
+                runtime-native-gc-headroom))
+        (begin
+          (gc-collect)
+          (set! runtime-native-gc-last-alloc allocated)
+          #t)
+        #t)))
+
+(define runtime-native-project
+  (let ((argv (args)))
+    (if (>= (arg-count) 2)
+        (nth 1 argv)
+        "examples/launcher.beal")))
+
+(define runtime-native-pinned-manifest
+  (let ((value (getenv "BFE_NATIVE_PROJECT_MANIFEST")))
+    (if (and (string? value) (> (string-byte-length value) 0))
+        value
+        nil)))
+
+(define runtime-native-pinned-used #f)
+
+; --------------------------------------------------------------- host shims
+
+(define (engine-current-project)
+  runtime-native-project)
+
+(define (runtime-native-manifest-path path)
+  (if (file-directory? path)
+      (runtime-path-join path "manifest.beal")
+      path))
+
+(define (runtime-native-last-slash path index)
+  (cond
+    ((< index 0) -1)
+    ((or (= (string-byte-code path index) 47)
+         (= (string-byte-code path index) 92)) index)
+    (else (runtime-native-last-slash path (- index 1)))))
+
+(define (runtime-native-parent-dir path)
+  (let ((slash (runtime-native-last-slash path
+                 (- (string-byte-length path) 1))))
+    (cond
+      ((< slash 0) ".")
+      ((= slash 0) "/")
+      (else (string-byte-slice path 0 slash)))))
+
+(define (runtime-native-manifest-suffix? path)
+  (let ((length (string-byte-length path)))
+    (and (>= length 14)
+         (let ((tail (string-byte-drop path (- length 14))))
+           (or (equal? tail "/manifest.beal")
+               (equal? tail "\\manifest.beal"))))))
+
+(define (runtime-native-project-root path)
+  (if (file-directory? path)
+      path
+      (if (runtime-native-manifest-suffix? path)
+          (runtime-native-parent-dir path)
+          "")))
+
+(define runtime-native-active-project-id nil)
+(define runtime-native-active-save-schema 1)
+(define runtime-native-font-project nil)
+
+(define (runtime-native-manifest-file? path)
+  (or (equal? path "manifest.beal")
+      (runtime-native-manifest-suffix? path)))
+
+(define (runtime-native-env-set? name)
+  (let ((value (getenv name)))
+    (and (string? value) (> (string-byte-length value) 0))))
+
+; Compiled RVM world launch is not wired into this native image yet.
+(define (runtime-native-compiled-launch-requested? manifest) #f)
+
+(define (runtime-native-manifest-info path)
+  (let ((manifest (runtime-native-manifest-path path)))
+    (if (runtime-native-manifest-file? manifest)
+        (let ((data (read-data-file manifest)))
+          (if (and (pair? data) (equal? (car data) 'project))
+              (let* ((fields (cdr data))
+                     (id-entry (runtime-manifest-field fields 'id))
+                     (save-entry (runtime-manifest-field fields 'save))
+                     (save-fields
+                       (if (and (pair? save-entry) (pair? (cdr save-entry)))
+                           (nth 1 save-entry)
+                           nil))
+                     (schema-entry (runtime-manifest-field save-fields 'schema))
+                     (id (if (and (pair? id-entry) (pair? (cdr id-entry)))
+                             (nth 1 id-entry)
+                             nil))
+                     (schema (if (and (pair? schema-entry)
+                                      (pair? (cdr schema-entry)))
+                                 (nth 1 schema-entry)
+                                 1)))
+                (list id schema))
+              (list nil 1)))
+        (list nil 1))))
+
+(define (launch-project path)
+  (let* ((pinned-raw (and (not runtime-native-pinned-used)
+                          (string? runtime-native-pinned-manifest)
+                          runtime-native-pinned-manifest))
+         (pinned (if pinned-raw
+                     (runtime-native-manifest-path pinned-raw)
+                     nil))
+         (explicit-entry (and pinned-raw (not (equal? path pinned-raw))))
+         (manifest (if pinned pinned (runtime-native-manifest-path path)))
+         (entry (if explicit-entry path manifest))
+         (same-project (and (string? runtime-native-font-project)
+                            (equal? runtime-native-font-project manifest)))
+         (info (runtime-native-manifest-info manifest))
+         (id (nth 0 info))
+         (schema (nth 1 info)))
+    ; Switching projects restores the startup UI font so a project font never
+    ; leaks into the launcher/menu. Reloading the same project keeps its font
+    ; (guarded setup code may not re-run).
+    (if (not same-project)
+        (begin
+          (if (nh-active) (native-host-call nh-op-reset-font) #t)
+          (set! runtime-native-font-project manifest)
+          #t)
+        #t)
+    (if (rvm-world-active?) (rvm-world-stop) #t)
+    (set! runtime-native-project manifest)
+    (set! runtime-native-active-project-id id)
+    (set! runtime-native-active-save-schema schema)
+    (if (nh-active)
+        (native-host-call nh-op-vessel-configure id schema)
+        #t)
+    (bsfrg-eval-set-project-root
+      (if (runtime-native-manifest-file? manifest)
+          (runtime-native-parent-dir manifest)
+          (runtime-native-project-root path)))
+    (if (nh-active)
+        (runtime-native-watch-file manifest)
+        #t)
+    (if pinned (set! runtime-native-pinned-used #t) #t)
+    (if (not (file-exists? manifest))
+        (begin
+          (if (nh-active) (host-profile-project path #f) #t)
+          (error "project file not found"))
+        (begin
+          (if (nh-active) (native-host-call nh-op-pump-events) #t)
+          (if (and runtime-native-compiled-enabled
+                   (not (rvm-world-active?))
+                   (runtime-native-try-compile-launch
+                     entry manifest (not explicit-entry)))
+              (begin
+                (if (nh-active) (host-profile-project path #t) #t)
+                #t)
+              (let ((result
+                      (if (runtime-native-manifest-file? manifest)
+                          (if explicit-entry
+                              (bsfrg-eval-file-result path)
+                              (bsfrg-eval-project-result manifest))
+                          (bsfrg-eval-file-result manifest))))
+                (if (nth 0 result)
+                    (begin
+                      (if (nh-active) (host-profile-project path #t) #t)
+                      #t)
+                    (begin
+                      (if (nh-active) (host-profile-project path #f) #t)
+                      (print "RUNTIME-NATIVE-LAUNCH-ERR")
+                      (print (nth 1 result))
+                      #f))))))))
+
+(define (engine-run-project-test manifest test-path)
+  (bsfrg-eval-run-project-test-result manifest test-path))
+
+(define (runtime-native-load-observer path)
+  (if (and (nh-active) (string? path))
+      (begin
+        (native-host-call nh-op-pump-events)
+        (runtime-native-watch-file path)
+        #t)
+      #t))
+
+(define (engine-load-file path)
+  (let ((result (bsfrg-eval-file-result path)))
+    (if (nth 0 result)
+        #t
+        #f)))
+
+; --------------------------------------------------- world/project discovery
+
+(define (runtime-path-join directory name)
+  (if (or (not (string? directory)) (= (string-byte-length directory) 0))
+      name
+      (let ((last (string-byte-code directory
+                    (- (string-byte-length directory) 1))))
+        (if (or (= last 47) (= last 92))
+            (string-append directory name)
+            (string-append directory "/" name)))))
+
+(define (runtime-native-separator? code)
+  (or (= code 47) (= code 92)))
+
+(define (runtime-native-segment-ok? path start end)
+  (let ((length (- end start)))
+    (and (> length 0)
+         (not (and (= length 1) (= (string-byte-code path start) 46)))
+         (not (and (= length 2)
+                   (= (string-byte-code path start) 46)
+                   (= (string-byte-code path (+ start 1)) 46))))))
+
+(define (runtime-native-relative-path-check path index start length)
+  (if (>= index length)
+      (if (> index start)
+          (runtime-native-segment-ok? path start index)
+          #f)
+      (let ((code (string-byte-code path index)))
+        (if (= code 58)
+            #f
+            (if (runtime-native-separator? code)
+                (if (and (> index start)
+                         (runtime-native-segment-ok? path start index))
+                    (runtime-native-relative-path-check path
+                      (+ index 1) (+ index 1) length)
+                    #f)
+                (runtime-native-relative-path-check path (+ index 1) start length))))))
+
+(define (runtime-native-relative-path-ok? path)
+  (and (string? path)
+       (> (string-byte-length path) 0)
+       (runtime-native-relative-path-check path 0 0
+         (string-byte-length path))))
+
+(define (runtime-native-trim-trailing-separators path)
+  (let ((length (string-byte-length path)))
+    (if (and (> length 1)
+             (runtime-native-separator? (string-byte-code path (- length 1))))
+        (runtime-native-trim-trailing-separators
+          (string-byte-slice path 0 (- length 1)))
+        path)))
+
+(define (runtime-native-mkdir-p-loop path index length)
+  (if (>= index length)
+      (begin
+        (if (> length 0)
+            (if (file-directory? path) #t (mkdir path))
+            #t)
+        #t)
+      (let ((code (string-byte-code path index)))
+        (if (and (> index 0) (runtime-native-separator? code))
+            (begin
+              (let ((prefix (string-byte-slice path 0 index)))
+                (if (file-directory? prefix) #t (mkdir prefix)))
+              (runtime-native-mkdir-p-loop path (+ index 1) length))
+            (runtime-native-mkdir-p-loop path (+ index 1) length)))))
+
+(define (runtime-native-mkdir-p path)
+  (if (and (string? path) (> (string-byte-length path) 0))
+      (let ((trimmed (runtime-native-trim-trailing-separators path)))
+        (runtime-native-mkdir-p-loop trimmed 0 (string-byte-length trimmed))
+        #t)
+      #f))
+
+(define (runtime-native-user-data-base)
+  (let ((override (getenv "BFE_USER_DIR")))
+    (if (and (string? override) (> (string-byte-length override) 0))
+        (runtime-native-trim-trailing-separators override)
+        (let ((platform (if (nh-active)
+                            (native-host-call-string nh-op-user-data-base)
+                            nil)))
+          (if (string? platform)
+              (runtime-native-trim-trailing-separators platform)
+              (let ((xdg (getenv "XDG_DATA_HOME"))
+                    (home (getenv "HOME"))
+                    (appdata (getenv "APPDATA")))
+                (cond
+                  ((and (string? appdata) (> (string-byte-length appdata) 0))
+                   (string-append appdata "/BlueFountainEngine"))
+                  ((and (string? xdg) (> (string-byte-length xdg) 0))
+                   (string-append xdg "/bluefountainengine"))
+                  ((and (string? home) (> (string-byte-length home) 0))
+                   (string-append home "/.local/share/bluefountainengine"))
+                  (else "BlueFountainEngine"))))))))
+
+(define (user-data-path name)
+  (if (not (string? name))
+      (error "user-data-path expects exactly one relative string path")
+      (if (not (runtime-native-relative-path-ok? name))
+          (error "user-data-path: could not resolve user data path")
+          (let* ((raw-base (runtime-native-user-data-base))
+                 (base (runtime-native-trim-trailing-separators raw-base))
+                 (full (runtime-path-join base name))
+                 (parent (runtime-native-parent-dir full)))
+            (runtime-native-mkdir-p parent)
+            full))))
+
+(define (runtime-manifest-field fields key)
+  (cond
+    ((not (pair? fields)) nil)
+    ((and (pair? (car fields)) (equal? (car (car fields)) key))
+     (car fields))
+    (else (runtime-manifest-field (cdr fields) key))))
+
+(define (runtime-world-entry manifest)
+  (let ((data (read-data-file manifest)))
+    (if (and (pair? data) (equal? (car data) 'project))
+        (let ((id-entry (runtime-manifest-field (cdr data) 'id))
+              (title-entry (runtime-manifest-field (cdr data) 'title)))
+          (if (and (pair? id-entry) (pair? title-entry)
+                   (pair? (cdr id-entry)) (pair? (cdr title-entry))
+                   (string? (nth 1 id-entry))
+                   (string? (nth 1 title-entry)))
+              (list (nth 1 id-entry) (nth 1 title-entry) manifest)
+              nil))
+        nil)))
+
+(define (runtime-scan-world-names root names entries)
+  (if (not (pair? names))
+      entries
+      (let* ((name (car names))
+             (child (runtime-path-join root name)))
+        (if (file-directory? child)
+            (let ((manifest (runtime-path-join child "manifest.beal")))
+              (if (file-exists? manifest)
+                  (let ((entry (runtime-world-entry manifest)))
+                    (runtime-scan-world-names root (cdr names)
+                      (if entry (cons entry entries) entries)))
+                  (runtime-scan-world-names root (cdr names) entries)))
+            (runtime-scan-world-names root (cdr names) entries)))))
+
+(define (runtime-scan-world-root root)
+  (if (not (string? root))
+      nil
+      (if (not (file-directory? root))
+          nil
+          (let ((names (dir-list root)))
+            (if (not (pair? names))
+                nil
+                (runtime-scan-world-names root names nil))))))
+
+(define (runtime-scan-world-roots roots entries)
+  (if (not (pair? roots))
+      entries
+      (runtime-scan-world-roots (cdr roots)
+        (append entries (runtime-scan-world-root (car roots))))))
+
+(define (runtime-string-less-loop a b index na nb)
+  (cond
+    ((and (>= index na) (>= index nb)) #f)
+    ((>= index na) #t)
+    ((>= index nb) #f)
+    (else
+      (let ((ca (string-byte-code a index))
+            (cb (string-byte-code b index)))
+        (if (= ca cb)
+            (runtime-string-less-loop a b (+ index 1) na nb)
+            (< ca cb))))))
+
+(define (runtime-string-less? a b)
+  (runtime-string-less-loop a b 0
+    (string-byte-length a) (string-byte-length b)))
+
+(define (runtime-entry-less? left right)
+  (let ((lt (nth 1 left))
+        (rt (nth 1 right)))
+    (if (equal? lt rt)
+        (runtime-string-less? (nth 0 left) (nth 0 right))
+        (runtime-string-less? lt rt))))
+
+(define (runtime-insert-entry entry sorted)
+  (cond
+    ((not (pair? sorted)) (list entry))
+    ((runtime-entry-less? entry (car sorted)) (cons entry sorted))
+    (else (cons (car sorted)
+                (runtime-insert-entry entry (cdr sorted))))))
+
+(define (runtime-sort-entries-loop entries sorted)
+  (if (not (pair? entries))
+      sorted
+      (runtime-sort-entries-loop (cdr entries)
+        (runtime-insert-entry (car entries) sorted))))
+
+(define (runtime-sort-entries entries)
+  (runtime-sort-entries-loop entries nil))
+
+(define (runtime-split-colon text start index acc)
+  (let ((length (string-byte-length text)))
+    (if (>= index length)
+        (reverse (cons (string-byte-slice text start length) acc))
+        (if (= (string-byte-code text index) 58)
+            (runtime-split-colon text (+ index 1) (+ index 1)
+              (cons (string-byte-slice text start index) acc))
+            (runtime-split-colon text start (+ index 1) acc)))))
+
+(define (engine-world-project-entries)
+  (let ((roots (getenv "BFE_WORLDS_DIR")))
+    (if (not (string? roots))
+        nil
+        (if (= (string-byte-length roots) 0)
+            nil
+            (runtime-sort-entries
+              (runtime-scan-world-roots (runtime-split-colon roots 0 0 nil) nil))))))
+
+(define (engine-world-project-entries-in directories)
+  (if (string? directories)
+      (runtime-sort-entries (runtime-scan-world-root directories))
+      (runtime-sort-entries (runtime-scan-world-roots directories nil))))
+
+; ------------------------------------------------ platform host bridge ops
+; Keep opcodes in sync with anima/src/native_runtime_host.c NH_OP_*.
+
+(define nh-op-running 1)
+(define nh-op-request-quit 2)
+(define nh-op-poll-events 3)
+(define nh-op-wait-events 4)
+(define nh-op-platform-name 8)
+(define nh-op-render-available 9)
+(define nh-op-render-frame-begin 10)
+(define nh-op-render-modules 11)
+(define nh-op-render-frame-end 12)
+(define nh-op-display-width 13)
+(define nh-op-display-height 14)
+(define nh-op-display-set-size 15)
+(define nh-op-draw-clear 16)
+(define nh-op-draw-rect 17)
+(define nh-op-draw-line 18)
+(define nh-op-draw-text 19)
+(define nh-op-draw-push-clip 20)
+(define nh-op-draw-pop-clip 21)
+(define nh-op-draw-push-transform 22)
+(define nh-op-draw-pop-transform 23)
+(define nh-op-measure-width 24)
+(define nh-op-measure-height 25)
+(define nh-op-renderer-mouse-x 26)
+(define nh-op-renderer-mouse-y 27)
+(define nh-op-mouse-x 28)
+(define nh-op-mouse-y 29)
+(define nh-op-mouse-wheel-y 30)
+(define nh-op-key-held 31)
+(define nh-op-key-pressed 32)
+(define nh-op-key-released 33)
+(define nh-op-key-repeated 34)
+(define nh-op-mouse-button-held 35)
+(define nh-op-mouse-button-pressed 36)
+(define nh-op-mouse-button-released 37)
+(define nh-op-input-events-begin 38)
+(define nh-op-input-event-type 39)
+(define nh-op-input-event-a 40)
+(define nh-op-input-event-b 41)
+(define nh-op-input-event-c 42)
+(define nh-op-input-event-text 43)
+(define nh-op-input-text 44)
+(define nh-op-input-text-mode 45)
+(define nh-op-clipboard-get 46)
+(define nh-op-clipboard-set 47)
+(define nh-op-display-cursor 48)
+(define nh-op-load-texture 49)
+(define nh-op-free-texture 50)
+(define nh-op-draw-texture 51)
+(define nh-op-draw-texture-region 52)
+(define nh-op-gradient-atlas 53)
+(define nh-op-image-width 54)
+(define nh-op-image-height 55)
+(define nh-op-image-pixel-r 56)
+(define nh-op-image-pixel-g 57)
+(define nh-op-image-pixel-b 58)
+(define nh-op-image-pixel-a 59)
+(define nh-op-platform-init 60)
+(define nh-op-palette-clear 61)
+(define nh-op-palette-add 62)
+(define nh-op-load-palette-texture 63)
+(define nh-op-vessel-configure 64)
+(define nh-op-vessel-save 65)
+(define nh-op-vessel-load 66)
+(define nh-op-vessel-load-data 67)
+(define nh-op-vessel-path 68)
+(define nh-op-vessel-directory 69)
+(define nh-op-file-append 70)
+(define nh-op-user-data-base 72)
+(define nh-op-load-module 73)
+(define nh-op-gamepad-connected 74)
+(define nh-op-gamepad-button-held 75)
+(define nh-op-gamepad-button-pressed 76)
+(define nh-op-gamepad-button-released 77)
+(define nh-op-gamepad-axis 78)
+(define nh-op-gamepad-axis-previous 79)
+(define nh-op-math-sin 83)
+(define nh-op-math-cos 84)
+(define nh-op-math-tan 85)
+(define nh-op-math-atan2 86)
+(define nh-op-math-pow 87)
+(define nh-op-console-write 88)
+(define nh-op-console-read-line 89)
+(define nh-op-input-overflows 90)
+(define nh-op-file-mtime 91)
+(define nh-op-renderer-load-vector 92)
+(define nh-op-file-mode 93)
+(define nh-op-file-realpath 94)
+(define nh-op-export-dir-open 95)
+(define nh-op-export-dir-name 96)
+(define nh-op-bundle-host-capable 97)
+(define nh-op-export-self-path 240)
+(define nh-op-export-runtime-path 241)
+(define nh-op-export-bundle-begin 242)
+(define nh-op-export-bundle-add-file 243)
+(define nh-op-export-bundle-add-data 244)
+(define nh-op-export-bundle-write 245)
+(define nh-op-export-build-runtime 246)
+(define nh-op-export-bundle-count 247)
+(define nh-op-export-windowed-self 248)
+(define nh-op-sound-available 120)
+(define nh-op-sound-init 121)
+(define nh-op-sound-shutdown 122)
+(define nh-op-sound-load 123)
+(define nh-op-sound-free 124)
+(define nh-op-sound-play 125)
+(define nh-op-sound-play-voice 126)
+(define nh-op-sound-voice-stop 127)
+(define nh-op-sound-voice-pause 128)
+(define nh-op-sound-voice-active 129)
+(define nh-op-sound-voice-volume 130)
+(define nh-op-sound-voice-pitch 131)
+(define nh-op-sound-voice-pan 132)
+(define nh-op-sound-voice-position 133)
+(define nh-op-sound-voice-spatial 134)
+(define nh-op-sound-voice-fade 135)
+(define nh-op-sound-active-voices 136)
+(define nh-op-sound-set-listener 137)
+(define nh-op-sound-stop 138)
+(define nh-op-sound-stop-all 139)
+(define nh-op-sound-sample-rate 140)
+(define nh-op-sound-set-master-volume 141)
+(define nh-op-sound-master-volume 142)
+(define nh-op-sound-set-channel-volume 143)
+(define nh-op-sound-channel-volume 144)
+(define nh-op-sound-set-handle-channel 145)
+(define nh-op-sound-get-handle-channel 146)
+(define nh-op-renderer-init 147)
+(define nh-op-renderer-shutdown 148)
+(define nh-op-renderer-begin-frame 149)
+(define nh-op-renderer-end-frame 150)
+(define nh-op-renderer-present 151)
+(define nh-op-renderer-set-font 152)
+(define nh-op-renderer-push-default-font 153)
+(define nh-op-renderer-pop-font 154)
+(define nh-op-renderer-window-mode 155)
+(define nh-op-renderer-set-window-mode 156)
+(define nh-op-renderer-set-vsync 157)
+(define nh-op-renderer-vsync 158)
+(define nh-op-renderer-center-window 159)
+(define nh-op-r3d-stage-reset 160)
+(define nh-op-r3d-stage-append16 161)
+(define nh-op-r3d-create-mesh 162)
+(define nh-op-r3d-draw-model-batch 163)
+(define nh-op-r3d-draw-model-batch-offset 164)
+(define nh-op-r3d-draw-model-textured-batch 167)
+(define nh-op-r3d-set-shader-uniform 169)
+(define nh-op-r3d-load-model 170)
+(define nh-op-r3d-free-model 171)
+(define nh-op-r3d-set-viewport 172)
+(define nh-op-r3d-begin 173)
+(define nh-op-r3d-set-light 174)
+(define nh-op-r3d-set-ambient 175)
+(define nh-op-r3d-draw-model 176)
+(define nh-op-r3d-draw-model-textured 177)
+(define nh-op-r3d-load-texture 180)
+(define nh-op-r3d-free-texture 181)
+(define nh-op-r3d-set-shader-mode 182)
+(define nh-op-r3d-set-custom-shader 199)
+(define nh-op-r3d-set-builtin-shader-source 249)
+(define nh-op-touch-count 250)
+(define nh-op-touch-active 251)
+(define nh-op-touch-x 252)
+(define nh-op-touch-y 253)
+(define nh-op-touch-pressure 254)
+(define nh-op-sleep-us 255)
+(define nh-op-pump-events 256)
+(define nh-op-r3d-load-shader 183)
+(define nh-op-r3d-reload-shaders 184)
+(define nh-op-r3d-shader-loaded 185)
+(define nh-op-r3d-set-shader-invert 186)
+(define nh-op-r3d-set-shader-scroll 187)
+(define nh-op-r3d-set-sky 188)
+(define nh-op-r3d-clear-sky 189)
+(define nh-op-r3d-set-fog 190)
+(define nh-op-r3d-clear-fog 191)
+(define nh-op-r3d-set-draw-distance 192)
+(define nh-op-r3d-set-shadows 193)
+(define nh-op-r3d-set-shadow-range 194)
+(define nh-op-r3d-set-ignore-unlit 195)
+(define nh-op-r3d-set-clear 196)
+(define nh-op-r3d-set-model-animation-index 197)
+(define nh-op-r3d-end 198)
+(define nh-op-vessel-exists 218)
+(define nh-op-vessel-delete 219)
+(define nh-op-profile-open 230)
+(define nh-op-profile-append 231)
+(define nh-op-profile-append-map 232)
+(define nh-op-profile-close 233)
+
+(define (nh-active) (native-host-active?))
+(define (nh-bool value) (if (= value 0) #f #t))
+(define (file-append-impl path text)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-file-append path text))
+      #f))
+
+(define (host-running?)
+  (if (nh-active) (nh-bool (native-host-call nh-op-running)) #f))
+(define (host-poll-events)
+  (if (nh-active) (nh-bool (native-host-call nh-op-poll-events)) #f))
+(define (host-wait-events timeout)
+  (if (nh-active)
+      (let ((result (nh-bool (native-host-call nh-op-wait-events timeout))))
+        (runtime-native-gc-maybe)
+        result)
+      #f))
+(define (host-sleep-us us)
+  (if (nh-active) (native-host-call nh-op-sleep-us us) nil))
+(define (host-pump-events)
+  (if (nh-active) (native-host-call nh-op-pump-events) nil))
+(define (host-platform-name)
+  (if (nh-active)
+      (native-host-call-string nh-op-platform-name)
+      "headless"))
+(define (host-runtime-gc-collect) (gc-collect))
+(define (host-runtime-heap-live) (heap-live))
+(define (host-runtime-heap-used) (heap-used))
+(define (host-runtime-heap-allocated) (heap-allocated))
+(define (host-runtime-symbol-count) (symbol-count))
+(define (host-runtime-gc-count) (gc-count))
+(define (host-profile-open path)
+  (if (nh-active)
+      (native-host-call-string nh-op-profile-open path)
+      nil))
+(define (host-profile-append line)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-profile-append line))
+      #f))
+(define (host-profile-append-map line)
+  (if (nh-active)
+      (native-host-call nh-op-profile-append-map line)
+      2))
+(define (host-profile-close)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-profile-close))
+      #t))
+(define (host-input-overflows)
+  (if (nh-active)
+      (native-host-call-double nh-op-input-overflows)
+      0))
+(define (host-profile-project path success)
+  (if (nh-active)
+      (let ((result (bsfrg-eval-call-result 'profile-project-marker
+                       (list path success))))
+        (if (nth 0 result) #t (error (nth 1 result))))
+      #t))
+(define (host-stderr text)
+  (if (nh-active) (native-host-call nh-op-stderr text) nil))
+(define (host-stdout text)
+  (if (nh-active) (native-host-call nh-op-stdout text) nil))
+(define (host-now-us)
+  (if (nh-active)
+      (native-host-call-double nh-op-now-us)
+      0))
+(define (host-render-frame-begin)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-render-frame-begin))
+      #t))
+(define (host-render-modules)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-render-modules))
+      #t))
+(define (host-present-frame) #t)
+(define (host-render-frame-end)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-render-frame-end))
+      #t))
+(define runtime-watched-files nil)
+
+(define (runtime-native-watch-resolve path)
+  (if (and (string? path) (> (string-byte-length path) 0)
+           (let ((first (string-byte-code path 0)))
+             (not (or (= first 47) (= first 92)
+                      (and (> (string-byte-length path) 1)
+                           (= (string-byte-code path 1) 58))))))
+      (string-append "./" path)
+      path))
+
+(define (runtime-native-watch-find path entries)
+  (cond
+    ((not (pair? entries)) #f)
+    ((equal? (nth 0 (car entries)) path) #t)
+    (else (runtime-native-watch-find path (cdr entries)))))
+
+(define (runtime-native-watch-print path)
+  (let ((cli (getenv "BFE_NATIVE_CLI")))
+    (if (and (string? cli) (equal? cli "1"))
+        (host-stderr (string-append "[IO] Watching: " path))
+        (host-stdout (string-append "[IO] Watching: " path)))))
+
+(define (runtime-native-watch-file path)
+  (if (and (nh-active) (string? path) (> (string-byte-length path) 0))
+      (let ((resolved (runtime-native-watch-resolve path)))
+        (if (runtime-native-watch-find resolved runtime-watched-files)
+            #t
+            (begin
+              (set! runtime-watched-files
+                    (cons (list resolved (file-mtime resolved)) runtime-watched-files))
+              (runtime-native-watch-print resolved)
+              #t)))
+      #f))
+
+(define (runtime-native-watch-poll-loop items new-items changed)
+  (if (not (pair? items))
+      (list (reverse new-items) (reverse changed))
+      (let* ((entry (car items))
+             (path (nth 0 entry))
+             (old-mtime (nth 1 entry))
+             (new-mtime (file-mtime path)))
+        (if (equal? old-mtime new-mtime)
+            (runtime-native-watch-poll-loop (cdr items)
+              (cons entry new-items) changed)
+            (begin
+              (host-stdout (string-append "[IO] File changed: " path))
+              (runtime-native-watch-poll-loop (cdr items)
+                (cons (list path new-mtime) new-items) (cons path changed)))))))
+
+(define (runtime-native-watch-strip-loop paths acc)
+  (if (not (pair? paths))
+      (reverse acc)
+      (let* ((path (car paths))
+             (stripped (if (and (> (string-byte-length path) 2)
+                                (equal? (string-byte-slice path 0 2) "./"))
+                           (string-byte-drop path 2)
+                           path)))
+        (runtime-native-watch-strip-loop (cdr paths) (cons stripped acc)))))
+
+(define (host-poll-file-changes)
+  (if (nh-active)
+      (let ((result (runtime-native-watch-poll-loop runtime-watched-files nil nil)))
+        (set! runtime-watched-files (nth 0 result))
+        (runtime-native-watch-strip-loop (nth 1 result) nil))
+      nil))
+(define (host-process-pending-launch) #t)
+
+(define (request-quit)
+  (if (nh-active) (native-host-call nh-op-request-quit) #t)
+  #t)
+(define (key-held? key)
+  (if (nh-active) (nh-bool (native-host-call nh-op-key-held key)) #f))
+(define (key-pressed? key)
+  (if (nh-active) (nh-bool (native-host-call nh-op-key-pressed key)) #f))
+(define (key-released? key)
+  (if (nh-active) (nh-bool (native-host-call nh-op-key-released key)) #f))
+(define (key-repeated? key)
+  (if (nh-active) (nh-bool (native-host-call nh-op-key-repeated key)) #f))
+(define (mouse-button-held? button)
+  (if (nh-active) (nh-bool (native-host-call nh-op-mouse-button-held button)) #f))
+(define (mouse-button-pressed? button)
+  (if (nh-active) (nh-bool (native-host-call nh-op-mouse-button-pressed button)) #f))
+(define (mouse-button-released? button)
+  (if (nh-active) (nh-bool (native-host-call nh-op-mouse-button-released button)) #f))
+(define (mouse-x)
+  (if (nh-active) (native-host-call nh-op-mouse-x) 0))
+(define (mouse-y)
+  (if (nh-active) (native-host-call nh-op-mouse-y) 0))
+(define (mouse-pos)
+  (if (nh-active)
+      (list (native-host-call nh-op-mouse-x) (native-host-call nh-op-mouse-y))
+      (list 0 0)))
+(define (mouse-wheel-y)
+  (if (nh-active) (native-host-call nh-op-mouse-wheel-y) 0))
+(define (input-text)
+  (if (nh-active) (native-host-call-string nh-op-input-text) ""))
+(define (input-text-mode enabled)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-input-text-mode enabled))
+      #f))
+(define (touch-count)
+  (if (nh-active) (native-host-call nh-op-touch-count) 0))
+(define (touch-active? slot)
+  (if (nh-active) (nh-bool (native-host-call nh-op-touch-active slot)) #f))
+(define (touch-x slot)
+  (if (nh-active) (native-host-call nh-op-touch-x slot) 0))
+(define (touch-y slot)
+  (if (nh-active) (native-host-call nh-op-touch-y slot) 0))
+(define (touch-pos slot)
+  (list (touch-x slot) (touch-y slot)))
+(define (touch-pressure slot)
+  (if (nh-active) (native-host-call-double nh-op-touch-pressure slot) 0))
+(define (gamepad-connected? pad)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-gamepad-connected pad))
+      #f))
+(define (gamepad-button-held? pad button)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-gamepad-button-held pad button))
+      #f))
+(define (gamepad-button-pressed? pad button)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-gamepad-button-pressed pad button))
+      #f))
+(define (gamepad-button-released? pad button)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-gamepad-button-released pad button))
+      #f))
+(define runtime-input-deadzone-stick 0.15)
+(define runtime-input-deadzone-trigger 0.1)
+(define (runtime-input-deadzone-valid? value)
+  (and (number? value) (>= value 0) (< value 1)))
+(define (runtime-input-deadzone-or value fallback)
+  (if (runtime-input-deadzone-valid? value) value fallback))
+(define (runtime-input-clamp-unit value)
+  (if (< value 0) 0 (if (> value 1) 1 value)))
+(define (runtime-input-stick-value value deadzone)
+  (if (or (and (> value 0) (< value deadzone))
+          (and (< value 0) (> value (- 0 deadzone))))
+      0
+      value))
+(define (runtime-input-axis-pressed-value? current previous direction threshold)
+  (let ((sign (if (< direction 0) -1 1))
+        (limit (runtime-input-clamp-unit threshold)))
+    (and (>= (* current sign) limit)
+         (< (* previous sign) limit))))
+(define (runtime-input-axis-released-value? current previous direction threshold)
+  (let ((sign (if (< direction 0) -1 1))
+        (limit (runtime-input-clamp-unit threshold)))
+    (and (< (* current sign) limit)
+         (>= (* previous sign) limit))))
+(define (runtime-input-trigger-active-value? value deadzone)
+  (> value deadzone))
+(define (runtime-input-trigger-normalized-value value deadzone)
+  (if (< value deadzone)
+      0
+      (/ (- value deadzone) (- 1 deadzone))))
+(define (runtime-gamepad-axis-raw pad axis)
+  (if (nh-active)
+      (native-host-call-double nh-op-gamepad-axis pad axis)
+      0))
+(define (runtime-gamepad-axis-previous pad axis)
+  (if (nh-active)
+      (native-host-call-double nh-op-gamepad-axis-previous pad axis)
+      0))
+(define (gamepad-axis pad axis)
+  (if (nh-active)
+      (let ((value (runtime-gamepad-axis-raw pad axis)))
+        (if (and (integer? axis) (>= axis 0) (< axis 4))
+            (runtime-input-stick-value value runtime-input-deadzone-stick)
+            value))
+      0))
+(define (gamepad-axis-pressed? pad axis direction threshold)
+  (if (and (nh-active) (gamepad-connected? pad))
+      (runtime-input-axis-pressed-value?
+        (runtime-gamepad-axis-raw pad axis)
+        (runtime-gamepad-axis-previous pad axis)
+        direction threshold)
+      #f))
+(define (gamepad-axis-released? pad axis direction threshold)
+  (if (and (nh-active) (gamepad-connected? pad))
+      (runtime-input-axis-released-value?
+        (runtime-gamepad-axis-raw pad axis)
+        (runtime-gamepad-axis-previous pad axis)
+        direction threshold)
+      #f))
+(define (gamepad-trigger-active? pad trigger)
+  (if (nh-active)
+      (runtime-input-trigger-active-value?
+        (runtime-gamepad-axis-raw pad trigger)
+        runtime-input-deadzone-trigger)
+      #f))
+(define (gamepad-trigger-value pad trigger)
+  (if (nh-active)
+      (runtime-input-trigger-normalized-value
+        (runtime-gamepad-axis-raw pad trigger)
+        runtime-input-deadzone-trigger)
+      0))
+(define (math-host-unary name op x)
+  (if (nh-active)
+      (if (number? x)
+          (native-host-call-double op x)
+          (error (string-append name " expects exactly one number")))
+      0))
+(define (sin x) (math-host-unary "sin" nh-op-math-sin x))
+(define (cos x) (math-host-unary "cos" nh-op-math-cos x))
+(define (tan x) (math-host-unary "tan" nh-op-math-tan x))
+(define (atan2 y x)
+  (if (nh-active)
+      (if (and (number? y) (number? x))
+          (native-host-call-double nh-op-math-atan2 y x)
+          (error "atan2: both arguments must be numbers"))
+      0))
+(define (pow base exp)
+  (if (nh-active)
+      (if (and (number? base) (number? exp))
+          (native-host-call-double nh-op-math-pow base exp)
+          (error "pow: both arguments must be numbers"))
+      0))
+(define (console-write text)
+  (if (not (string? text))
+      (error "console-write expects exactly one string")
+      (if (nh-active)
+          (nh-bool (native-host-call nh-op-console-write text))
+          #f)))
+(define (console-read-line-impl prompt)
+  (if (not (string? prompt))
+      (error "console-read-line expects zero arguments or one string prompt")
+      (if (nh-active)
+          (native-host-call-string nh-op-console-read-line prompt)
+          nil)))
+(define (sound-channel-id name)
+  (cond
+    ((equal? name "sfx") 0)
+    ((equal? name "music") 1)
+    (else nil)))
+
+(define (sound-clamp-gain value)
+  (if (not (number? value))
+      (error "sound volume must be a number")
+      (if (< value 0) 0 (if (> value 1) 1 value))))
+
+(define (sound-available?)
+  (if (nh-active) (nh-bool (native-host-call nh-op-sound-available)) #f))
+(define (sound-init sample-rate channels frames)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-sound-init sample-rate channels frames))
+      #f))
+(define (sound-shutdown)
+  (if (nh-active) (native-host-call nh-op-sound-shutdown) nil)
+  nil)
+(define (sound-load path)
+  (if (nh-active)
+      (let ((handle (native-host-call nh-op-sound-load path)))
+        (if (= handle 0) nil handle))
+      nil))
+(define (sound-free handle)
+  (if (nh-active) (native-host-call nh-op-sound-free handle) nil)
+  nil)
+(define (sound-play handle volume loops)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-sound-play handle volume loops))
+      #f))
+(define (sound-play-voice handle volume loops)
+  (if (nh-active)
+      (let ((id (native-host-call nh-op-sound-play-voice handle volume loops)))
+        (if (= id 0) nil id))
+      nil))
+(define (sound-voice-stop id)
+  (if (nh-active) (nh-bool (native-host-call nh-op-sound-voice-stop id)) #f))
+(define (sound-voice-pause id paused)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-sound-voice-pause id (if paused 1 0)))
+      #f))
+(define (sound-voice-active? id)
+  (if (nh-active) (nh-bool (native-host-call nh-op-sound-voice-active id)) #f))
+(define (sound-voice-set-volume id gain)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-sound-voice-volume id gain))
+      #f))
+(define (sound-voice-set-pitch id ratio)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-sound-voice-pitch id ratio))
+      #f))
+(define (sound-voice-set-pan id pan)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-sound-voice-pan id pan))
+      #f))
+(define (sound-voice-set-position id x y z)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-sound-voice-position id x y z))
+      #f))
+(define (sound-voice-set-spatial id x y z min-distance max-distance rolloff)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-sound-voice-spatial
+                  id x y z min-distance max-distance rolloff))
+      #f))
+(define (sound-voice-fade id target-gain seconds)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-sound-voice-fade id target-gain seconds))
+      #f))
+(define (sound-active-voices)
+  (if (nh-active) (native-host-call nh-op-sound-active-voices) 0))
+(define (sound-set-listener x y z fx fy fz)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-sound-set-listener x y z fx fy fz))
+      #f))
+(define (sound-stop handle)
+  (if (nh-active) (nh-bool (native-host-call nh-op-sound-stop handle)) #f))
+(define (sound-stop-all)
+  (if (nh-active) (nh-bool (native-host-call nh-op-sound-stop-all)) #f))
+(define (sound-sample-rate)
+  (if (nh-active) (native-host-call nh-op-sound-sample-rate) 0))
+(define (sound-set-master-volume volume)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-sound-set-master-volume
+                  (sound-clamp-gain volume)))
+      #f))
+(define (sound-master-volume)
+  (if (nh-active) (native-host-call-double nh-op-sound-master-volume) 0))
+(define (sound-set-channel-volume channel volume)
+  (let ((id (sound-channel-id channel)))
+    (if (not (number? id))
+        (error "sound-set-channel-volume expects \"sfx\" or \"music\"")
+        (if (nh-active)
+            (nh-bool (native-host-call nh-op-sound-set-channel-volume
+                        id (sound-clamp-gain volume)))
+            #f))))
+(define (sound-channel-volume channel)
+  (let ((id (sound-channel-id channel)))
+    (if (not (number? id))
+        (error "sound-channel-volume expects \"sfx\" or \"music\"")
+        (if (nh-active)
+            (native-host-call-double nh-op-sound-channel-volume id)
+            0))))
+(define (sound-set-handle-channel handle channel)
+  (let ((id (sound-channel-id channel)))
+    (if (not (number? id))
+        (error "sound-set-handle-channel expects (handle \"sfx\"|\"music\")")
+        (if (nh-active)
+            (nh-bool (native-host-call nh-op-sound-set-handle-channel handle id))
+            #f))))
+(define (sound-handle-channel handle)
+  (if (nh-active)
+      (if (= (native-host-call nh-op-sound-get-handle-channel handle) 1)
+          "music"
+          "sfx")
+      "sfx"))
+(define (clipboard-get-text)
+  (if (nh-active) (native-host-call-string nh-op-clipboard-get) nil))
+(define (clipboard-set-text text)
+  (if (nh-active) (nh-bool (native-host-call nh-op-clipboard-set text)) #f))
+
+; Keep type numbers in sync with InputEventType in anima/include/input_manager.h.
+(define (runtime-native-input-event-record type a b c text)
+  (cond
+    ((= type 0) (list "key-pressed" a))
+    ((= type 1) (list "key-released" a))
+    ((= type 2) (list "text-input" text))
+    ((= type 3) (list "mouse-move" a b))
+    ((= type 4) (list "mouse-button-pressed" a b c))
+    ((= type 5) (list "mouse-button-released" a b c))
+    ((= type 6) (list "mouse-wheel" a b))
+    ((= type 7) (list "window-resized" a b))
+    ((= type 8) (list "window-exposed"))
+    ((= type 9) (list "gamepad-connected" a))
+    ((= type 10) (list "gamepad-disconnected" a))
+    ((= type 11) (list "gamepad-button-pressed" a b))
+    ((= type 12) (list "gamepad-button-released" a b))
+    ((= type 13) (list "gamepad-axis-changed" a b c))
+    ((= type 14) (list "quit"))
+    ((= type 15) (list "touch-down" a b c))
+    ((= type 16) (list "touch-move" a b c))
+    ((= type 17) (list "touch-up" a b c))
+    ((= type 18) (list "touch-cancel" a b c))
+    (else (list "unknown"))))
+
+(define (runtime-native-input-event index type)
+  (if (= type 2)
+      (runtime-native-input-event-record type 0 0 0
+        (native-host-call-string nh-op-input-event-text index))
+      (runtime-native-input-event-record type
+        (native-host-call nh-op-input-event-a index)
+        (native-host-call nh-op-input-event-b index)
+        (native-host-call nh-op-input-event-c index)
+        "")))
+(define (runtime-native-input-events-loop count index acc)
+  (if (>= index count)
+      (reverse acc)
+      (runtime-native-input-events-loop count (+ index 1)
+        (cons (runtime-native-input-event index
+                (native-host-call nh-op-input-event-type index))
+              acc))))
+(define (input-events)
+  (if (nh-active)
+      (let ((count (native-host-call nh-op-input-events-begin)))
+        (runtime-native-input-events-loop count 0 nil))
+      nil))
+
+(define (display-available?)
+  (if (nh-active) (nh-bool (native-host-call nh-op-render-available)) #f))
+(define (renderer-available?) (display-available?))
+(define (display-size)
+  (if (nh-active)
+      (let ((width (native-host-call nh-op-display-width))
+            (height (native-host-call nh-op-display-height)))
+        (if (and (> width 0) (> height 0))
+            (list width height)
+            (list 1280 720)))
+      (list 1280 720)))
+(define (renderer-size) (display-size))
+(define (display-set-size width height)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-display-set-size width height))
+      #f))
+(define (display-mouse-pos)
+  (if (nh-active)
+      (list (native-host-call nh-op-renderer-mouse-x)
+            (native-host-call nh-op-renderer-mouse-y))
+      (list 0 0)))
+(define (renderer-mouse-pos) (display-mouse-pos))
+(define (runtime-cursor-match? text needle index offset)
+  (if (>= offset (string-byte-length needle))
+      #t
+      (if (>= (+ index offset) (string-byte-length text))
+          #f
+          (if (= (string-byte-code text (+ index offset))
+                 (string-byte-code needle offset))
+              (runtime-cursor-match? text needle index (+ offset 1))
+              #f))))
+(define (runtime-cursor-contains-loop text needle index)
+  (if (> (+ index (string-byte-length needle)) (string-byte-length text))
+      #f
+      (if (runtime-cursor-match? text needle index 0)
+          #t
+          (runtime-cursor-contains-loop text needle (+ index 1)))))
+(define (runtime-cursor-contains? text needle)
+  (runtime-cursor-contains-loop text needle 0))
+(define (renderer-cursor-id name)
+  (if (not (string? name))
+      0
+      (cond
+        ((runtime-cursor-contains? name "ew") 1)
+        ((runtime-cursor-contains? name "ns") 2)
+        ((runtime-cursor-contains? name "nwse") 3)
+        ((runtime-cursor-contains? name "nesw") 4)
+        ((runtime-cursor-contains? name "move") 5)
+        (else 0))))
+(define (display-set-cursor name)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-display-cursor
+                  (renderer-cursor-id name)))
+      #f))
+(define (renderer-set-cursor name) (display-set-cursor name))
+
+(define (draw-clear red green blue alpha)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-draw-clear red green blue alpha))
+      #f))
+(define (renderer-clear red green blue alpha) (draw-clear red green blue alpha))
+(define (draw-rect-impl x y width height red green blue alpha filled)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-draw-rect
+                  x y width height red green blue alpha filled))
+      #f))
+(define (draw-line-impl x1 y1 x2 y2 red green blue alpha thickness)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-draw-line
+                  x1 y1 x2 y2 red green blue alpha thickness))
+      #f))
+(define (draw-text text x y red green blue alpha scale)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-draw-text
+                  text x y red green blue alpha scale))
+      #f))
+(define (renderer-draw-text text x y red green blue alpha scale)
+  (draw-text text x y red green blue alpha scale))
+(define (draw-push-clip x y width height)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-draw-push-clip x y width height))
+      #f))
+(define (draw-pop-clip)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-draw-pop-clip))
+      #f))
+(define (draw-push-transform tx ty rotation scale-x scale-y)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-draw-push-transform
+                  tx ty rotation scale-x scale-y))
+      #f))
+(define (draw-pop-transform)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-draw-pop-transform))
+      #f))
+(define (measure-text-impl text scale)
+  (if (nh-active)
+      (list (native-host-call-double nh-op-measure-width text scale)
+            (native-host-call-double nh-op-measure-height text scale))
+      (list 0 0)))
+
+(define (display-load-texture path)
+  (if (nh-active)
+      (let ((handle (if (svg-path? path)
+                        (svg-load-rgba path #f)
+                        (native-host-call nh-op-load-texture path))))
+        (if (= handle 0) nil handle))
+      nil))
+(define (renderer-load-texture path) (display-load-texture path))
+(define (runtime-native-add-palette-swaps swaps)
+  (if (null? swaps)
+      #t
+      (begin
+        (let ((swap (car swaps)))
+          (native-host-call nh-op-palette-add
+            (nth 0 swap) (nth 1 swap) (nth 2 swap)
+            (nth 3 swap) (nth 4 swap) (nth 5 swap)))
+        (runtime-native-add-palette-swaps (cdr swaps)))))
+(define (display-load-palette-texture path swaps)
+  (if (nh-active)
+      (begin
+        (native-host-call nh-op-palette-clear)
+        (runtime-native-add-palette-swaps swaps)
+        (let ((handle (if (svg-path? path)
+                          (svg-load-rgba path #t)
+                          (native-host-call nh-op-load-palette-texture path))))
+          (if (= handle 0) nil handle)))
+      nil))
+(define (renderer-load-palette-texture path swaps)
+  (display-load-palette-texture path swaps))
+(define (display-free-texture texture)
+  (if (nh-active) (native-host-call nh-op-free-texture texture) nil)
+  nil)
+(define (renderer-free-texture texture) (display-free-texture texture))
+(define (draw-texture-impl texture x y width height rotation scale-x scale-y)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-draw-texture
+                  texture x y width height rotation scale-x scale-y))
+      #f))
+(define (draw-texture-region-impl texture sx sy sw sh x y width height flip-x flip-y rotation)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-draw-texture-region
+                  texture sx sy sw sh x y width height flip-x flip-y rotation))
+      #f))
+(define (display-gradient-atlas)
+  (if (nh-active)
+      (let ((handle (native-host-call nh-op-gradient-atlas)))
+        (if (= handle 0) nil handle))
+      nil))
+(define (renderer-gradient-atlas) (display-gradient-atlas))
+(define (display-image-size path)
+  (if (nh-active)
+      (if (svg-path? path)
+          (svg-file-size path)
+          (let ((width (native-host-call nh-op-image-width path)))
+            (if (< width 0)
+                nil
+                (list width (native-host-call nh-op-image-height path)))))
+      nil))
+(define (renderer-image-size path) (display-image-size path))
+(define (display-image-pixel path x y)
+  (if (nh-active)
+      (list (native-host-call nh-op-image-pixel-r path x y)
+            (native-host-call nh-op-image-pixel-g path x y)
+            (native-host-call nh-op-image-pixel-b path x y)
+            (native-host-call nh-op-image-pixel-a path x y))
+      nil))
+(define (renderer-image-pixel path x y) (display-image-pixel path x y))
+
+(define (renderer-init width height title)
+  (if (nh-active)
+      (if (string? title)
+          (nh-bool (native-host-call nh-op-renderer-init width height title))
+          (error "renderer-init: title must be a string"))
+      #f))
+(define (renderer-shutdown)
+  (if (nh-active) (native-host-call nh-op-renderer-shutdown) nil)
+  nil)
+(define (renderer-begin-frame)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-renderer-begin-frame))
+      #f))
+(define (renderer-end-frame)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-renderer-end-frame))
+      #f))
+(define (renderer-present)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-renderer-present))
+      #f))
+(define (renderer-set-font path)
+  (if (nh-active)
+      (if (string? path)
+          (nh-bool (native-host-call nh-op-renderer-set-font path))
+          (error "renderer-set-font expects one font path string"))
+      #f))
+(define (renderer-reset-font)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-reset-font))
+      #f))
+(define (renderer-push-default-font)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-renderer-push-default-font))
+      #f))
+(define (renderer-pop-font)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-renderer-pop-font))
+      #f))
+(define (renderer-set-size width height)
+  (if (and (number? width) (number? height)
+           (= width (floor width)) (= height (floor height))
+           (>= width 320) (<= width 7680)
+           (>= height 240) (<= height 4320))
+      (display-set-size width height)
+      (error "renderer-set-size dimensions must be bounded integers")))
+(define (renderer-window-mode-name id)
+  (cond
+    ((= id 1) "fullscreen")
+    ((= id 2) "borderless")
+    ((= id 3) "borderless-fullscreen")
+    (else "windowed")))
+(define (renderer-window-mode)
+  (if (nh-active)
+      (renderer-window-mode-name (native-host-call nh-op-renderer-window-mode))
+      "windowed"))
+(define (renderer-window-mode-id name)
+  (cond
+    ((equal? name "windowed") 0)
+    ((equal? name "fullscreen") 1)
+    ((equal? name "borderless") 2)
+    ((equal? name "borderless-fullscreen") 3)
+    (else nil)))
+(define (renderer-set-window-mode name)
+  (let ((id (renderer-window-mode-id name)))
+    (if (not (number? id))
+        (error "renderer-set-window-mode: unknown mode (windowed, fullscreen, borderless, borderless-fullscreen)")
+        (if (nh-active)
+            (nh-bool (native-host-call nh-op-renderer-set-window-mode id))
+            #f))))
+(define (renderer-set-vsync enabled)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-renderer-set-vsync (if enabled 1 0)))
+      #f))
+(define (renderer-vsync?)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-renderer-vsync))
+      #f))
+(define (renderer-center-window)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-renderer-center-window))
+      #f))
+(define (renderer-u8 value)
+  (let ((n (floor value)))
+    (if (< n 0) 0 (if (> n 255) 255 n))))
+(define (renderer-batch-rect cmd)
+  (draw-rect-impl (nth 1 cmd) (nth 2 cmd) (nth 3 cmd) (nth 4 cmd)
+    (renderer-u8 (nth 5 cmd)) (renderer-u8 (nth 6 cmd))
+    (renderer-u8 (nth 7 cmd)) (renderer-u8 (nth 8 cmd))
+    (not (= (nth 9 cmd) 0))))
+(define (renderer-batch-line cmd)
+  (let ((raw-thickness (nth 9 cmd))
+        (thickness 0))
+    (set! thickness (if (> raw-thickness 256) 256
+                        (if (<= raw-thickness 0) 1 raw-thickness)))
+    (draw-line-impl (nth 1 cmd) (nth 2 cmd) (nth 3 cmd) (nth 4 cmd)
+      (renderer-u8 (nth 5 cmd)) (renderer-u8 (nth 6 cmd))
+      (renderer-u8 (nth 7 cmd)) (renderer-u8 (nth 8 cmd))
+      thickness)))
+(define (renderer-batch-text cmd)
+  (draw-text (nth 1 cmd) (nth 2 cmd) (nth 3 cmd)
+    (renderer-u8 (nth 4 cmd)) (renderer-u8 (nth 5 cmd))
+    (renderer-u8 (nth 6 cmd)) (renderer-u8 (nth 7 cmd))
+    (nth 8 cmd)))
+(define (renderer-batch-texture cmd)
+  (draw-texture-impl (nth 1 cmd) (nth 2 cmd) (nth 3 cmd)
+    (nth 4 cmd) (nth 5 cmd) (nth 6 cmd) (nth 7 cmd) (nth 8 cmd)))
+(define (renderer-batch-loop items)
+  (if (not (pair? items))
+      #t
+      (let* ((cmd (car items))
+             (op (if (pair? cmd) (car cmd) nil)))
+        (cond
+          ((equal? op "r") (renderer-batch-rect cmd))
+          ((equal? op "l") (renderer-batch-line cmd))
+          ((equal? op "t") (renderer-batch-text cmd))
+          ((equal? op "x") (renderer-batch-texture cmd))
+          (else (error "renderer-draw-batch: unknown command op (expected r, l, t or x)")))
+        (renderer-batch-loop (cdr items)))))
+(define (renderer-draw-batch commands)
+  (if (not (list? commands))
+      (error "renderer-draw-batch expects one list of commands")
+      (renderer-batch-loop commands)))
+
+(define (project-id)
+  (if (string? runtime-native-active-project-id)
+      runtime-native-active-project-id
+      nil))
+
+(define (vessel-save slot data)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-vessel-save slot data))
+      #f))
+(define (vessel-load slot)
+  (if (nh-active)
+      (let ((status (native-host-call nh-op-vessel-load slot)))
+        (cond
+          ((= status 1)
+           (native-host-call-string nh-op-vessel-load-data))
+          ((= status 2)
+           (throw 'bsfrg-eval-error
+             "vessel-load: could not load vessel (missing, wrong project/schema or tampered)"))
+          (else nil)))
+      nil))
+(define (vessel-path slot)
+  (if (nh-active)
+      (native-host-call-string nh-op-vessel-path slot)
+      nil))
+(define (vessel-directory)
+  (if (nh-active)
+      (native-host-call-string nh-op-vessel-directory)
+      nil))
+(define (vessel-exists? slot)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-vessel-exists slot))
+      #f))
+(define (vessel-delete slot)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-vessel-delete slot))
+      #f))
+
+; ------------------------------------------ BFE runtime extra host ops / extras
+; Keep opcodes in sync with anima/src/native_runtime_host.c.
+(define nh-op-usable-rect-x 210)
+(define nh-op-usable-rect-y 211)
+(define nh-op-usable-rect-w 212)
+(define nh-op-usable-rect-h 213)
+(define nh-op-model-bound 214)
+(define nh-op-model-anim-count 215)
+(define nh-op-model-anim-name 216)
+(define nh-op-model-anim-duration 217)
+(define nh-op-reset-font 221)
+(define nh-op-now-us 203)
+(define nh-op-stderr 204)
+(define nh-op-stdout 205)
+
+(define (renderer-display-usable-rect)
+  (if (nh-active)
+      (list (native-host-call nh-op-usable-rect-x)
+            (native-host-call nh-op-usable-rect-y)
+            (native-host-call nh-op-usable-rect-w)
+            (native-host-call nh-op-usable-rect-h))
+      (list 0 0 0 0)))
+
+(define (renderer3d-model-bounds id)
+  (if (nh-active)
+      (list (native-host-call-double nh-op-model-bound id 0)
+            (native-host-call-double nh-op-model-bound id 1)
+            (native-host-call-double nh-op-model-bound id 2)
+            (native-host-call-double nh-op-model-bound id 3)
+            (native-host-call-double nh-op-model-bound id 4)
+            (native-host-call-double nh-op-model-bound id 5))
+      nil))
+
+(define (runtime-native-animation-loop id index count acc)
+  (if (< index 0)
+      acc
+      (runtime-native-animation-loop id (- index 1) count
+        (let ((name (native-host-call-string nh-op-model-anim-name id index)))
+          (if (string? name) (cons name acc) acc)))))
+
+(define (renderer3d-model-animations id)
+  (if (nh-active)
+      (let ((count (native-host-call nh-op-model-anim-count id)))
+        (runtime-native-animation-loop id (- count 1) count nil))
+      nil))
+
+(define (runtime-native-vessel-list-loop items acc)
+  (if (not (pair? items))
+      (reverse acc)
+      (let* ((name (car items))
+             (length (if (string? name) (string-byte-length name) 0))
+             (suffix ".besvsl"))
+        (if (and (> length 7)
+                 (equal? (string-byte-drop name (- length 7)) suffix))
+            (runtime-native-vessel-list-loop (cdr items)
+              (cons (string-byte-slice name 0 (- length 7)) acc))
+            (runtime-native-vessel-list-loop (cdr items) acc)))))
+
+(define (vessel-list)
+  (if (nh-active)
+      (let ((directory (vessel-directory)))
+        (if (string? directory)
+            (let ((names (dir-list directory)))
+              (if (pair? names)
+                  (runtime-native-vessel-list-loop names nil)
+                  nil))
+            nil))
+      nil))
+
+(define (host-r3d-stage16 n v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-r3d-stage-append16 n v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15))
+      #f))
+(define (host-r3d-stage-reset)
+  (if (nh-active) (native-host-call nh-op-r3d-stage-reset) 0))
+(define (runtime3d-drop values count)
+  (if (or (<= count 0) (not (pair? values)))
+      values
+      (runtime3d-drop (cdr values) (- count 1))))
+(define (runtime3d-stage-loop values remaining)
+  (if (<= remaining 0)
+      #t
+      (let* ((n (if (> remaining 16) 16 remaining))
+             (v0 (if (> n 0) (nth 0 values) 0))
+             (v1 (if (> n 1) (nth 1 values) 0))
+             (v2 (if (> n 2) (nth 2 values) 0))
+             (v3 (if (> n 3) (nth 3 values) 0))
+             (v4 (if (> n 4) (nth 4 values) 0))
+             (v5 (if (> n 5) (nth 5 values) 0))
+             (v6 (if (> n 6) (nth 6 values) 0))
+             (v7 (if (> n 7) (nth 7 values) 0))
+             (v8 (if (> n 8) (nth 8 values) 0))
+             (v9 (if (> n 9) (nth 9 values) 0))
+             (v10 (if (> n 10) (nth 10 values) 0))
+             (v11 (if (> n 11) (nth 11 values) 0))
+             (v12 (if (> n 12) (nth 12 values) 0))
+             (v13 (if (> n 13) (nth 13 values) 0))
+             (v14 (if (> n 14) (nth 14 values) 0))
+             (v15 (if (> n 15) (nth 15 values) 0)))
+        (host-r3d-stage16 n v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15)
+        (runtime3d-stage-loop (runtime3d-drop values n) (- remaining n)))))
+(define (runtime3d-stage-list values)
+  (runtime3d-stage-loop values (length values)))
+
+(define (renderer3d-create-mesh vertices indices)
+  (if (not (nh-active))
+      nil
+      (let* ((vertex-count (length vertices))
+             (index-count (length indices)))
+        (host-r3d-stage-reset)
+        (runtime3d-stage-list vertices)
+        (runtime3d-stage-list indices)
+        (let ((id (native-host-call nh-op-r3d-create-mesh vertex-count index-count)))
+          (if (> id 0) id nil)))))
+
+(define (renderer3d-draw-model-batch-impl id records)
+  (if (not (nh-active))
+      0
+      (begin
+        (host-r3d-stage-reset)
+        (runtime3d-stage-list records)
+        (native-host-call nh-op-r3d-draw-model-batch id))))
+(define (renderer3d-draw-primitive-batch-impl kind records)
+  (if (not (nh-active))
+      0
+      (let ((id (renderer3d-primitive-model-id kind)))
+        (if id
+            (renderer3d-draw-model-batch-impl id records)
+            0))))
+(define (renderer3d-draw-primitive-textured-batch-impl kind tex-id records)
+  (if (not (nh-active))
+      0
+      (let ((id (renderer3d-primitive-model-id kind)))
+        (if id
+            (begin
+              (host-r3d-stage-reset)
+              (runtime3d-stage-list records)
+              (native-host-call nh-op-r3d-draw-model-textured-batch
+                id tex-id 0 0 0 1))
+            0))))
+(define (renderer3d-draw-model-batch-offset id records dx dy dz)
+  (if (not (nh-active))
+      0
+      (begin
+        (host-r3d-stage-reset)
+        (runtime3d-stage-list records)
+        (native-host-call nh-op-r3d-draw-model-batch-offset id dx dy dz))))
+(define (renderer3d-draw-primitive-batch-offset kind records dx dy dz)
+  (if (not (nh-active))
+      0
+      (let ((id (renderer3d-primitive-model-id kind)))
+        (if id
+            (begin
+              (host-r3d-stage-reset)
+              (runtime3d-stage-list records)
+              (native-host-call nh-op-r3d-draw-model-batch-offset
+                id dx dy dz))
+            0))))
+(define (renderer3d-draw-primitive-textured-batch-offset kind tex-id records dx dy dz)
+  (if (not (nh-active))
+      0
+      (let ((id (renderer3d-primitive-model-id kind)))
+        (if id
+            (begin
+              (host-r3d-stage-reset)
+              (runtime3d-stage-list records)
+              (native-host-call nh-op-r3d-draw-model-textured-batch
+                id tex-id dx dy dz 1))
+            0))))
+(define (renderer3d-set-shader-uniform-impl shader uniform values)
+  (if (not (nh-active))
+      #f
+      (begin
+        (host-r3d-stage-reset)
+        (runtime3d-stage-list values)
+        (nh-bool (native-host-call nh-op-r3d-set-shader-uniform
+                    shader uniform (length values))))))
+(define (renderer3d-begin-impl ex ey ez tx ty tz ux uy uz fov near-z far-z)
+  (if (not (nh-active))
+      #f
+      (let* ((fov (if (or (<= fov 1) (>= fov 170)) 60 fov))
+             (near-z (if (> near-z 0.001) near-z 0.1))
+             (far-z (if (> far-z near-z) far-z 500)))
+        (nh-bool (native-host-call nh-op-r3d-begin
+                    ex ey ez tx ty tz ux uy uz fov near-z far-z)))))
+(define (renderer3d-load-model path)
+  (if (not (nh-active))
+      nil
+      (let ((id (native-host-call nh-op-r3d-load-model path)))
+        (if (> id 0) id nil))))
+(define (renderer3d-free-model id)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-r3d-free-model id))
+      #f))
+(define (renderer3d-set-viewport x y w h)
+  (if (nh-active)
+      (if (or (<= w 0) (<= h 0))
+          (nh-bool (native-host-call nh-op-r3d-set-viewport 0 0 0 0))
+          (nh-bool (native-host-call nh-op-r3d-set-viewport x y w h)))
+      #f))
+(define (renderer3d-set-light dx dy dz r g b)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-r3d-set-light dx dy dz r g b))
+      #f))
+(define (renderer3d-set-ambient r g b)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-r3d-set-ambient r g b))
+      #f))
+(define (renderer3d-draw-model id px py pz sx sy sz yaw pitch roll r g b a)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-r3d-draw-model
+                  id px py pz sx sy sz yaw pitch roll r g b a))
+      #f))
+(define (renderer3d-draw-model-textured id tex-id px py pz sx sy sz yaw pitch roll r g b a)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-r3d-draw-model-textured
+                  id tex-id px py pz sx sy sz yaw pitch roll r g b a 0))
+      #f))
+(define (renderer3d-draw-primitive kind px py pz sx sy sz yaw pitch roll r g b a)
+  (if (nh-active)
+      (let ((id (renderer3d-primitive-model-id kind)))
+        (if id
+            (nh-bool (native-host-call nh-op-r3d-draw-model
+                        id px py pz sx sy sz yaw pitch roll r g b a))
+            #f))
+      #f))
+(define (renderer3d-draw-primitive-textured kind tex-id px py pz sx sy sz yaw pitch roll r g b a)
+  (if (nh-active)
+      (let ((id (renderer3d-primitive-model-id kind)))
+        (if id
+            (nh-bool (native-host-call nh-op-r3d-draw-model-textured
+                        id tex-id px py pz sx sy sz yaw pitch roll r g b a 1))
+            #f))
+      #f))
+(define (renderer3d-load-texture path)
+  (if (not (nh-active))
+      nil
+      (let ((id (native-host-call nh-op-r3d-load-texture path)))
+        (if (> id 0) id nil))))
+(define (renderer3d-free-texture id)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-r3d-free-texture id))
+      #f))
+(define (renderer3d-builtin-shader? name)
+  (or (equal? name "default") (equal? name "unlit")
+      (equal? name "hit-fx") (equal? name "invert")
+      (equal? name "scroll")))
+(define (renderer3d-builtin-shader-mode name)
+  (cond
+    ((equal? name "default") 0)
+    ((equal? name "unlit") 1)
+    ((or (equal? name "hit-fx") (equal? name "invert")) 2)
+    (else 3)))
+(define (renderer3d-set-shader name)
+  (if (not (string? name))
+      (error "renderer3d-set-shader expects one shader name string")
+      (if (renderer3d-builtin-shader? name)
+          (if (nh-active)
+              (nh-bool (native-host-call nh-op-r3d-set-shader-mode
+                          (renderer3d-builtin-shader-mode name)))
+              #f)
+          (if (renderer3d-shader-loaded? name)
+              (if (nh-active)
+                  (nh-bool (native-host-call nh-op-r3d-set-custom-shader name))
+                  #f)
+              (error "renderer3d-set-shader: unknown shader (default, unlit, hit-fx, scroll, or a loaded custom shader)")))))
+(define (renderer3d-load-shader name vert-path frag-path)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-r3d-load-shader name vert-path frag-path))
+      #f))
+(define (renderer3d-reload-shaders)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-r3d-reload-shaders))
+      #f))
+(define (renderer3d-shader-loaded? name)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-r3d-shader-loaded name))
+      #f))
+(define (renderer3d-set-shader-invert strength)
+  (if (nh-active)
+      (let ((value (if (< strength 0) 0 (if (> strength 1) 1 strength))))
+        (nh-bool (native-host-call nh-op-r3d-set-shader-invert value)))
+      #f))
+(define (renderer3d-set-shader-scroll u v)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-r3d-set-shader-scroll u v))
+      #f))
+(define (renderer3d-set-sky t0 t1 t2 h0 h1 h2 gh0 gh1 gh2 gb0 gb1 gb2 sky-curve ground-curve energy)
+  (if (nh-active)
+      (let ((sky-curve (if (> sky-curve 0.001) sky-curve 0.001))
+            (ground-curve (if (> ground-curve 0.001) ground-curve 0.001))
+            (energy (if (> energy 0) energy 1)))
+        (nh-bool (native-host-call nh-op-r3d-set-sky
+                    t0 t1 t2 h0 h1 h2 gh0 gh1 gh2 gb0 gb1 gb2
+                    sky-curve ground-curve energy)))
+      #f))
+(define (renderer3d-clear-sky)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-r3d-clear-sky))
+      #f))
+(define (renderer3d-set-fog r g b start end)
+  (if (nh-active)
+      (let* ((start (if (< start 0) 0 start))
+             (end (if (<= end start) (+ start 0.001) end)))
+        (nh-bool (native-host-call nh-op-r3d-set-fog r g b start end)))
+      #f))
+(define (renderer3d-clear-fog)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-r3d-clear-fog))
+      #f))
+(define (renderer3d-set-draw-distance distance)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-r3d-set-draw-distance
+                  (if (> distance 0) distance 0)))
+      #f))
+(define (renderer3d-set-shadows enabled)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-r3d-set-shadows (if enabled 1 0)))
+      #f))
+(define (renderer3d-set-shadow-range radius)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-r3d-set-shadow-range
+                  (if (> radius 0) radius 0)))
+      #f))
+(define (renderer3d-set-ignore-unlit enabled)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-r3d-set-ignore-unlit (if enabled 1 0)))
+      #f))
+(define (renderer3d-set-clear r g b a)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-r3d-set-clear r g b a))
+      #f))
+(define (runtime3d-animation-index-loop names target index)
+  (if (null? names)
+      nil
+      (if (equal? (car names) target)
+          index
+          (runtime3d-animation-index-loop (cdr names) target (+ index 1)))))
+(define (runtime3d-wrap-animation-time time duration)
+  (if (and (number? duration) (> duration 0.000001))
+      (let ((wrapped (- time (* duration (floor (/ time duration))))))
+        (if (< wrapped 0) (+ wrapped duration) wrapped))
+      time))
+(define (renderer3d-set-model-animation id name time)
+  (if (not (nh-active))
+      #f
+      (if (or (not (string? name)) (= (string-byte-length name) 0))
+          (nh-bool (native-host-call nh-op-r3d-set-model-animation-index
+                      id -1 time))
+          (let* ((names (renderer3d-model-animations id))
+                 (index (runtime3d-animation-index-loop names name 0)))
+            (if (not index)
+                (let ((numeric (string->number name)))
+                  (if (and (number? numeric) (integer? numeric)
+                           (>= numeric 0) (< numeric (length names)))
+                      (begin
+                        (set! index numeric)
+                        #t)
+                      #f)))
+            (if index
+                (let* ((duration (native-host-call-double
+                                   nh-op-model-anim-duration id index))
+                       (wrapped (runtime3d-wrap-animation-time time duration)))
+                  (nh-bool (native-host-call nh-op-r3d-set-model-animation-index
+                              id index wrapped)))
+                #f)))))
+(define (renderer3d-end)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-r3d-end))
+      #f))
+
+(define (runtime3d-register-builtin-shader slot vert-path frag-path)
+  (if (nh-active)
+      (let ((vert (file-read vert-path))
+            (frag (file-read frag-path)))
+        (if (and (string? vert) (string? frag))
+            (native-host-call nh-op-r3d-set-builtin-shader-source
+                              slot vert frag)
+            (begin
+              (host-stderr
+                (string-append "[RENDERER3D] Missing built-in shader source: "
+                               vert-path " / " frag-path))
+              0)))
+      1))
+(define (runtime3d-register-builtin-shaders)
+  (if (nh-active)
+      (begin
+        (runtime3d-register-builtin-shader 0
+          "beal/runtime/shaders/builtin.vert"
+          "beal/runtime/shaders/builtin.frag")
+        (runtime3d-register-builtin-shader 1
+          "beal/runtime/shaders/sky.vert"
+          "beal/runtime/shaders/sky.frag")
+        (runtime3d-register-builtin-shader 2
+          "beal/runtime/shaders/shadow.vert"
+          "beal/runtime/shaders/shadow.frag")
+        #t)
+      #t))
+
+(define runtime-native-compiler-gc-counter 0)
+(define (runtime-native-compiler-gc-safe-point)
+  (set! runtime-native-compiler-gc-counter (+ runtime-native-compiler-gc-counter 1))
+  (if (>= runtime-native-compiler-gc-counter 512)
+      (begin
+        (set! runtime-native-compiler-gc-counter 0)
+        (if (nh-active) (native-host-call nh-op-pump-events) nil)
+        (gc-collect)
+        #t)
+      #t))
+(set! rxc-gc-hook runtime-native-compiler-gc-safe-point)
+(set! rvasm-gc-hook runtime-native-compiler-gc-safe-point)
+(define (runtime-native-vm-gc-safe-point)
+  (if (nh-active) (native-host-call nh-op-pump-events) nil)
+  (gc-collect)
+  #t)
+(set! rvm-rt-gc-hook runtime-native-vm-gc-safe-point)
+
+(define runtime-native-compiled-enabled
+  (let ((v (getenv "BFE_NATIVE_COMPILE")))
+    (and (string? v) (equal? v "1"))))
+
+(define rxc-world-globals nil)
+
+(define (rxc-global-name name)
+  (if (string? name) (string->symbol name) name))
+
+(define (rxc-world-global-find name entries)
+  (cond
+    ((not (pair? entries)) nil)
+    ((equal? name (car (car entries))) (car entries))
+    (else (rxc-world-global-find name (cdr entries)))))
+
+(define (rxc-world-global-address name)
+  (let ((entry (rxc-world-global-find (rxc-global-name name)
+                 rxc-world-globals)))
+    (if entry (nth 1 entry) nil)))
+
+(define (rxc-register-global! name address)
+  (let ((sym (rxc-global-name name)))
+    (if (not (rxc-world-global-find sym rxc-world-globals))
+        (set! rxc-world-globals
+              (cons (list sym address) rxc-world-globals))
+        #t))
+  address)
+
+(define (runtime-native-try-compile-launch path manifest whole-project)
+  (let* ((paths (if (and (runtime-native-manifest-file? manifest)
+                         whole-project)
+                    (rxc-manifest-files manifest)
+                    (list path)))
+         (bootstrap (list "blue_fountain_pull.beal"))
+         (asm (rxc-compile-source-paths-with-bootstrap paths bootstrap))
+         (bytecode (rvasm-assemble asm)))
+    (set! rxc-world-globals nil)
+    (rvm-world-start bytecode)
+    #t))
+(define (rxc-global-get name)
+  (let ((sym (rxc-global-name name)))
+    (let ((cell (bsfrg-eval-lookup-cell nil sym)))
+      (cond
+        ((not cell) nil)
+        ((eq? cell bsfrg-eval-builtin-marker)
+         (list 'rvm-host-fn (rxc-name-string sym)))
+        (else (bsfrg-eval-cell-ref cell))))))
+(define (rxc-global-set! name value)
+  (bsfrg-eval-global-set! (rxc-global-name name) value)
+  value)
+
+(set! bsfrg-eval-rvm-dispatch
+  (lambda (name args)
+    (if (and (rvm-world-active?) (rvm-world-has-label? name))
+        (list #t (rvm-world-call-impl name args))
+        #f)))
+
+(set! bsfrg-eval-rvm-global-exists?
+  (lambda (name)
+    (if (number? (rxc-world-global-address name)) #t #f)))
+(set! bsfrg-eval-rvm-global-get
+  (lambda (name)
+    (let ((address (rxc-world-global-address name)))
+      (if (number? address)
+          (rvm-world-global-get address)
+          nil))))
+(set! bsfrg-eval-rvm-global-set!
+  (lambda (name value)
+    (let ((address (rxc-world-global-address name)))
+      (if (number? address)
+          (rvm-world-global-set! address value)
+          value))))
+
+; ------------------------------------------------------------------- launch
+
+(define (runtime-native-config-entry entries key)
+  (cond
+    ((not (pair? entries)) nil)
+    ((and (pair? (car entries))
+          (equal? (car (car entries)) key))
+     (car entries))
+    (else (runtime-native-config-entry (cdr entries) key))))
+
+(define (runtime-native-config-value entries key fallback)
+  (let ((entry (runtime-native-config-entry entries key)))
+    (if (and entry (pair? (cdr entry)))
+        (nth 1 entry)
+        fallback)))
+
+(define (runtime-native-config-rest entries key)
+  (let ((entry (runtime-native-config-entry entries key)))
+    (if entry (cdr entry) nil)))
+
+(define (runtime-native-engine-config)
+  (read-data-file "examples/config/engine.beal"))
+
+(define (runtime-native-window-config config)
+  (let ((window (runtime-native-config-entry config 'window)))
+    (list (runtime-native-config-value window 'width 1280)
+          (runtime-native-config-value window 'height 720)
+          (runtime-native-config-value window 'title "BlueFountain")
+          (runtime-native-config-value window 'fullscreen #f)
+          (runtime-native-config-value window 'vsync #f))))
+
+(define (runtime-native-module-name item)
+  (cond
+    ((symbol? item) item)
+    ((and (pair? item) (symbol? (car item))) (car item))
+    (else nil)))
+
+(define (runtime-native-load-modules-loop names)
+  (if (not (pair? names))
+      #t
+      (let ((name (runtime-native-module-name (car names))))
+        (if (symbol? name)
+            (if (nh-bool (native-host-call nh-op-load-module name))
+                (runtime-native-load-modules-loop (cdr names))
+                #f)
+            (runtime-native-load-modules-loop (cdr names))))))
+
+(define (runtime-native-load-modules config)
+  (runtime-native-load-modules-loop
+    (runtime-native-config-rest config 'modules)))
+
+(define (runtime-native-input-config config)
+  (let ((input (runtime-native-config-entry config 'input)))
+    (list (runtime-native-config-value input 'deadzone-stick 0.15)
+          (runtime-native-config-value input 'deadzone-trigger 0.1))))
+(define (runtime-native-apply-input-config input)
+  (set! runtime-input-deadzone-stick
+        (runtime-input-deadzone-or (nth 0 input) 0.15))
+  (set! runtime-input-deadzone-trigger
+        (runtime-input-deadzone-or (nth 1 input) 0.1))
+  #t)
+
+(define (runtime-native-main-normal)
+  (if (nh-active)
+      (begin
+        (set! bsfrg-load-observer runtime-native-load-observer)
+        (let* ((config (runtime-native-engine-config))
+               (window (runtime-native-window-config config))
+               (input (runtime-native-input-config config)))
+        (if (not (runtime-native-load-modules config))
+            (begin
+              (print "RUNTIME-NATIVE-MODULE-ERR")
+              (exit 1))
+            #t)
+        (runtime3d-register-builtin-shaders)
+        (if (not (nh-bool
+                   (native-host-call nh-op-platform-init
+                     (nth 0 window) (nth 1 window) (nth 2 window)
+                     (if (nth 3 window) 1 0)
+                     (if (nth 4 window) 1 0))))
+            (begin
+              (print "RUNTIME-NATIVE-PLATFORM-ERR")
+              (exit 1))
+            (runtime-native-apply-input-config input))))
+      #t)
+  (let ((shims
+          (bsfrg-eval-file-result "beal/runtime/runtime_native_shims.beal")))
+    (if (not (nth 0 shims))
+        (begin
+          (print "RUNTIME-NATIVE-SHIM-ERR")
+          (print (nth 1 shims))
+          (exit 1))
+        #t))
+  (let ((loaded (bsfrg-eval-file-result "beal/runtime/runtime.beal")))
+    (if (not (nth 0 loaded))
+        (begin
+          (print "RUNTIME-NATIVE-LOAD-ERR")
+          (print (nth 1 loaded))
+          (exit 1))
+        (let ((booted (bsfrg-eval-call-result 'runtime-bootstrap nil)))
+          (if (not (nth 0 booted))
+              (begin
+                (print "RUNTIME-NATIVE-BOOT-ERR")
+                (print (nth 1 booted))
+                (exit 1))
+              (if (not (nth 1 booted))
+                  (begin
+                    (print "RUNTIME-NATIVE-BOOT-FAIL")
+                    (exit 1))
+                  (if (nh-active)
+                      (let* ((cli (and (string? (getenv "BFE_NATIVE_CLI"))
+                                       (equal? (getenv "BFE_NATIVE_CLI") "1")))
+                             (headless (and (string? (getenv "BFE_NATIVE_HEADLESS"))
+                                            (equal? (getenv "BFE_NATIVE_HEADLESS") "1"))))
+                        (if cli
+                            (let ((ran (bsfrg-eval-call-result 'console-main nil)))
+                              (bsfrg-eval-call-result 'profile-shutdown nil)
+                              (if (not (nth 0 ran))
+                                  (begin
+                                    (host-stderr
+                                      (string-append "[ARC] console-main failed: "
+                                        (write-to-string (nth 1 ran))))
+                                    (exit 1))
+                                  (exit 0)))
+                            (let ((looped (if headless
+                                              (bsfrg-eval-call-result 'runtime-headless-main nil)
+                                              (bsfrg-eval-call-result 'runtime-host-loop nil))))
+                              (bsfrg-eval-call-result 'profile-shutdown nil)
+                              (if (not (nth 0 looped))
+                                  (begin
+                                    (print "RUNTIME-NATIVE-HOST-ERR")
+                                    (print (nth 1 looped))
+                                    (exit 1))
+                                  (if (and headless (not (nth 1 looped)))
+                                      (begin (exit 1))
+                                      #t)))))
+                      (let ((updated
+                              (bsfrg-eval-call-result 'engine-update nil)))
+                        (if (not (nth 0 updated))
+                            (begin
+                              (print "RUNTIME-NATIVE-UPDATE-ERR")
+                              (print (nth 1 updated))
+                              (exit 1))
+                            #t)))))))))
+
+(define (runtime-native-main)
+  (if (runtime-native-export-mode?)
+      (if (runtime-native-export-run)
+          (exit 0)
+          (exit 1))
+      (runtime-native-main-normal)))
+
+(runtime-native-main)

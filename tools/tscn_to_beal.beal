@@ -1,0 +1,77 @@
+; tools/tscn_to_beal.beal
+; Pure BEAL .tscn -> BEAL converter entry point (run with the game binary).
+;
+; Environment variables:
+;   BFE_TSCN_INPUT          source .tscn path (required)
+;   BFE_TSCN_OUTPUT         output .beal data path (default: input with .beal)
+;   BFE_TSCN_PROJECT        create a complete BFE project in this directory
+;   BFE_TSCN_SOURCE         logical source path stored in the scene data
+;   BFE_TSCN_PROJECT_ID     project id for --project mode
+;   BFE_TSCN_PROJECT_TITLE  project title for --project mode
+;   BFE_TSCN_PROJECT_VERSION project version (default "0.1.0")
+;   BFE_TSCN_RES_ROOT       Godot res:// project root for model/texture lookup
+;
+; Example:
+;   BFE_TSCN_INPUT=scene.tscn BFE_TSCN_OUTPUT=scene.beal \
+;     ./build/game --headless --ticks 1 tools/tscn_to_beal.beal
+;
+;   BFE_TSCN_INPUT=scene.tscn BFE_TSCN_PROJECT=/path/to/world \
+;     BFE_TSCN_PROJECT_TITLE="Example Scene" \
+;     ./build/game --headless --ticks 1 tools/tscn_to_beal.beal
+
+(load-file "examples/lib/tscn.beal")
+(load-file "examples/lib/tscn-convert.beal")
+
+(define (tscn-tool-env name)
+  (let ((value (getenv name)))
+    (if (and (string? value) (> (string-byte-length value) 0))
+        value
+        nil)))
+
+(define (tscn-tool-default-output input)
+  (let ((n (string-byte-length input)))
+    (if (and (>= n 5)
+             (equal? (string-byte-slice input (- n 5) n) ".tscn"))
+        (string-append (string-byte-slice input 0 (- n 5)) ".beal")
+        (string-append input ".beal"))))
+
+(define (tscn-tool-summary data)
+  (print "  converted scene:"
+         "nodes:" (length (tscn-nodes data))
+         "sub-resources:" (length (tscn-sub-resources data))
+         "ext-resources:" (length (tscn-ext-resources data))))
+
+(define (update dt)
+  (let ((input (tscn-tool-env "BFE_TSCN_INPUT")))
+    (if (not input)
+        (error "tscn_to_beal: set BFE_TSCN_INPUT to a .tscn path")
+        (let* ((source-opt (tscn-tool-env "BFE_TSCN_SOURCE"))
+               (source (if source-opt source-opt input))
+               (output (tscn-tool-env "BFE_TSCN_OUTPUT"))
+               (project (tscn-tool-env "BFE_TSCN_PROJECT")))
+          (if (and output project)
+              (error "tscn_to_beal: cannot combine BFE_TSCN_OUTPUT with BFE_TSCN_PROJECT")
+              (let ((data (tscn-convert-file input source)))
+                (cond
+                  ((not (tscn-valid? data))
+                   (error "tscn_to_beal: internal conversion produced invalid data"))
+                  (project
+                   (let ((info
+                           (tscn-convert-project
+                             project input source data
+                             (tscn-tool-env "BFE_TSCN_PROJECT_ID")
+                             (tscn-tool-env "BFE_TSCN_PROJECT_TITLE")
+                             (tscn-tool-env "BFE_TSCN_PROJECT_VERSION")
+                             (tscn-tool-env "BFE_TSCN_RES_ROOT"))))
+                     (print "BEAL TSCN converter created project" (nth 0 info))
+                     (print "  scene path:" (string-append (nth 0 info) "/" (nth 1 info)))
+                     (tscn-tool-summary data)))
+                  (else
+                   (let ((target (if output output (tscn-tool-default-output input))))
+                     (if (tscn-convert-write target data)
+                         (begin
+                           (print "BEAL TSCN converter wrote" target)
+                           (tscn-tool-summary data))
+                         (error (string-append "tscn_to_beal: could not write " target))))))))))))
+
+(define (render) nil)

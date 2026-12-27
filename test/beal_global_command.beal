@@ -1,0 +1,114 @@
+; BEAL integration tests for the bootstrap's global command overlay.
+; Run via test/test_headless.sh or:
+;   ./build/game --headless --ticks 1 test/beal_global_command.beal
+
+(define test-launch-log (entity-create "test-launch-log"))
+(define project-discovery-state (entity-create "project-discovery-test"))
+(entity-set project-discovery-state "added" #f)
+
+; A BEAL fake whose directory contents change without reloading the application.
+(define (dir-list path)
+  (if (entity-get project-discovery-state "added")
+      (list "fresh_project.beal")
+      nil))
+
+; Replace the metal launch effect with a BEAL recorder in this test program.
+(define (launch-project path)
+  (entity-set test-launch-log "path" path)
+  #t)
+
+(define (expect-equal actual expected message)
+  (if (equal? actual expected)
+      #t
+      (error message)))
+
+(define (list-contains? items needle)
+  (if (null? items)
+      #f
+      (if (equal? (car items) needle)
+          #t
+          (list-contains? (cdr items) needle))))
+
+; Headless BEAL platform fakes for testing mouse click routing through render.
+(define mouse-test-state (entity-create "mouse-test"))
+(entity-set mouse-test-state "position" (list 260 180))
+(entity-set mouse-test-state "pressed" #t)
+
+(define (renderer-size)
+  (list 1280 720))
+
+(define (renderer-mouse-pos)
+  (entity-get mouse-test-state "position"))
+
+(define (mouse-button-pressed? button)
+  (entity-get mouse-test-state "pressed"))
+
+(define (measure-text text scale)
+  (list (* 8 (string-char-length text) scale) (* 16 scale)))
+
+(define (renderer-draw-rect x y w h red green blue alpha filled)
+  #t)
+
+(define (renderer-draw-text text x y red green blue alpha scale)
+  #t)
+
+; Record default-font scoping around engine menu rendering.
+(define font-scope-state (entity-create "font-scope"))
+(define (font-scope-count key)
+  (let ((v (entity-get font-scope-state key)))
+    (if (number? v) v 0)))
+(define (renderer-push-default-font)
+  (entity-set font-scope-state "push" (+ 1 (font-scope-count "push")))
+  #t)
+(define (renderer-pop-font)
+  (entity-set font-scope-state "pop" (+ 1 (font-scope-count "pop")))
+  #t)
+
+(define (update dt)
+  (expect-equal (engine-keybinding-find "command-menu" engine-keybindings)
+                KEY-F1
+                "Command key binding should default to F1")
+
+  (expect-equal (length (engine-project-files)) 17
+                "Initial project catalog should include the built-in projects")
+  (expect-equal (length (engine-command-labels)) 20
+                "Command menu should list launcher, projects, quit and close")
+  (entity-set project-discovery-state "added" #t)
+  (expect-equal (length (engine-project-files)) 18
+                "New BEAL project files should appear without restarting")
+  (expect-equal (list-contains? (engine-command-labels) "Open fresh project")
+                #t
+                "New projects should also appear in command choices")
+  (expect-equal (engine-command-overlay-open?) #f
+                "Command overlay should start closed")
+
+  ; A click selects and immediately performs the same BEAL choice as Enter.
+  (entity-set engine-command-state "open" #t)
+  (entity-set engine-command-state "selected" 0)
+  (engine-command-render)
+  (expect-equal (entity-get test-launch-log "path")
+                "examples/launcher.beal"
+                "Clicking the first command should open the launcher")
+  (expect-equal (entity-get engine-command-state "open") #f
+                "Choosing a command should close the overlay")
+  (expect-equal (font-scope-count "push") 1
+                "Engine menu rendering should push the default font")
+  (expect-equal (font-scope-count "pop") 1
+                "Engine menu rendering should pop the default font")
+  (entity-set mouse-test-state "pressed" #f)
+
+  (entity-set engine-command-state "open" #t)
+  (engine-command-choose 1)
+  (expect-equal (entity-get test-launch-log "path")
+                "BEAL demos/game/ui_showcase.beal"
+                "Choosing a project should launch its path")
+
+  (entity-set engine-command-state "open" #t)
+  (engine-command-choose 19)
+  (expect-equal (entity-get engine-command-state "open") #f
+                "Choosing Close should close the overlay")
+
+  (print "Global BEAL command tests passed"))
+
+(define (render)
+  nil)

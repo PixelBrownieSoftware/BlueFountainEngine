@@ -1,0 +1,49 @@
+; Pure BEAL .tscn converter tests.
+(load-file "beal/core.beal")
+(load-file "beal/prelude.beal")
+(load-file "examples/lib/tscn.beal")
+(load-file "examples/lib/tscn-convert.beal")
+(load-file "test/test_tmp.beal")
+
+(define (tscn-repeat text count acc)
+  (if (<= count 0)
+      acc
+      (tscn-repeat text (- count 1) (string-append acc text))))
+
+(define (update dt)
+  (let ((data (tscn-convert-file "test/fixtures/tscn/sample.tscn"
+                                 "res://sample.tscn")))
+    (assert-equal (tscn-valid? data) #t)
+    (assert-equal (tscn-source data) "res://sample.tscn")
+    (assert-equal (tscn-gd-scene-field data "format") 3)
+    (assert-equal (length (tscn-ext-resources data)) 2)
+    (assert-equal (length (tscn-sub-resources data)) 2)
+    (assert-equal (length (tscn-nodes data)) 2)
+    (let ((root (nth 0 (tscn-nodes data)))
+          (child (nth 1 (tscn-nodes data))))
+      (assert-equal (tscn-node-name root) "Root")
+      (assert-equal (tscn-node-property root "label")
+                    (string-append "Line\nbreak \"quoted\" \\ path"))
+      (assert-equal
+        (tscn-transform3d-origin (tscn-node-property root "transform"))
+        (list 10.5 2 -3.25))
+      (assert-equal (tscn-node-instance child)
+                    (list "ext-resource" "2_def"))
+      (assert-equal (tscn-node-property child "exceptions")
+                    (list "typed-array" "Vector2i" (list "vector2i" 57 74))))
+    (let ((output (bfe-test-tmp "beal-convert-roundtrip.beal")))
+      (assert (tscn-convert-write output data))
+      (let ((loaded (tscn-read-safe output)))
+        (assert-equal (tscn-valid? loaded) #t)
+        (assert-equal (length (tscn-nodes loaded)) 2))))
+
+  ; Long strings use the chunked long-string representation.
+  (let* ((original (tscn-repeat "0123456789" 350 ""))
+         (chunked (tscn-chunk-string original)))
+    (assert-equal (tscn-value-tag chunked) "long-string")
+    (assert (> (length chunked) 1))
+    (assert-equal (tscn-value-string chunked) original))
+
+  (print "BEAL TSCN converter tests passed"))
+
+(define (render) nil)

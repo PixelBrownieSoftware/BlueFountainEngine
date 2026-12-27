@@ -1,0 +1,333 @@
+; BEAL compiler bsfrg top-level multi-file source loader.
+;
+; Resolves top-level (load-file "path") forms recursively before expansion.
+; Loaded paths are de-duplicated to keep module load-file directives (for
+; example expand.beal -> macro.beal) from defining the same forms twice.
+; Only top-level load-file forms are consumed; a nested load-file remains an
+; ordinary call and is rejected later by backends that do not support it.
+
+; Optional host hook invoked for every source file the loader reads. The native
+; runtime installs this to watch dynamic load-file dependencies for live reload.
+(define bsfrg-load-observer #f)
+
+(define (bsfrg-load-notify path)
+  (if bsfrg-load-observer
+      (bsfrg-load-observer path)
+      #t))
+
+(define (bsfrg-load-member? path paths)
+  (cond
+    ((null? paths) #f)
+    ((equal? path (car paths)) #t)
+    (else (bsfrg-load-member? path (cdr paths)))))
+
+(define (bsfrg-load-last-slash text index)
+  (if (< index 0)
+      -1
+      (let ((code (string-byte-code text index)))
+        (if (or (= code 47) (= code 92))
+            index
+            (bsfrg-load-last-slash text (- index 1))))))
+
+(define (bsfrg-load-dirname path)
+  (let ((slash (bsfrg-load-last-slash path (- (string-byte-length path) 1))))
+    (if (< slash 0)
+        ""
+        (if (= slash 0)
+            "/"
+            (string-byte-slice path 0 slash)))))
+
+(define (bsfrg-load-parent-dir dir)
+  (if (if (equal? dir "") #t (equal? dir "/"))
+      #f
+      (let ((slash (bsfrg-load-last-slash dir (- (string-byte-length dir) 1))))
+        (if (< slash 0)
+            ""
+            (if (= slash 0)
+                "/"
+                (string-byte-slice dir 0 slash))))))
+
+(define (bsfrg-load-root-manifest dir)
+  (if (equal? dir "")
+      "manifest.beal"
+      (if (equal? dir "/")
+          "/manifest.beal"
+          (string-append dir "/manifest.beal"))))
+
+(define (bsfrg-load-find-project-root dir)
+  (if (file-exists? (bsfrg-load-root-manifest dir))
+      dir
+      (let ((parent (bsfrg-load-parent-dir dir)))
+        (if parent (bsfrg-load-find-project-root parent) #f))))
+
+(define (bsfrg-load-project-root-for-source file)
+  (if (if (string? file) (< 0 (string-byte-length file)) #f)
+      (let ((found (bsfrg-load-find-project-root (bsfrg-load-dirname file))))
+        (if found found ""))
+      ""))
+
+(define (bsfrg-load-project-join root path)
+  (let ((length (string-byte-length path)))
+    (if (if (equal? root "") #t
+            (or (and (< 0 length)
+                     (let ((code (string-byte-code path 0)))
+                       (or (= code 47) (= code 92))))
+                (and (> length 1)
+                     (= (string-byte-code path 1) 58))))
+        path
+        (let ((last (if (> (string-byte-length root) 0)
+                        (string-byte-code root
+                          (- (string-byte-length root) 1))
+                        0)))
+          (if (or (= last 47) (= last 92))
+              (string-append root path)
+              (string-append root "/" path))))))
+
+(define (bsfrg-load-project-file-arg node root)
+  (if (bsfrg-node-list? node)
+      (let* ((data (bsfrg-node-data node))
+             (items (car data))
+             (tail (cdr data)))
+        (if (and (null? tail)
+                 (pair? items)
+                 (pair? (cdr items))
+                 (null? (cdr (cdr items)))
+                 (bsfrg-node-atom? (car items))
+                 (symbol? (bsfrg-node-data (car items)))
+                 (equal? (bsfrg-node-data (car items)) 'project-file)
+                 (bsfrg-node-atom? (nth 1 items))
+                 (string? (bsfrg-node-data (nth 1 items))))
+            (bsfrg-load-project-join root (bsfrg-node-data (nth 1 items)))
+            #f))
+      #f))
+
+(define (bsfrg-load-form-path form root)
+  (if (bsfrg-node-list? form)
+      (let* ((data (bsfrg-node-data form))
+             (items (car data))
+             (tail (cdr data)))
+        (if (and (null? tail)
+                 (pair? items)
+                 (pair? (cdr items))
+                 (null? (cdr (cdr items)))
+                 (bsfrg-node-atom? (car items))
+                 (symbol? (bsfrg-node-data (car items)))
+                 (let ((op (bsfrg-node-data (car items))))
+                   (or (equal? op 'load-file)
+                       (equal? op 'require))))
+            (let ((arg (nth 1 items)))
+              (if (bsfrg-node-atom? arg)
+                  (if (string? (bsfrg-node-data arg))
+                      (bsfrg-node-data arg)
+                      #f)
+                  (bsfrg-load-project-file-arg arg root)))
+            #f))
+      #f))
+
+(define (bsfrg-load-form-list forms file loaded root acc)
+  (if (null? forms)
+      (list #t (reverse acc) loaded)
+      (let ((included (bsfrg-load-form-path (car forms) root)))
+        (if included
+            (let ((sub (bsfrg-load-file-into included loaded root)))
+              (if (not (nth 0 sub))
+                  (list #f (nth 1 sub) loaded)
+                  (bsfrg-load-form-list
+                    (cdr forms) file (nth 2 sub) root
+                    (append (reverse (nth 1 sub)) acc))))
+            (bsfrg-load-form-list
+              (cdr forms) file loaded root (cons (car forms) acc))))))
+
+(define (bsfrg-load-file-into path loaded root)
+  (bsfrg-load-notify path)
+  (if (bsfrg-load-member? path loaded)
+      (list #t nil loaded)
+      (let ((read (bsfrg-r-read-file-result path)))
+        (if (not (nth 0 read))
+            (list #f read loaded)
+            (bsfrg-load-form-list (nth 1 read) path (cons path loaded) root nil)))))
+
+(define (bsfrg-load-datums nodes)
+  (if (null? nodes)
+      nil
+      (cons (bsfrg->datum (car nodes))
+            (bsfrg-load-datums (cdr nodes)))))
+
+(define (bsfrg-load-trim-trailing-slash path)
+  (if (if (> (string-byte-length path) 1)
+          (let ((code (string-byte-code path (- (string-byte-length path) 1))))
+            (or (= code 47) (= code 92)))
+          #f)
+      (bsfrg-load-trim-trailing-slash
+        (string-byte-slice path 0 (- (string-byte-length path) 1)))
+      path))
+
+(define (bsfrg-load-manifest-path spec)
+  (if (if (string? spec) (< 0 (string-byte-length spec)) #f)
+      (let* ((trimmed (bsfrg-load-trim-trailing-slash spec))
+             (candidate (bsfrg-load-project-join trimmed "manifest.beal")))
+        (if (file-exists? candidate)
+            candidate
+            (if (file-exists? trimmed) trimmed #f)))
+      #f))
+
+(define (bsfrg-load-manifest-field fields key)
+  (if (null? fields)
+      #f
+      (if (pair? fields)
+          (let ((entry (car fields)))
+            (if (and (pair? entry) (equal? (car entry) key))
+                entry
+                (bsfrg-load-manifest-field (cdr fields) key)))
+          #f)))
+
+(define (bsfrg-load-manifest-string-field fields key)
+  (let ((entry (bsfrg-load-manifest-field fields key)))
+    (if (and entry (pair? (cdr entry)) (string? (nth 1 entry)))
+        (nth 1 entry)
+        #f)))
+
+(define (bsfrg-load-manifest-file-list fields)
+  (let ((entry (bsfrg-load-manifest-field fields 'files)))
+    (if entry
+        (let ((value (cdr entry)))
+          (if (and (pair? value) (pair? (car value)))
+              (car value)
+              value))
+        nil)))
+
+(define (bsfrg-load-string-list? items)
+  (if (null? items)
+      #t
+      (if (pair? items)
+          (if (and (string? (car items))
+                   (< 0 (string-byte-length (car items))))
+              (bsfrg-load-string-list? (cdr items))
+              #f)
+          #f)))
+
+(define (bsfrg-load-manifest-paths fields)
+  (let ((files (bsfrg-load-manifest-file-list fields))
+        (entry (bsfrg-load-manifest-string-field fields 'entry)))
+    (cond
+      ((not (null? files))
+       (if (bsfrg-load-string-list? files) files #f))
+      ((string? entry) (list entry))
+      (else #f))))
+
+(define (bsfrg-load-project-files paths loaded root acc)
+  (if (null? paths)
+      (list #t (reverse acc) loaded)
+      (let ((sub (bsfrg-load-file-into
+                   (bsfrg-load-project-join root (car paths)) loaded root)))
+        (if (not (nth 0 sub))
+            (list #f (nth 1 sub) loaded)
+            (bsfrg-load-project-files
+              (cdr paths) (nth 2 sub) root
+              (append (reverse (nth 1 sub)) acc))))))
+
+; Load a manifest project's listed source files in manifest order, preserving
+; the project root for project-file forms. Returns (#t forms manifest-path) or
+; the structured read/io error list used by bsfrg-load-source-result.
+(define (bsfrg-load-project-result spec)
+  (let ((manifest (bsfrg-load-manifest-path spec)))
+    (if (not manifest)
+        (list #f "Could not find project manifest" "io" spec 0 0 0)
+        (let ((read (begin (bsfrg-load-notify manifest)
+                           (bsfrg-r-read-file-result manifest))))
+          (if (not (nth 0 read))
+              read
+              (let ((datums (bsfrg-load-datums (nth 1 read))))
+                (if (not (and (pair? datums)
+                              (pair? (car datums))
+                              (symbol? (car (car datums)))
+                              (equal? (car (car datums)) 'project)))
+                    (list #f "Manifest must be (project ...)" "syntax"
+                          manifest 0 0 0)
+                    (let ((paths (bsfrg-load-manifest-paths (cdr (car datums)))))
+                      (if (not paths)
+                          (list #f "Manifest has no valid files or entry" "syntax"
+                                manifest 0 0 0)
+                          (let* ((root (bsfrg-load-project-root-for-source manifest))
+                                 (res (bsfrg-load-project-files
+                                        paths nil root nil)))
+                            (if (nth 0 res)
+                                (list #t (nth 1 res) manifest)
+                                (nth 1 res))))))))))))
+
+(define (bsfrg-load-source-result path)
+  (let ((root (bsfrg-load-project-root-for-source path)))
+    (let ((res (bsfrg-load-file-into path nil root)))
+      (if (nth 0 res)
+          (list #t (nth 1 res))
+          (nth 1 res)))))
+
+(define (bsfrg-load-bootstrap-file path loaded)
+  (if (file-exists? path)
+      (let ((sub (bsfrg-load-file-into path loaded "")))
+        (if (nth 0 sub)
+            (list #t (nth 1 sub) (nth 2 sub))
+            sub))
+      (list #t nil loaded)))
+
+; Load the BEAL bootstrap (beal/core.beal and beal/prelude.beal) from the
+; current engine root when present.  The engine bootstrap supplies the same
+; macros and list helpers to interpreted and compiled BEAL programs; project
+; manifests do not have to list these shared files explicitly.
+(define (bsfrg-load-bootstrap-into loaded)
+  (let ((core (bsfrg-load-bootstrap-file "beal/core.beal" loaded)))
+    (if (not (nth 0 core))
+        core
+        (let ((prelude (bsfrg-load-bootstrap-file "beal/prelude.beal" (nth 2 core))))
+          (if (not (nth 0 prelude))
+              prelude
+              (list #t
+                    (append (nth 1 core) (nth 1 prelude))
+                    (nth 2 prelude)))))))
+
+(define (bsfrg-load-beal-source-result path)
+  (let* ((root (bsfrg-load-project-root-for-source path))
+         (boot (bsfrg-load-bootstrap-into nil)))
+    (if (not (nth 0 boot))
+        (nth 1 boot)
+        (let ((res (bsfrg-load-file-into path (nth 2 boot) root)))
+          (if (nth 0 res)
+              (list #t (append (nth 1 boot) (nth 1 res)))
+              (nth 1 res))))))
+
+(define (bsfrg-load-beal-project-result spec)
+  (let ((manifest (bsfrg-load-manifest-path spec)))
+    (if (not manifest)
+        (list #f "Could not find project manifest" "io" spec 0 0 0)
+        (let ((boot (bsfrg-load-bootstrap-into nil)))
+          (if (not (nth 0 boot))
+              (nth 1 boot)
+              (let ((read (begin (bsfrg-load-notify manifest)
+                                 (bsfrg-r-read-file-result manifest))))
+                (if (not (nth 0 read))
+                    read
+                    (let ((datums (bsfrg-load-datums (nth 1 read))))
+                      (if (not (and (pair? datums)
+                                    (pair? (car datums))
+                                    (symbol? (car (car datums)))
+                                    (equal? (car (car datums)) 'project)))
+                          (list #f "Manifest must be (project ...)" "syntax"
+                                manifest 0 0 0)
+                          (let ((paths (bsfrg-load-manifest-paths (cdr (car datums)))))
+                            (if (not paths)
+                                (list #f "Manifest has no valid files or entry" "syntax"
+                                      manifest 0 0 0)
+                                (let* ((root (bsfrg-load-project-root-for-source manifest))
+                                       (res (bsfrg-load-project-files
+                                              paths (nth 2 boot) root nil)))
+                                  (if (nth 0 res)
+                                      (list #t
+                                            (append (nth 1 boot) (nth 1 res))
+                                            manifest)
+                                      (nth 1 res))))))))))))))
+
+(define (bsfrg-load-source path)
+  (let ((result (bsfrg-load-source-result path)))
+    (if (nth 0 result)
+        (nth 1 result)
+        (error (nth 1 result)))))

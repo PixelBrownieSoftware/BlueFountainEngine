@@ -1,0 +1,70 @@
+; Small 3D vector / ray helpers written in BEAL (Blue Energy Auxiliary LISP).
+; All vectors are lists of three numbers: (x y z).
+
+(define (v3-add a b)
+  (list (+ (nth 0 a) (nth 0 b))
+        (+ (nth 1 a) (nth 1 b))
+        (+ (nth 2 a) (nth 2 b))))
+
+(define (v3-sub a b)
+  (list (- (nth 0 a) (nth 0 b))
+        (- (nth 1 a) (nth 1 b))
+        (- (nth 2 a) (nth 2 b))))
+
+(define (v3-scale v s)
+  (list (* (nth 0 v) s) (* (nth 1 v) s) (* (nth 2 v) s)))
+
+(define (v3-dot a b)
+  (+ (* (nth 0 a) (nth 0 b))
+     (* (nth 1 a) (nth 1 b))
+     (* (nth 2 a) (nth 2 b))))
+
+(define (v3-cross a b)
+  (list (- (* (nth 1 a) (nth 2 b)) (* (nth 2 a) (nth 1 b)))
+        (- (* (nth 2 a) (nth 0 b)) (* (nth 0 a) (nth 2 b)))
+        (- (* (nth 0 a) (nth 1 b)) (* (nth 1 a) (nth 0 b)))))
+
+(define (v3-length v)
+  (sqrt (v3-dot v v)))
+
+(define (v3-normalize v)
+  (let ((len (v3-length v)))
+    (if (< len 0.0000001)
+        (list 0 0 0)
+        (v3-scale v (/ 1 len)))))
+
+; Slab test for one axis. Returns (tmin tmax) or #f.
+(define (ray3d-slab origin dir lo hi tmin tmax)
+  (if (= dir 0)
+      (if (and (>= origin lo) (<= origin hi))
+          (list tmin tmax)
+          #f)
+      (let ((a (/ (- lo origin) dir))
+            (b (/ (- hi origin) dir)))
+        (let ((near (if (< a b) a b))
+              (far (if (< a b) b a)))
+          (let ((next-min (max near tmin))
+                (next-max (min far tmax)))
+            (if (<= next-min next-max)
+                (list next-min next-max)
+                #f))))))
+
+; Ray vs axis-aligned box; returns entry distance (>= 0) or nil.
+(define (ray3d-aabb origin dir lo hi)
+  (let ((xr (ray3d-slab (nth 0 origin) (nth 0 dir)
+                        (nth 0 lo) (nth 0 hi) -1000000 1000000)))
+    (if xr
+        (let ((yr (ray3d-slab (nth 1 origin) (nth 1 dir)
+                              (nth 1 lo) (nth 1 hi)
+                              (nth 0 xr) (nth 1 xr))))
+          (if yr
+              (let ((zr (ray3d-slab (nth 2 origin) (nth 2 dir)
+                                    (nth 2 lo) (nth 2 hi)
+                                    (nth 0 yr) (nth 1 yr))))
+                (if zr
+                    (if (< (nth 1 zr) 0)
+                        nil
+                        (if (< (nth 0 zr) 0) 0 (nth 0 zr)))
+                    nil))
+              nil))
+        nil)))

@@ -1,0 +1,48 @@
+; Options menu showcase. The reusable options menu is available everywhere on
+; F2 (global command overlay); this demo opens it once on startup in an
+; interactive run and draws a simple animated background behind it.
+;
+; Controls: F2 toggles Options; inside Options use Up/Down, Left/Right, Enter,
+; Q/E for tabs, Delete to clear a binding, R to reset bindings, Esc to close.
+
+(load-file "examples/lib/input.beal")
+(load-file "examples/lib/text-ui.beal")
+
+(define-persistent options-demo-state (entity-create "options-demo-state"))
+(define-persistent options-demo-init
+  (begin
+    (entity-set options-demo-state "opened" #f)
+    (entity-set options-demo-state "time" 0)
+    #t))
+
+(define (update dt)
+  (entity-set options-demo-state "time"
+    (+ dt (entity-get options-demo-state "time")))
+  (if (and (not (entity-get options-demo-state "opened"))
+           (options-renderer-ready?))
+      (begin
+        (entity-set options-demo-state "opened" #t)
+        (options-menu-open engine-options-menu)
+        #t)
+      #t))
+
+(define (options-demo-bar y phase)
+  (let ((offset (* 180 (sin (+ (* phase 0.6) (* y 0.01))))))
+    (renderer-draw-rect (+ 80 offset) y 520 18 44 58 86 255 1)
+    (renderer-draw-rect (+ 130 offset) (+ y 5) 360 8 120 190 255 255 1)))
+
+(define (render)
+  (let ((time (entity-get options-demo-state "time")))
+    (renderer-clear 10 13 20 255)
+    (options-demo-bar 120 (+ time 0.0))
+    (options-demo-bar 180 (+ time 1.0))
+    (options-demo-bar 240 (+ time 2.0))
+    (options-demo-bar 300 (+ time 3.0))
+    (ui-draw-label 40 36 "BlueFountainEngine — Options menu (BEAL)"
+                   900 30 "left" 1 #f)
+    (ui-draw-label 40 74
+      "F2 opens Options anywhere. Tabs: Video, Audio, Controls, Back. Mouse and controller work too."
+      1180 22 "left" 1 #f)
+    (ui-draw-label 40 684
+      "Video: window mode, resolution, vsync   Audio: master/music/sfx   Controls: rebind keyboard, mouse, gamepad"
+      1220 22 "left" 1 #f)))

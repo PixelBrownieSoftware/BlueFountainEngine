@@ -1,0 +1,806 @@
+; BEAL-owned SVG parsing and vector shape construction.
+;
+; XML scanning, attributes, colors, transforms, path commands, curve/primitive
+; flattening and output sizing live here. C only provides the generic polygon
+; rasterizer (vector_raster.c) and texture upload.
+
+(define svg-pi 3.14159265358979323846)
+
+(define (svg-abs value) (if (< value 0) (- 0 value) value))
+
+(define (svg-ws? code)
+  (or (= code 32) (= code 9) (= code 10) (= code 11) (= code 12) (= code 13)))
+
+(define (svg-sep? code) (or (svg-ws? code) (= code 44)))
+
+(define (svg-alpha? code)
+  (or (and (>= code 65) (<= code 90)) (and (>= code 97) (<= code 122))))
+
+(define (svg-alnum? code)
+  (or (svg-alpha? code) (and (>= code 48) (<= code 57))))
+
+(define (svg-upper code)
+  (if (and (>= code 97) (<= code 122)) (- code 32) code))
+
+(define (svg-digit? code) (and (>= code 48) (<= code 57)))
+
+(define (svg-hex-nibble code)
+  (cond
+    ((and (>= code 48) (<= code 57)) (- code 48))
+    ((and (>= code 65) (<= code 70)) (+ 10 (- code 65)))
+    ((and (>= code 97) (<= code 102)) (+ 10 (- code 97)))
+    (else -1)))
+
+(define (svg-hex2-at text pos)
+  (let ((hi (svg-hex-nibble (string-byte-code text pos)))
+        (lo (svg-hex-nibble (string-byte-code text (+ pos 1)))))
+    (if (or (< hi 0) (< lo 0)) -1 (+ (* hi 16) lo))))
+
+(define (svg-skip-ws-loop text length pos)
+  (if (and (< pos length) (svg-ws? (string-byte-code text pos)))
+      (svg-skip-ws-loop text length (+ pos 1))
+      pos))
+
+(define (svg-skip-ws text length pos)
+  (svg-skip-ws-loop text length pos))
+
+(define (svg-skip-sep-loop text length pos)
+  (if (and (< pos length) (svg-sep? (string-byte-code text pos)))
+      (svg-skip-sep-loop text length (+ pos 1))
+      pos))
+
+(define (svg-skip-sep text length pos)
+  (svg-skip-sep-loop text length pos))
+
+(define (svg-find-byte-loop text length code pos)
+  (if (>= pos length)
+      -1
+      (if (= (string-byte-code text pos) code)
+          pos
+          (svg-find-byte-loop text length code (+ pos 1)))))
+
+(define (svg-find-byte text code start)
+  (let ((length (string-byte-length text)))
+    (if (or (< start 0) (>= start length))
+        -1
+        (svg-find-byte-loop text length code start))))
+
+(define (svg-match-loop text text-length needle needle-length index offset)
+  (if (>= offset needle-length)
+      #t
+      (if (>= (+ index offset) text-length)
+          #f
+          (if (= (string-byte-code text (+ index offset))
+                 (string-byte-code needle offset))
+              (svg-match-loop text text-length needle needle-length
+                              index (+ offset 1))
+              #f))))
+
+(define (svg-string-match? text index needle)
+  (let ((tl (string-byte-length text))
+        (nl (string-byte-length needle)))
+    (if (or (< index 0) (> (+ index nl) tl))
+        #f
+        (svg-match-loop text tl needle nl index 0))))
+
+(define (svg-find-string-loop text needle start index)
+  (let ((tl (string-byte-length text)))
+    (if (> (+ index (string-byte-length needle)) tl)
+        -1
+        (if (svg-string-match? text index needle)
+            index
+            (svg-find-string-loop text needle start (+ index 1))))))
+
+(define (svg-find-string text needle start)
+  (let ((tl (string-byte-length text)))
+    (if (or (< start 0) (> start tl))
+        -1
+        (svg-find-string-loop text needle start start))))
+
+(define (svg-parse-int-digits text length pos value)
+  (if (and (< pos length) (svg-digit? (string-byte-code text pos)))
+      (svg-parse-int-digits text length (+ pos 1)
+        (+ (* value 10) (- (string-byte-code text pos) 48)))
+      (list value pos)))
+
+(define (svg-parse-frac-digits text length pos value scale)
+  (if (and (< pos length) (svg-digit? (string-byte-code text pos)))
+      (svg-parse-frac-digits text length (+ pos 1)
+        (+ value (* (- (string-byte-code text pos) 48) scale))
+        (* scale 0.1))
+      (list value pos)))
+
+(define (svg-pow10 exponent)
+  (if (<= exponent 0) 1 (* 10 (svg-pow10 (- exponent 1)))))
+
+(define (svg-number-at text length start)
+  (let* ((p (svg-skip-sep text length start))
+         (code (if (< p length) (string-byte-code text p) -1))
+         (sign-code (if (or (= code 45) (= code 43)) code 0))
+         (pos (if (= sign-code 0) p (+ p 1)))
+         (int-res (svg-parse-int-digits text length pos 0))
+         (value1 (nth 0 int-res))
+         (pos1 (nth 1 int-res))
+         (had-int (> pos1 pos))
+         (dot? (and (< pos1 length) (= (string-byte-code text pos1) 46)))
+         (pos2 (if dot? (+ pos1 1) pos1))
+         (frac-res (if dot?
+                       (svg-parse-frac-digits text length pos2 value1 0.1)
+                       (list value1 pos2)))
+         (value2 (nth 0 frac-res))
+         (pos3 (nth 1 frac-res))
+         (had-frac (> pos3 pos2)))
+    (if (not (or had-int had-frac))
+        (list #f 0 p)
+        (let* ((value3 (if (= sign-code 45) (- 0 value2) value2))
+               (e-code (if (< pos3 length) (string-byte-code text pos3) -1))
+               (has-e (or (= e-code 101) (= e-code 69))))
+          (if (not has-e)
+              (list #t value3 pos3)
+              (let* ((sgn-pos (+ pos3 1))
+                     (sgn-code (if (< sgn-pos length)
+                                   (string-byte-code text sgn-pos) -1))
+                     (has-sgn (or (= sgn-code 45) (= sgn-code 43)))
+                     (neg-exp (= sgn-code 45))
+                     (digits-pos (if has-sgn (+ sgn-pos 1) sgn-pos))
+                     (exp-res (svg-parse-int-digits text length digits-pos 0))
+                     (exp-digits (nth 0 exp-res))
+                     (end-pos (nth 1 exp-res)))
+                (if (= end-pos digits-pos)
+                    (list #t value3 pos3)
+                    (let* ((exp0 (* (if neg-exp -1 1) exp-digits))
+                           (exp (if (> exp0 308) 308
+                                    (if (< exp0 -308) -308 exp0)))
+                           (value4 (if (= exp 0)
+                                       value3
+                                       (if (> exp 0)
+                                           (* value3 (svg-pow10 exp))
+                                           (/ value3 (svg-pow10 (- 0 exp)))))))
+                      (list #t value4 end-pos)))))))))
+
+(define (svg-number-value text)
+  (let ((r (svg-number-at text (string-byte-length text) 0)))
+    (if (nth 0 r) (nth 1 r) 0)))
+
+(define (svg-parse-length-text text)
+  (if (not (string? text))
+      (list #f 0)
+      (let* ((length (string-byte-length text))
+             (r (svg-number-at text length 0)))
+        (if (not (nth 0 r))
+            (list #f 0)
+            (let* ((pos (svg-skip-ws text length (nth 2 r)))
+                   (rem (- length pos)))
+              (if (or (= rem 0)
+                      (and (= rem 2)
+                           (let ((suffix (string-byte-slice text pos length)))
+                             (or (equal? suffix "px") (equal? suffix "pt")))))
+                  (list #t (nth 1 r))
+                  (list #f 0)))))))
+
+(define (svg-parse-color text)
+  (if (not (string? text))
+      #f
+      (let* ((length (string-byte-length text))
+             (p (svg-skip-ws text length 0)))
+        (if (>= p length)
+            #f
+            (let ((value (string-byte-slice text p length)))
+              (cond
+                ((or (equal? value "none") (equal? value "transparent"))
+                 (list 0 0 0 0))
+                ((equal? value "white") (list 1 1 1 1))
+                ((equal? value "black") (list 0 0 0 1))
+                ((= (string-byte-code value 0) 35)
+                 (let ((vlen (string-byte-length value)))
+                   (cond
+                     ((= vlen 4)
+                      (let ((r (svg-hex-nibble (string-byte-code value 1)))
+                            (g (svg-hex-nibble (string-byte-code value 2)))
+                            (b (svg-hex-nibble (string-byte-code value 3))))
+                        (if (or (< r 0) (< g 0) (< b 0))
+                            #f
+                            (list (/ (* r 17) 255)
+                                  (/ (* g 17) 255)
+                                  (/ (* b 17) 255)
+                                  1))))
+                     ((>= vlen 7)
+                      (let ((r (svg-hex2-at value 1))
+                            (g (svg-hex2-at value 3))
+                            (b (svg-hex2-at value 5)))
+                        (if (or (< r 0) (< g 0) (< b 0))
+                            #f
+                            (list (/ r 255) (/ g 255) (/ b 255) 1))))
+                     (else #f))))
+                (else #f)))))))
+
+(define (svg-identity-matrix) (list 1 0 0 1 0 0))
+
+(define (svg-matrix-mul a b)
+  (list (+ (* (nth 0 a) (nth 0 b)) (* (nth 2 a) (nth 1 b)))
+        (+ (* (nth 1 a) (nth 0 b)) (* (nth 3 a) (nth 1 b)))
+        (+ (* (nth 0 a) (nth 2 b)) (* (nth 2 a) (nth 3 b)))
+        (+ (* (nth 1 a) (nth 2 b)) (* (nth 3 a) (nth 3 b)))
+        (+ (+ (* (nth 0 a) (nth 4 b)) (* (nth 2 a) (nth 5 b))) (nth 4 a))
+        (+ (+ (* (nth 1 a) (nth 4 b)) (* (nth 3 a) (nth 5 b))) (nth 5 a))))
+
+(define (svg-transform-point matrix x y)
+  (list (+ (+ (* (nth 0 matrix) x) (* (nth 2 matrix) y)) (nth 4 matrix))
+        (+ (+ (* (nth 1 matrix) x) (* (nth 3 matrix) y)) (nth 5 matrix))))
+
+(define (svg-skip-paren text length pos)
+  (let ((close (svg-find-byte-loop text length 41 pos)))
+    (if (< close 0) length (+ close 1))))
+
+(define (svg-parse-transform text)
+  (let ((length (string-byte-length text)))
+    (letrec
+      ((loop
+        (lambda (pos result)
+          (let ((p (svg-skip-sep text length pos)))
+            (if (>= p length)
+                result
+                (cond
+                  ((svg-string-match? text p "matrix(")
+                   (let* ((r1 (svg-number-at text length (+ p 7)))
+                          (a (nth 1 r1)) (p1 (nth 2 r1))
+                          (r2 (svg-number-at text length p1))
+                          (b (nth 1 r2)) (p2 (nth 2 r2))
+                          (r3 (svg-number-at text length p2))
+                          (c (nth 1 r3)) (p3 (nth 2 r3))
+                          (r4 (svg-number-at text length p3))
+                          (d (nth 1 r4)) (p4 (nth 2 r4))
+                          (r5 (svg-number-at text length p4))
+                          (e (nth 1 r5)) (p5 (nth 2 r5))
+                          (r6 (svg-number-at text length p5))
+                          (f (nth 1 r6)) (p6 (nth 2 r6))
+                          (end (svg-skip-paren text length p6)))
+                     (loop end (svg-matrix-mul result (list a b c d e f)))))
+                  ((svg-string-match? text p "translate(")
+                   (let* ((r1 (svg-number-at text length (+ p 10)))
+                          (tx (nth 1 r1)) (p1 (nth 2 r1))
+                          (r2 (svg-number-at text length p1))
+                          (ty (nth 1 r2)) (p2 (nth 2 r2))
+                          (end (svg-skip-paren text length p2)))
+                     (loop end (svg-matrix-mul result
+                                               (list 1 0 0 1 tx ty)))))
+                  ((svg-string-match? text p "scale(")
+                   (let* ((r1 (svg-number-at text length (+ p 6)))
+                          (sx (nth 1 r1)) (p1 (nth 2 r1))
+                          (r2 (svg-number-at text length p1))
+                          (sy0 (nth 1 r2)) (p2 (nth 2 r2))
+                          (sy (if (and (= sy0 0)
+                                       (< p2 length)
+                                       (= (string-byte-code text p2) 41))
+                                  sx sy0))
+                          (end (svg-skip-paren text length p2)))
+                     (loop end (svg-matrix-mul result
+                                               (list sx 0 0 sy 0 0)))))
+                  (else (loop (+ p 1) result))))))))
+      (loop 0 (svg-identity-matrix)))))
+
+(define (svg-parse-viewbox-attr value)
+  (if (not value)
+      (list #f 0 0 128 128)
+      (let* ((length (string-byte-length value))
+             (r1 (svg-number-at value length 0))
+             (x (nth 1 r1)) (p1 (nth 2 r1))
+             (r2 (svg-number-at value length p1))
+             (y (nth 1 r2)) (p2 (nth 2 r2))
+             (r3 (svg-number-at value length p2))
+             (w (nth 1 r3)) (p3 (nth 2 r3))
+             (r4 (svg-number-at value length p3))
+             (h (nth 1 r4)))
+        (list (and (> w 0) (> h 0)) x y w h))))
+
+(define (svg-read-root-info src)
+  (let ((length (string-byte-length src))
+        (default (list 0 0 128 128 128 128)))
+    (let ((svg-pos (svg-find-string src "<svg" 0)))
+      (if (< svg-pos 0)
+          default
+          (let ((end (svg-find-byte src 62 (+ svg-pos 4))))
+            (if (< end 0)
+                default
+                (let* ((tag (string-byte-slice src svg-pos (+ end 1)))
+                       (vb-attr (svg-find-attr tag "viewBox"))
+                       (width-attr (svg-find-attr tag "width"))
+                       (height-attr (svg-find-attr tag "height"))
+                       (vb (svg-parse-viewbox-attr vb-attr))
+                       (width0 (if width-attr
+                                   (let ((r (svg-parse-length-text width-attr)))
+                                     (if (nth 0 r) (nth 1 r) 128))
+                                   128))
+                       (height0 (if height-attr
+                                    (let ((r (svg-parse-length-text height-attr)))
+                                      (if (nth 0 r) (nth 1 r) 128))
+                                    128))
+                       (has-vb (and (nth 0 vb)
+                                    (> (nth 3 vb) 0)
+                                    (> (nth 4 vb) 0)))
+                       (vb-x (if has-vb (nth 1 vb) 0))
+                       (vb-y (if has-vb (nth 2 vb) 0))
+                       (vb-w (if has-vb (nth 3 vb)
+                                 (if (> width0 0) width0 128)))
+                       (vb-h (if has-vb (nth 4 vb)
+                                 (if (> height0 0) height0 128))))
+                  (list vb-x vb-y vb-w vb-h width0 height0))))))))
+
+(define (svg-clamp-size-dimension value)
+  (let ((v (if (< value 1) 1 value)))
+    (if (> v 2048) 2048 v)))
+
+(define (svg-size-dims info)
+  (list (svg-clamp-size-dimension (ceil (nth 2 info)))
+        (svg-clamp-size-dimension (ceil (nth 3 info)))))
+
+(define (svg-raster-dims info)
+  (let* ((w0 (ceil (nth 2 info)))
+         (h0 (ceil (nth 3 info)))
+         (w (if (< w0 1) 1 w0))
+         (h (if (< h0 1) 1 h0)))
+    (if (or (> w 2048) (> h 2048))
+        (let* ((maxdim (if (> w h) w h))
+               (scale (/ 2048 maxdim))
+               (sw (floor (* w scale)))
+               (sh (floor (* h scale))))
+          (list (if (< sw 1) 1 sw) (if (< sh 1) 1 sh)))
+        (list w h))))
+
+(define (svg-find-attr-loop tag length name name-length from)
+  (let ((pos (svg-find-string tag name from)))
+    (if (< pos 0)
+        #f
+        (let* ((prev (if (> pos 0) (string-byte-code tag (- pos 1)) -1))
+               (left-ok (or (= pos 0)
+                            (not (or (svg-alnum? prev) (= prev 95) (= prev 45)))))
+               (q0 (+ pos name-length))
+               (q (svg-skip-ws tag length q0)))
+          (if (and left-ok (< q length) (= (string-byte-code tag q) 61))
+              (let* ((q1 (svg-skip-ws tag length (+ q 1)))
+                     (quote-code (if (< q1 length)
+                                     (string-byte-code tag q1) -1)))
+                (if (or (= quote-code 34) (= quote-code 39))
+                    (let ((end (svg-find-byte-loop tag length quote-code (+ q1 1))))
+                      (if (< end 0)
+                          #f
+                          (string-byte-slice tag (+ q1 1) end)))
+                    #f))
+              (svg-find-attr-loop tag length name name-length
+                                  (+ pos name-length)))))))
+
+(define (svg-find-attr tag name)
+  (svg-find-attr-loop tag (string-byte-length tag) name
+                      (string-byte-length name) 0))
+
+(define (svg-subpath-add sub x y)
+  (let ((pts (nth 1 sub)))
+    (if (and (pair? pts)
+             (< (svg-abs (- (nth 1 pts) x)) 0.00001)
+             (< (svg-abs (- (nth 0 pts) y)) 0.00001))
+        sub
+        (list (nth 0 sub) (cons y (cons x pts))))))
+
+(define (svg-subpath-add-xform sub matrix x y)
+  (let ((pt (svg-transform-point matrix x y)))
+    (svg-subpath-add sub (nth 0 pt) (nth 1 pt))))
+
+(define (svg-subpath-new-from matrix x y)
+  (let ((pt (svg-transform-point matrix x y)))
+    (svg-subpath-add (list #f nil) (nth 0 pt) (nth 1 pt))))
+
+(define (svg-cubic-flatten-loop sub matrix x0 y0 x1 y1 x2 y2 x3 y3 i)
+  (if (> i 18)
+      sub
+      (let* ((t (/ i 18))
+             (u (- 1 t))
+             (px (+ (+ (+ (* u u u x0) (* 3 u u t x1))
+                        (* 3 u t t x2))
+                     (* t t t x3)))
+             (py (+ (+ (+ (* u u u y0) (* 3 u u t y1))
+                        (* 3 u t t y2))
+                     (* t t t y3))))
+        (svg-cubic-flatten-loop
+          (svg-subpath-add-xform sub matrix px py)
+          matrix x0 y0 x1 y1 x2 y2 x3 y3 (+ i 1)))))
+
+(define (svg-cubic-flatten sub matrix x0 y0 x1 y1 x2 y2 x3 y3)
+  (svg-cubic-flatten-loop sub matrix x0 y0 x1 y1 x2 y2 x3 y3 1))
+
+(define (svg-quad-flatten-loop sub matrix x0 y0 x1 y1 x2 y2 i)
+  (if (> i 14)
+      sub
+      (let* ((t (/ i 14))
+             (u (- 1 t))
+             (px (+ (+ (* u u x0) (* 2 u t x1)) (* t t x2)))
+             (py (+ (+ (* u u y0) (* 2 u t y1)) (* t t y2))))
+        (svg-quad-flatten-loop
+          (svg-subpath-add-xform sub matrix px py)
+          matrix x0 y0 x1 y1 x2 y2 (+ i 1)))))
+
+(define (svg-quad-flatten sub matrix x0 y0 x1 y1 x2 y2)
+  (svg-quad-flatten-loop sub matrix x0 y0 x1 y1 x2 y2 1))
+
+(define (svg-circle-subpath matrix cx cy radius)
+  (letrec
+    ((loop
+      (lambda (i sub)
+        (if (>= i 48)
+            (list #t (nth 1 sub))
+            (let* ((a (/ (* i (+ svg-pi svg-pi)) 48))
+                   (px (+ cx (* (cos a) radius)))
+                   (py (+ cy (* (sin a) radius))))
+              (loop (+ i 1)
+                    (svg-subpath-add-xform sub matrix px py)))))))
+    (loop 0 (list #f nil))))
+
+(define (svg-rect-subpath matrix x y width height)
+  (let* ((sub (list #f nil))
+         (sub (svg-subpath-add-xform sub matrix x y))
+         (sub (svg-subpath-add-xform sub matrix (+ x width) y))
+         (sub (svg-subpath-add-xform sub matrix (+ x width) (+ y height)))
+         (sub (svg-subpath-add-xform sub matrix x (+ y height))))
+    (list #t (nth 1 sub))))
+
+(define (svg-skip-until-alpha text length pos)
+  (if (or (>= pos length)
+          (svg-alpha? (string-byte-code text pos)))
+      pos
+      (svg-skip-until-alpha text length (+ pos 1))))
+
+(define (svg-path-finish sub path)
+  (if sub (cons sub path) path))
+
+(define (svg-finalize-sub sub)
+  (list (nth 0 sub) (reverse (nth 1 sub))))
+
+(define (svg-finalize-subs subs)
+  (if (null? subs)
+      nil
+      (cons (svg-finalize-sub (car subs))
+            (svg-finalize-subs (cdr subs)))))
+
+(define (svg-parse-path-data d matrix)
+  (let ((length (string-byte-length d)))
+    (letrec
+      ((parse
+        (lambda (pos cx cy sx sy last-cx last-cy prev-cmd cmd sub path)
+          (let ((p (svg-skip-sep d length pos)))
+            (if (>= p length)
+                (reverse (svg-path-finish sub path))
+                (let ((code (string-byte-code d p)))
+                  (if (svg-alpha? code)
+                      (if (= (svg-upper code) 90)
+                          (let* ((has-sub (if sub #t #f))
+                                 (closed-sub (if has-sub
+                                                 (list #t (nth 1 sub))
+                                                 sub))
+                                 (next-cx (if has-sub sx cx))
+                                 (next-cy (if has-sub sy cy)))
+                            (parse (+ p 1) next-cx next-cy sx sy
+                                   last-cx last-cy 90 0 closed-sub path))
+                          (command code (+ p 1) cx cy sx sy
+                                   last-cx last-cy prev-cmd sub path))
+                      (if (= cmd 0)
+                          (reverse (svg-path-finish sub path))
+                          (command cmd p cx cy sx sy
+                                   last-cx last-cy prev-cmd sub path))))))))
+       (command
+        (lambda (code pos cx cy sx sy last-cx last-cy prev-cmd sub path)
+          (let ((upper (svg-upper code))
+                (rel (and (>= code 97) (<= code 122))))
+            (cond
+              ((= upper 77)
+               (let* ((r1 (svg-number-at d length pos))
+                      (nx0 (nth 1 r1)) (p1 (nth 2 r1))
+                      (r2 (svg-number-at d length p1))
+                      (ny0 (nth 1 r2)) (p2 (nth 2 r2))
+                      (nx (if rel (+ cx nx0) nx0))
+                      (ny (if rel (+ cy ny0) ny0))
+                      (path1 (if sub (cons sub path) path))
+                      (new-sub (svg-subpath-new-from matrix nx ny))
+                      (next-cmd (if rel 108 76)))
+                 (parse p2 nx ny nx ny last-cx last-cy
+                        76 next-cmd new-sub path1)))
+              (else
+               (let ((sub (if sub
+                              sub
+                              (svg-subpath-new-from matrix cx cy))))
+                 (cond
+                   ((= upper 76)
+                    (let* ((r1 (svg-number-at d length pos))
+                           (nx0 (nth 1 r1)) (p1 (nth 2 r1))
+                           (r2 (svg-number-at d length p1))
+                           (ny0 (nth 1 r2)) (p2 (nth 2 r2))
+                           (nx (if rel (+ cx nx0) nx0))
+                           (ny (if rel (+ cy ny0) ny0))
+                           (sub1 (svg-subpath-add-xform sub matrix nx ny)))
+                      (parse p2 nx ny sx sy last-cx last-cy
+                             76 code sub1 path)))
+                   ((= upper 72)
+                    (let* ((r1 (svg-number-at d length pos))
+                           (nx0 (nth 1 r1)) (p1 (nth 2 r1))
+                           (nx (if rel (+ cx nx0) nx0))
+                           (sub1 (svg-subpath-add-xform sub matrix nx cy)))
+                      (parse p1 nx cy sx sy last-cx last-cy
+                             72 code sub1 path)))
+                   ((= upper 86)
+                    (let* ((r1 (svg-number-at d length pos))
+                           (ny0 (nth 1 r1)) (p1 (nth 2 r1))
+                           (ny (if rel (+ cy ny0) ny0))
+                           (sub1 (svg-subpath-add-xform sub matrix cx ny)))
+                      (parse p1 cx ny sx sy last-cx last-cy
+                             86 code sub1 path)))
+                   ((= upper 67)
+                    (let* ((r1 (svg-number-at d length pos))
+                           (x1a (nth 1 r1)) (p1 (nth 2 r1))
+                           (r2 (svg-number-at d length p1))
+                           (y1a (nth 1 r2)) (p2 (nth 2 r2))
+                           (r3 (svg-number-at d length p2))
+                           (x2a (nth 1 r3)) (p3 (nth 2 r3))
+                           (r4 (svg-number-at d length p3))
+                           (y2a (nth 1 r4)) (p4 (nth 2 r4))
+                           (r5 (svg-number-at d length p4))
+                           (x3a (nth 1 r5)) (p5 (nth 2 r5))
+                           (r6 (svg-number-at d length p5))
+                           (y3a (nth 1 r6)) (p6 (nth 2 r6))
+                           (x1 (if rel (+ cx x1a) x1a))
+                           (y1 (if rel (+ cy y1a) y1a))
+                           (x2 (if rel (+ cx x2a) x2a))
+                           (y2 (if rel (+ cy y2a) y2a))
+                           (x3 (if rel (+ cx x3a) x3a))
+                           (y3 (if rel (+ cy y3a) y3a))
+                           (sub1 (svg-cubic-flatten sub matrix
+                                    cx cy x1 y1 x2 y2 x3 y3)))
+                      (parse p6 x3 y3 sx sy x2 y2 67 code sub1 path)))
+                   ((= upper 83)
+                    (let* ((x1 (if (or (= prev-cmd 67) (= prev-cmd 83))
+                                   (- (* 2 cx) last-cx) cx))
+                           (y1 (if (or (= prev-cmd 67) (= prev-cmd 83))
+                                   (- (* 2 cy) last-cy) cy))
+                           (r1 (svg-number-at d length pos))
+                           (x2a (nth 1 r1)) (p1 (nth 2 r1))
+                           (r2 (svg-number-at d length p1))
+                           (y2a (nth 1 r2)) (p2 (nth 2 r2))
+                           (r3 (svg-number-at d length p2))
+                           (x3a (nth 1 r3)) (p3 (nth 2 r3))
+                           (r4 (svg-number-at d length p3))
+                           (y3a (nth 1 r4)) (p4 (nth 2 r4))
+                           (x2 (if rel (+ cx x2a) x2a))
+                           (y2 (if rel (+ cy y2a) y2a))
+                           (x3 (if rel (+ cx x3a) x3a))
+                           (y3 (if rel (+ cy y3a) y3a))
+                           (sub1 (svg-cubic-flatten sub matrix
+                                    cx cy x1 y1 x2 y2 x3 y3)))
+                      (parse p4 x3 y3 sx sy x2 y2 83 code sub1 path)))
+                   ((= upper 81)
+                    (let* ((r1 (svg-number-at d length pos))
+                           (x1a (nth 1 r1)) (p1 (nth 2 r1))
+                           (r2 (svg-number-at d length p1))
+                           (y1a (nth 1 r2)) (p2 (nth 2 r2))
+                           (r3 (svg-number-at d length p2))
+                           (x2a (nth 1 r3)) (p3 (nth 2 r3))
+                           (r4 (svg-number-at d length p3))
+                           (y2a (nth 1 r4)) (p4 (nth 2 r4))
+                           (x1 (if rel (+ cx x1a) x1a))
+                           (y1 (if rel (+ cy y1a) y1a))
+                           (x2 (if rel (+ cx x2a) x2a))
+                           (y2 (if rel (+ cy y2a) y2a))
+                           (sub1 (svg-quad-flatten sub matrix
+                                    cx cy x1 y1 x2 y2)))
+                      (parse p4 x2 y2 sx sy x1 y1 81 code sub1 path)))
+                   ((= upper 84)
+                    (let* ((x1 (if (or (= prev-cmd 81) (= prev-cmd 84))
+                                   (- (* 2 cx) last-cx) cx))
+                           (y1 (if (or (= prev-cmd 81) (= prev-cmd 84))
+                                   (- (* 2 cy) last-cy) cy))
+                           (r1 (svg-number-at d length pos))
+                           (x2a (nth 1 r1)) (p1 (nth 2 r1))
+                           (r2 (svg-number-at d length p1))
+                           (y2a (nth 1 r2)) (p2 (nth 2 r2))
+                           (x2 (if rel (+ cx x2a) x2a))
+                           (y2 (if rel (+ cy y2a) y2a))
+                           (sub1 (svg-quad-flatten sub matrix
+                                    cx cy x1 y1 x2 y2)))
+                      (parse p2 x2 y2 sx sy x1 y1 84 code sub1 path)))
+                   (else
+                    (let ((next (svg-skip-until-alpha d length pos)))
+                      (parse next cx cy sx sy last-cx last-cy
+                             upper code sub path)))))))))))
+      (parse 0 0 0 0 0 0 0 0 0 #f nil))))
+
+(define (svg-attr-length-or tag name fallback)
+  (let ((attr (svg-find-attr tag name)))
+    (if attr
+        (let ((r (svg-parse-length-text attr)))
+          (if (nth 0 r) (nth 1 r) fallback))
+        fallback)))
+
+(define (svg-parse-opacity tag)
+  (let ((attr (svg-find-attr tag "opacity")))
+    (if attr (svg-number-value attr) 1)))
+
+(define (svg-parse-stroke-width tag)
+  (let ((attr (svg-find-attr tag "stroke-width")))
+    (if attr
+        (let ((r (svg-parse-length-text attr)))
+          (if (nth 0 r) (nth 1 r) 1))
+        1)))
+
+(define (svg-parse-shape tag name)
+  (let* ((transform-attr (svg-find-attr tag "transform"))
+         (matrix (if transform-attr
+                     (svg-parse-transform transform-attr)
+                     (svg-identity-matrix)))
+         (opacity (svg-parse-opacity tag))
+         (fill-attr (svg-find-attr tag "fill"))
+         (stroke-attr (svg-find-attr tag "stroke"))
+         (fill0 (if fill-attr
+                    (let ((c (svg-parse-color fill-attr)))
+                      (if c c (list 0 0 0 1)))
+                    (list 0 0 0 1)))
+         (stroke0 (if stroke-attr
+                      (let ((c (svg-parse-color stroke-attr)))
+                        (if c c (list 0 0 0 0)))
+                      (list 0 0 0 0)))
+         (fill (list (nth 0 fill0) (nth 1 fill0) (nth 2 fill0)
+                     (* (nth 3 fill0) opacity)))
+         (stroke (list (nth 0 stroke0) (nth 1 stroke0) (nth 2 stroke0)
+                       (* (nth 3 stroke0) opacity)))
+         (stroke-width (svg-parse-stroke-width tag))
+         (subpaths
+           (cond
+             ((equal? name "path")
+              (let ((d (svg-find-attr tag "d")))
+                (if d (svg-parse-path-data d matrix) nil)))
+             ((equal? name "circle")
+              (let ((cx (svg-attr-length-or tag "cx" 0))
+                    (cy (svg-attr-length-or tag "cy" 0))
+                    (r (svg-attr-length-or tag "r" 0)))
+                (if (> r 0)
+                    (list (svg-circle-subpath matrix cx cy r))
+                    nil)))
+             ((equal? name "rect")
+              (let ((x (svg-attr-length-or tag "x" 0))
+                    (y (svg-attr-length-or tag "y" 0))
+                    (width (svg-attr-length-or tag "width" 0))
+                    (height (svg-attr-length-or tag "height" 0)))
+                (if (and (> width 0) (> height 0))
+                    (list (svg-rect-subpath matrix x y width height))
+                    nil)))
+             (else nil))))
+    (if (pair? subpaths)
+        (list (nth 0 fill) (nth 1 fill) (nth 2 fill) (nth 3 fill)
+              (nth 0 stroke) (nth 1 stroke) (nth 2 stroke) (nth 3 stroke)
+              stroke-width
+              (svg-finalize-subs subpaths))
+        nil)))
+
+(define (svg-tag-name-end text length pos)
+  (if (or (>= pos length)
+          (let ((code (string-byte-code text pos)))
+            (or (svg-ws? code) (= code 62) (= code 47))))
+      pos
+      (svg-tag-name-end text length (+ pos 1))))
+
+(define (svg-parse-shapes-loop text length pos shapes)
+  (if (>= pos length)
+      (reverse shapes)
+      (let ((open (svg-find-byte-loop text length 60 pos)))
+        (if (< open 0)
+            (reverse shapes)
+            (if (svg-string-match? text open "<!--")
+                (let ((close (svg-find-string text "-->" (+ open 4))))
+                  (svg-parse-shapes-loop text length
+                    (if (< close 0) length (+ close 3)) shapes))
+                (let ((tag-start (svg-skip-ws text length (+ open 1))))
+                  (if (or (>= tag-start length)
+                          (let ((code (string-byte-code text tag-start)))
+                            (or (= code 47) (= code 33) (= code 63))))
+                      (svg-parse-shapes-loop text length (+ open 1) shapes)
+                      (let* ((name-end (svg-tag-name-end text length tag-start))
+                             (tag-end (svg-find-byte-loop text length 62 open)))
+                        (if (< tag-end 0)
+                            (reverse shapes)
+                            (let* ((name (string-byte-slice text tag-start name-end))
+                                   (is-shape (or (equal? name "path")
+                                                 (equal? name "circle")
+                                                 (equal? name "rect"))))
+                              (if is-shape
+                                  (let* ((tag (string-byte-slice text open (+ tag-end 1)))
+                                         (shape (svg-parse-shape tag name))
+                                         (shapes1 (if shape (cons shape shapes) shapes)))
+                                    (svg-parse-shapes-loop text length
+                                      (+ tag-end 1) shapes1))
+                                  (svg-parse-shapes-loop text length
+                                    (+ tag-end 1) shapes))))))))))))
+
+(define (svg-parse-shapes text)
+  (svg-parse-shapes-loop text (string-byte-length text) 0 nil))
+
+(define (svg-parse-document text)
+  (let* ((info (svg-read-root-info text))
+         (dims (svg-raster-dims info))
+         (out-w (nth 0 dims))
+         (out-h (nth 1 dims))
+         (vb-w (nth 2 info))
+         (vb-h (nth 3 info))
+         (scale-x (/ out-w vb-w))
+         (scale-y (/ out-h vb-h))
+         (shapes (svg-parse-shapes text)))
+    (list out-w out-h scale-x scale-y shapes)))
+
+(define (svg-path? path)
+  (if (not (string? path))
+      #f
+      (let ((length (string-byte-length path)))
+        (if (< length 4)
+            #f
+            (let ((ext (string-byte-slice path (- length 4) length)))
+              (or (equal? ext ".svg") (equal? ext ".SVG")
+                  (equal? ext ".Svg") (equal? ext ".sVg")
+                  (equal? ext ".svG") (equal? ext ".SVg")
+                  (equal? ext ".sVG") (equal? ext ".SvG")))))))
+
+(define (svg-file-info path)
+  (let ((text (file-read path)))
+    (if (string? text)
+        (svg-read-root-info text)
+        nil)))
+
+(define (svg-file-size path)
+  (let ((info (svg-file-info path)))
+    (if info
+        (svg-size-dims info)
+        nil)))
+
+(define (svg-file-document path)
+  (let ((text (file-read path)))
+    (if (string? text)
+        (svg-parse-document text)
+        nil)))
+
+(define (svg-stage-subpath sub)
+  (let ((points (nth 1 sub)))
+    (append (list (/ (length points) 2) (if (nth 0 sub) 1 0))
+            points)))
+
+(define (svg-stage-subpaths subs)
+  (if (null? subs)
+      nil
+      (append (svg-stage-subpath (car subs))
+              (svg-stage-subpaths (cdr subs)))))
+
+(define (svg-stage-shape shape)
+  (let ((subs (nth 9 shape)))
+    (append
+      (list (nth 0 shape) (nth 1 shape) (nth 2 shape) (nth 3 shape)
+            (nth 4 shape) (nth 5 shape) (nth 6 shape) (nth 7 shape)
+            (nth 8 shape) (length subs))
+      (svg-stage-subpaths subs))))
+
+(define (svg-stage-shapes shapes)
+  (if (null? shapes)
+      nil
+      (append (svg-stage-shape (car shapes))
+              (svg-stage-shapes (cdr shapes)))))
+
+(define (svg-stage-document shapes)
+  (cons (length shapes) (svg-stage-shapes shapes)))
+
+(define (svg-load-rgba path use-palette)
+  (if (not (nh-active))
+      0
+      (let ((doc (svg-file-document path)))
+        (if (not doc)
+            0
+            (let* ((width (nth 0 doc))
+                   (height (nth 1 doc))
+                   (scale-x (nth 2 doc))
+                   (scale-y (nth 3 doc))
+                   (shapes (nth 4 doc))
+                   (stage (svg-stage-document shapes)))
+              (host-r3d-stage-reset)
+              (runtime3d-stage-list stage)
+              (native-host-call nh-op-renderer-load-vector
+                width height scale-x scale-y (if use-palette 1 0)))))))

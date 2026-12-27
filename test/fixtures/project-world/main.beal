@@ -1,0 +1,3 @@
+(define project-fixture-loaded #t)
+(define (update dt) nil)
+(define (render) nil)

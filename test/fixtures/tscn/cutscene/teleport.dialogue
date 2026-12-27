@@ -1,0 +1,6 @@
+~ start
+do play_anim("jump_a")
+do wait(1.0)
+do play_anim("jump_b")
+do wait(0.5)
+=> END

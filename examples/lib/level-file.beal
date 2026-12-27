@@ -1,0 +1,83 @@
+; Platformer level data format ("bfe-level-v1"):
+;   ("bfe-level-v1" name (world-w world-h) (spawn-x spawn-y)
+;    ((x y w h) ...) ((x y w h) ...))
+; Fields: tag, name, world size, spawn point, platforms, goals.
+
+(define (level-list? value)
+  (or (null? value) (and (pair? value) (level-list? (cdr value)))))
+
+(define (level-number? value)
+  (and (number? value) (= value value)))
+
+(define (level-rect? rect)
+  (and (level-list? rect) (= (length rect) 4)
+       (level-number? (nth 0 rect)) (level-number? (nth 1 rect))
+       (number? (nth 2 rect)) (> (nth 2 rect) 0)
+       (number? (nth 3 rect)) (> (nth 3 rect) 0)))
+
+(define (level-rect-list? rects)
+  (if (null? rects)
+      #t
+      (and (level-rect? (car rects))
+           (level-rect-list? (cdr rects)))))
+
+(define (level-point? point)
+  (and (level-list? point) (= (length point) 2)
+       (level-number? (nth 0 point)) (level-number? (nth 1 point))))
+
+(define (level-world? world)
+  (and (level-point? world)
+       (> (nth 0 world) 0) (> (nth 1 world) 0)))
+
+(define (level-valid? data)
+  (and (level-list? data) (= (length data) 6)
+       (equal? (nth 0 data) "bfe-level-v1")
+       (string? (nth 1 data))
+       (level-world? (nth 2 data))
+       (level-point? (nth 3 data))
+       (level-rect-list? (nth 4 data))
+       (level-rect-list? (nth 5 data))))
+
+(define (level-make name world spawn platforms goals)
+  (list "bfe-level-v1" name world spawn platforms goals))
+
+(define (level-name data) (nth 1 data))
+(define (level-world data) (nth 2 data))
+(define (level-spawn data) (nth 3 data))
+(define (level-platforms data) (nth 4 data))
+(define (level-goals data) (nth 5 data))
+
+(define (level-default)
+  (list "bfe-level-v1" "Demo room" (list 2560 720) (list 180 492)
+        (list (list 300 490 190 24)
+              (list 590 390 190 24)
+              (list 880 290 170 24)
+              (list 1250 490 220 24)
+              (list 1650 390 200 24)
+              (list 2050 490 220 24))
+        (list (list 2420 540 80 80))))
+
+(define (level-read-safe path)
+  (if (not (file-exists? path))
+      nil
+      (let ((data (read-data-file path)))
+        (if (level-valid? data) data nil))))
+
+(define (level-read path)
+  (let ((data (level-read-safe path)))
+    (if data data (error (string-append "Level file: invalid or missing: " path)))))
+
+(define (level-write path data)
+  (if (level-valid? data)
+      (file-write path (write-data data))
+      (error "Level file: refusing to write invalid level data")))
+
+(define (level-rect-contains? rect x y)
+  (and (>= x (nth 0 rect)) (< x (+ (nth 0 rect) (nth 2 rect)))
+       (>= y (nth 1 rect)) (< y (+ (nth 1 rect) (nth 3 rect)))))
+
+(define (level-overlap? a b)
+  (and (< (nth 0 a) (+ (nth 0 b) (nth 2 b)))
+       (> (+ (nth 0 a) (nth 2 a)) (nth 0 b))
+       (< (nth 1 a) (+ (nth 1 b) (nth 3 b)))
+       (> (+ (nth 1 a) (nth 3 a)) (nth 1 b))))

@@ -1,0 +1,22 @@
+; BEAL core/prelude tests: macros, list helpers, and self-extension.
+(load-file "beal/core.beal")
+(load-file "beal/prelude.beal")
+
+(define (update dt)
+  (assert-equal (when #t (+ 1 2)) 3)
+  (assert-equal (unless #t 3) nil)
+  (assert-equal (case 2 ((1) "one") ((2 3) "two-or-three") (else "other"))
+                "two-or-three")
+  (assert-equal (let-destructure (((a b) (list 10 20))) (+ a b)) 30)
+  (let ((total 0))
+    (dotimes (i 4) (set! total (+ total i)))
+    (assert-equal total 6))
+  (assert-equal (foldl (lambda (acc x) (+ acc x)) 0 (list 1 2 3 4)) 10)
+  (assert-equal (cadr (list "a" "b")) "b")
+  (assert-equal (length (member 2 (list 1 2 3))) 2)
+  ; Lisp writes itself: define a new macro at runtime and use it.
+  (load-string "(defmacro (twice x) `(+ ,x ,x))")
+  (assert-equal (eval '(twice 21)) 42)
+  (print "BEAL core tests passed"))
+
+(define (render) nil)

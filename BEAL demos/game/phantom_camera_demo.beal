@@ -1,0 +1,109 @@
+; Phantom-Camera-inspired 3D virtual camera demo, written in BEAL.
+;
+; Demonstrates: following a moving target with damping + limits, a second
+; higher-priority camera that transitions in/out with easing, and camera shake.
+;
+; Controls: 1 Follow cam   2 Wide cam   3 Shake   Space toggle cameras   R reset
+
+(load-file "examples/lib/input.beal")
+(load-file "examples/lib/text-ui.beal")
+(load-file "examples/lib/math3d.beal")
+(load-file "examples/lib/camera3d.beal")
+(load-file "examples/lib/phantom-camera.beal")
+
+(define-persistent phantom-demo-state (entity-create "phantom-demo-state"))
+
+(define-persistent phantom-demo-init
+  (let ((mgr (phantom-manager-create))
+        (target (entity-create "phantom-demo-target"))
+        (follow (phantom-camera-create 0.65 0.34 11 0 1.6 0))
+        (wide (phantom-camera-create -0.55 0.42 22 0 1.2 0)))
+    (entity-set target "x" 0) (entity-set target "y" 0) (entity-set target "z" 0)
+    (phantom-camera-set-fov follow 55)
+    (phantom-camera-set-damping follow 3.5)
+    (phantom-camera-set-follow follow target 0 1.6 0)
+    (phantom-camera-set-limits follow (list -7 7 0 4 -7 7))
+    (phantom-camera-set-transition follow 0.8)
+    (phantom-camera-set-priority follow 0)
+    (phantom-camera-set-fov wide 58)
+    (phantom-camera-set-transition wide 1.1)
+    (phantom-camera-set-priority wide 10)
+    (phantom-camera-set-enabled wide #f)
+    (phantom-manager-add mgr follow)
+    (phantom-manager-add mgr wide)
+    (entity-set phantom-demo-state "mgr" mgr)
+    (entity-set phantom-demo-state "target" target)
+    (entity-set phantom-demo-state "follow" follow)
+    (entity-set phantom-demo-state "wide" wide)
+    (entity-set phantom-demo-state "time" 0)
+    (entity-set phantom-demo-state "wide-on" #f)
+    (entity-set phantom-demo-state "status" "Follow camera active - press 2 for wide")
+    (phantom-manager-update mgr 0.016)
+    #t))
+
+(define (update dt)
+  (let* ((time (+ (entity-get phantom-demo-state "time") dt))
+         (target (entity-get phantom-demo-state "target"))
+         (mgr (entity-get phantom-demo-state "mgr"))
+         (wide (entity-get phantom-demo-state "wide")))
+    (entity-set phantom-demo-state "time" time)
+    (entity-set target "x" (* 5.5 (sin (* time 0.65))))
+    (entity-set target "z" (* 3.2 (cos (* time 0.45))))
+    (if (or (key-pressed? KEY-SPACE) (key-pressed? KEY-2))
+        (begin
+          (phantom-camera-set-enabled wide #t)
+          (entity-set phantom-demo-state "wide-on" #t)
+          (entity-set phantom-demo-state "status" "Wide camera (priority 10) active")))
+    (if (key-pressed? KEY-1)
+        (begin
+          (phantom-camera-set-enabled wide #f)
+          (entity-set phantom-demo-state "wide-on" #f)
+          (entity-set phantom-demo-state "status" "Follow camera active")))
+    (if (key-pressed? KEY-3)
+        (begin
+          (phantom-camera-shake (phantom-manager-active mgr) 0.5 14 0.6)
+          (entity-set phantom-demo-state "status" "Camera shake triggered")))
+    (if (key-pressed? KEY-R)
+        (begin
+          (entity-set target "x" 0) (entity-set target "z" 0)
+          (phantom-camera-set-enabled wide #f)
+          (entity-set phantom-demo-state "wide-on" #f)
+          (phantom-manager-transition-to mgr (entity-get phantom-demo-state "follow") 0)
+          (entity-set phantom-demo-state "status" "Reset to follow camera")))
+    (phantom-manager-update mgr dt)))
+
+(define (render)
+  (let ((mgr (entity-get phantom-demo-state "mgr"))
+        (target (entity-get phantom-demo-state "target")))
+    (renderer-clear 10 12 18 255)
+    (renderer3d-set-viewport 0 0 0 0)
+    (renderer3d-set-clear 0.05 0.06 0.09 1)
+    (phantom-manager-begin mgr)
+    (renderer3d-set-ambient 0.34 0.36 0.42)
+    (renderer3d-set-light 0.45 0.82 0.36 0.94 0.90 0.84)
+    (renderer3d-set-shader "default")
+    (renderer3d-draw-primitive "plane" 0 -0.03 0 30 1 30 0 0 0 0.20 0.23 0.28 1)
+    ; Fixed landmarks to show camera motion / limits.
+    (renderer3d-draw-primitive "cube" -7 1 0 2 2 2 0 20 0 0.32 0.36 0.42 1)
+    (renderer3d-draw-primitive "cube" 7 1 0 2 2 2 0 -20 0 0.32 0.36 0.42 1)
+    (renderer3d-draw-primitive "cube" 0 0.5 -6 10 1 1 0 0 0 0.28 0.31 0.36 1)
+    (renderer3d-draw-primitive "cube" 0 0.5 6 10 1 1 0 0 0 0.28 0.31 0.36 1)
+    ; Moving follow target.
+    (renderer3d-draw-primitive "sphere"
+      (entity-get target "x") 1.1 (entity-get target "z")
+      1.8 1.8 1.8 0 0 0 0.30 0.82 0.96 1)
+    (renderer3d-draw-primitive "pyramid"
+      (entity-get target "x") 2.5 (entity-get target "z")
+      0.8 1.2 0.8 0 35 0 0.98 0.72 0.28 1)
+    (renderer3d-end)
+    (ui-draw-label 20 18 "BlueFountainEngine — Phantom-Camera-style virtual cameras (BEAL)"
+                   1100 28 "left" 1 #f)
+    (ui-draw-label 20 52
+      "1 Follow cam   2 Wide cam   3 Shake   Space toggle   R reset"
+      1100 22 "left" 1 #f)
+    (ui-draw-label 20 76 (entity-get phantom-demo-state "status")
+                   1100 22 "left" 1 #f)
+    (ui-draw-label 20 100
+      (string-append "Follow damping + limits  |  priority switch with eased transition  |  shake"
+                     (if (entity-get phantom-demo-state "wide-on") "  [WIDE]" "  [FOLLOW]"))
+      1220 22 "left" 1 #f)))

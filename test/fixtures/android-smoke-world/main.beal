@@ -1,0 +1,69 @@
+; Android emulator smoke-test project.
+; Writes lifecycle, render-size and touch diagnostics to a relative file in the
+; app-private bundle root so adb can inspect them with `run-as`.
+
+(define smoke-log-path "android-smoke-log.txt")
+(define smoke-frames 0)
+(define smoke-size-logged #f)
+(define smoke-project-logged #f)
+
+(define (smoke-log text)
+  (file-append smoke-log-path (string-append text "\n")))
+
+(define (smoke-log-touch kind slot x y)
+  (smoke-log
+    (string-append
+      kind
+      " slot=" (write-to-string slot)
+      " x=" (write-to-string x)
+      " y=" (write-to-string y)
+      " count=" (write-to-string (touch-count))
+      " active=" (write-to-string (touch-active? slot))
+      " pos=" (write-to-string (touch-pos slot))
+      " pressure=" (write-to-string (touch-pressure slot)))))
+
+(define (log-boot)
+  (file-write smoke-log-path "")
+  (smoke-log (string-append "BOOT project=" (write-to-string (project-id))))
+  (smoke-log (string-append "MAIN=" (write-to-string (project-file "main.beal"))))
+  (smoke-log (string-append "RENDERER-AVAILABLE="
+                            (write-to-string (renderer-available?)))))
+
+(log-boot)
+
+(define (on-touch-down slot x y)
+  (smoke-log-touch "TOUCH-DOWN" slot x y))
+
+(define (on-touch-move slot x y)
+  (smoke-log-touch "TOUCH-MOVE" slot x y))
+
+(define (on-touch-up slot x y)
+  (smoke-log-touch "TOUCH-UP" slot x y))
+
+(define (on-touch-cancel slot x y)
+  (smoke-log-touch "TOUCH-CANCEL" slot x y))
+
+(define (update dt)
+  (set! smoke-frames (+ smoke-frames 1))
+  (if (not smoke-size-logged)
+      (begin
+        (smoke-log (string-append "SIZE=" (write-to-string (renderer-size))))
+        (set! smoke-size-logged #t)
+        #t)
+      #t)
+  (if (and (not smoke-project-logged) (>= smoke-frames 30))
+      (begin
+        (smoke-log (string-append "UPDATED frames="
+                                  (write-to-string smoke-frames)))
+        (set! smoke-project-logged #t)
+        #t)
+      #t)
+  #t)
+
+(define (render)
+  (renderer-clear 14 20 32 255)
+  ; Keep the smoke rectangle clear of phone status/navigation bar overlays in
+  ; the default windowed Android launch.
+  (renderer-draw-rect 32 400 320 160 36 122 224 255)
+  (renderer-draw-text "BFE Android Smoke" 32 580 240 244 255 255 2)
+  (renderer-draw-text "Tap or swipe to log touch events" 32 640 180 205 235 255 1))

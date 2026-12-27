@@ -1,0 +1,435 @@
+; Lightweight reusable object pool for BEAL.
+;
+; A pool owns a list of preallocated BEAL entities (items). Game code stores
+; per-object state directly on an item with entity-get / entity-set. Acquiring
+; and releasing only flips item metadata and intrusive free/active list
+; pointers, so the hot path does not create entities, environments or
+; free-list cons cells. Active items are kept on a doubly-linked list for
+; O(active) iteration over sparse pools; large pools grow in batches.
+;
+; Quick start:
+;   (define bullets (pool-create "bullet" 256))
+;   (define b (pool-acquire bullets))
+;   (if b (entity-set b "x" 10))
+;   (pool-release bullets b)
+;
+; Policy:
+;   "grow"   - allocate more items when the free list is empty (default):
+;              one at a time for tiny pools (< 16), then in batches scaled to
+;              pool size. max-capacity 0 is unlimited; positive caps growth.
+;   "reject" - return nil when the pool is full. max-capacity is ignored.
+;
+; Lifecycle hooks (optional, passed to pool-create):
+;   reset-fn   (lambda (item) ...) called on every successful acquire before
+;              the item is returned to the caller.
+;   release-fn (lambda (item) ...) called after an item is returned to the
+;              free list (including pool-clear).
+;
+; Stale references:
+;   Every acquired item carries a monotonically increasing generation. Use
+;   (pool-acquire-handle pool) -> (item generation) and
+;   (pool-release-handle pool handle) when references can outlive one use, or
+;   store (pool-item-generation item) yourself and pass it to
+;   (pool-release pool item generation). A stale release is rejected.
+;
+; Reserved item keys: fields beginning with "__pool-" are managed by this
+; library. Do not read or write them from game code.
+
+; ---------------------------------------------------------------------------
+; Pool ids
+; ---------------------------------------------------------------------------
+
+(define-persistent pool-id-counter (entity-create "pool-id-counter"))
+(define-persistent pool-id-counter-init
+  (entity-set pool-id-counter "next" 1))
+
+(define (pool-next-id)
+  (let ((id (entity-get pool-id-counter "next")))
+    (entity-set pool-id-counter "next" (+ id 1))
+    id))
+
+; ---------------------------------------------------------------------------
+; Creation
+; ---------------------------------------------------------------------------
+
+(define (pool-valid-hook? hook)
+  (or (not hook) (callable? hook)))
+
+(define (pool-check-hook hook label)
+  (if (pool-valid-hook? hook)
+      #t
+      (error (string-append "Object pool: " label " must be callable or nil"))))
+
+(define (pool-make-slot name pool-id index)
+  (let ((item (entity-create
+                (string-append name "#" (write-to-string index)))))
+    (entity-set item "__pool-id" pool-id)
+    (entity-set item "__pool-index" index)
+    (entity-set item "__pool-generation" 0)
+    (entity-set item "__pool-active" #f)
+    (entity-set item "__pool-next" nil)
+    (entity-set item "__pool-active-next" nil)
+    (entity-set item "__pool-active-prev" nil)
+    item))
+
+(define (pool-make-slots name pool-id count index acc)
+  (if (>= index count)
+      acc
+      (pool-make-slots name pool-id count (+ index 1)
+        (cons (pool-make-slot name pool-id index) acc))))
+
+; Build slots start..end-1 in index order.
+(define (pool-make-range name pool-id start end index acc)
+  (if (>= index end)
+      (reverse acc)
+      (pool-make-range name pool-id start end (+ index 1)
+        (cons (pool-make-slot name pool-id index) acc))))
+
+(define (pool-link-slots slots)
+  (if (null? slots)
+      nil
+      (begin
+        (entity-set (car slots) "__pool-next"
+          (if (null? (cdr slots)) nil (car (cdr slots))))
+        (pool-link-slots (cdr slots)))))
+
+(define (pool-create name capacity &optional (policy "grow") (max-capacity 0)
+                      reset-fn release-fn)
+  (if (not (string? name))
+      (error "Object pool: name must be a string")
+      nil)
+  (if (< (string-byte-length name) 1)
+      (error "Object pool: name cannot be empty")
+      nil)
+  (if (not (and (integer? capacity) (>= capacity 0)))
+      (error "Object pool: capacity must be a non-negative integer")
+      nil)
+  (if (not (or (equal? policy "grow") (equal? policy "reject")))
+      (error "Object pool: policy must be \"grow\" or \"reject\"")
+      nil)
+  (if (not (and (integer? max-capacity) (>= max-capacity 0)))
+      (error "Object pool: max-capacity must be a non-negative integer")
+      nil)
+  (if (and (> max-capacity 0) (< max-capacity capacity))
+      (error "Object pool: max-capacity cannot be smaller than capacity")
+      nil)
+  (pool-check-hook reset-fn "reset-fn")
+  (pool-check-hook release-fn "release-fn")
+  (let* ((pool-id (pool-next-id))
+         (slots (pool-make-range name pool-id 0 capacity 0 nil))
+         (pool (entity-create name)))
+    (pool-link-slots slots)
+    (entity-set pool "name" name)
+    (entity-set pool "id" pool-id)
+    (entity-set pool "policy" policy)
+    (entity-set pool "initial-capacity" capacity)
+    (entity-set pool "max-capacity" max-capacity)
+    (entity-set pool "capacity" capacity)
+    (entity-set pool "slots" slots)
+    (entity-set pool "free-head" (if (null? slots) nil (car slots)))
+    (entity-set pool "active-head" nil)
+    (entity-set pool "active" 0)
+    (entity-set pool "peak" 0)
+    (entity-set pool "overflows" 0)
+    (entity-set pool "grown" 0)
+    (entity-set pool "rejected" 0)
+    (entity-set pool "invalid-releases" 0)
+    (entity-set pool "double-releases" 0)
+    (entity-set pool "stale-releases" 0)
+    (entity-set pool "reset" reset-fn)
+    (entity-set pool "release" release-fn)
+    pool))
+
+; ---------------------------------------------------------------------------
+; Acquire / release
+; ---------------------------------------------------------------------------
+
+(define (pool-call-reset pool item)
+  (let ((hook (entity-get pool "reset")))
+    (if hook (hook item) nil)))
+
+; Hot path is inlined here to avoid helper-call environments per bullet.
+(define (pool-activate-item pool item)
+  (let* ((generation (+ 1 (entity-get item "__pool-generation")))
+         (active (+ 1 (entity-get pool "active")))
+         (peak (entity-get pool "peak"))
+         (old-head (entity-get pool "active-head"))
+         (hook (entity-get pool "reset")))
+    (entity-set item "__pool-generation" generation)
+    (entity-set item "__pool-active" #t)
+    (entity-set item "__pool-active-next" old-head)
+    (entity-set item "__pool-active-prev" nil)
+    (if old-head
+        (entity-set old-head "__pool-active-prev" item)
+        nil)
+    (entity-set pool "active-head" item)
+    (entity-set pool "active" active)
+    (if (> active peak)
+        (entity-set pool "peak" active)
+        nil)
+    (if hook (hook item) nil)
+    item))
+
+; Growth allocates a small batch once the pool is past the tiny-pool range:
+; exact +1 growth for capacities < 16 preserves fine-grained pool sizing, while
+; larger pools avoid repeated O(n) append/list copying and entity creation churn.
+(define (pool-grow-room capacity maximum)
+  (let* ((step (if (< capacity 16) 1 (min capacity 128)))
+         (room (if (> maximum 0) (- maximum capacity) step)))
+    (if (< room step) room step)))
+
+(define (pool-grow-items pool)
+  (let* ((capacity (entity-get pool "capacity"))
+         (maximum (entity-get pool "max-capacity"))
+         (room (pool-grow-room capacity maximum)))
+    (if (or (<= room 0) (and (> maximum 0) (>= capacity maximum)))
+        nil
+        (let* ((pool-id (entity-get pool "id"))
+               (name (entity-get pool "name"))
+               (items (pool-make-range name pool-id capacity
+                                       (+ capacity room) capacity nil)))
+          (pool-link-slots items)
+          (entity-set pool "slots"
+            (append (entity-get pool "slots") items))
+          (entity-set pool "free-head" (car items))
+          (entity-set pool "capacity" (+ capacity room))
+          (entity-set pool "grown" (+ room (entity-get pool "grown")))
+          items))))
+
+(define (pool-reject pool)
+  (entity-set pool "rejected" (+ 1 (entity-get pool "rejected")))
+  nil)
+
+(define (pool-acquire-empty pool)
+  (entity-set pool "overflows" (+ 1 (entity-get pool "overflows")))
+  (if (equal? (entity-get pool "policy") "grow")
+      (let ((maximum (entity-get pool "max-capacity"))
+            (capacity (entity-get pool "capacity")))
+        (if (or (= maximum 0) (< capacity maximum))
+            (let ((grown (pool-grow-items pool)))
+              (if grown
+                  (pool-acquire pool)
+                  (pool-reject pool)))
+            (pool-reject pool)))
+      (pool-reject pool)))
+
+(define (pool-acquire pool)
+  (let ((head (entity-get pool "free-head")))
+    (if head
+        (let* ((next (entity-get head "__pool-next"))
+               (generation (+ 1 (entity-get head "__pool-generation")))
+               (active (+ 1 (entity-get pool "active")))
+               (peak (entity-get pool "peak"))
+               (old-head (entity-get pool "active-head"))
+               (hook (entity-get pool "reset")))
+          (entity-set pool "free-head" next)
+          (entity-set head "__pool-generation" generation)
+          (entity-set head "__pool-active" #t)
+          (entity-set head "__pool-active-next" old-head)
+          (entity-set head "__pool-active-prev" nil)
+          (if old-head
+              (entity-set old-head "__pool-active-prev" head)
+              nil)
+          (entity-set pool "active-head" head)
+          (entity-set pool "active" active)
+          (if (> active peak)
+              (entity-set pool "peak" active)
+              nil)
+          (if hook (hook head) nil)
+          head)
+        (pool-acquire-empty pool))))
+
+(define (pool-release pool item &optional generation)
+  (if (not (= (entity-get item "__pool-id") (entity-get pool "id")))
+      (begin
+        (entity-set pool "invalid-releases"
+          (+ 1 (entity-get pool "invalid-releases")))
+        #f)
+      (if (not (entity-get item "__pool-active"))
+          (begin
+            (entity-set pool "double-releases"
+              (+ 1 (entity-get pool "double-releases")))
+            #f)
+          (if (and generation
+                   (not (= (entity-get item "__pool-generation") generation)))
+              (begin
+                (entity-set pool "stale-releases"
+                  (+ 1 (entity-get pool "stale-releases")))
+                #f)
+              (let ((prev (entity-get item "__pool-active-prev"))
+                    (next (entity-get item "__pool-active-next")))
+                (entity-set item "__pool-active" #f)
+                (if prev
+                    (entity-set prev "__pool-active-next" next)
+                    (entity-set pool "active-head" next))
+                (if next
+                    (entity-set next "__pool-active-prev" prev)
+                    nil)
+                (entity-set item "__pool-next" (entity-get pool "free-head"))
+                (entity-set pool "free-head" item)
+                (entity-set pool "active" (- (entity-get pool "active") 1))
+                (let ((hook (entity-get pool "release")))
+                  (if hook (hook item) nil))
+                #t)))))
+
+; Return every active item to the free list. Call the release hook for each
+; item that was active. Returns the number of items recalled.
+(define (pool-clear-active-list item acc)
+  (if (null? item)
+      acc
+      (let ((next (entity-get item "__pool-active-next")))
+        (entity-set item "__pool-active" #f)
+        (entity-set item "__pool-active-next" nil)
+        (entity-set item "__pool-active-prev" nil)
+        (pool-clear-active-list next (cons item acc)))))
+
+(define (pool-clear pool)
+  (let ((slots (entity-get pool "slots"))
+        (active-items (pool-clear-active-list
+                        (entity-get pool "active-head") nil))
+        (hook (entity-get pool "release")))
+    (pool-link-slots slots)
+    (entity-set pool "free-head" (if (null? slots) nil (car slots)))
+    (entity-set pool "active-head" nil)
+    (entity-set pool "active" 0)
+    (if hook
+        (pool-call-release-list hook active-items)
+        nil)
+    (length active-items)))
+
+(define (pool-call-release-list hook items)
+  (if (null? items)
+      nil
+      (begin
+        (hook (car items))
+        (pool-call-release-list hook (cdr items)))))
+
+; ---------------------------------------------------------------------------
+; Item inspection / iteration
+; ---------------------------------------------------------------------------
+
+(define (pool-item-active? item)
+  (entity-get item "__pool-active"))
+
+(define (pool-item-generation item)
+  (entity-get item "__pool-generation"))
+
+(define (pool-item-index item)
+  (entity-get item "__pool-index"))
+
+(define (pool-item-pool-id item)
+  (entity-get item "__pool-id"))
+
+(define (pool-item-valid? pool item generation)
+  (and (number? generation)
+       (pool-item-active? item)
+       (= (pool-item-pool-id item) (entity-get pool "id"))
+       (= (pool-item-generation item) generation)))
+
+(define (pool-items pool)
+  (entity-get pool "slots"))
+
+; Active items are kept on an intrusive doubly-linked list so sparse pools
+; iterate only live objects instead of scanning the full capacity.
+(define (pool-active-items-loop item acc)
+  (if (null? item)
+      acc
+      (pool-active-items-loop (entity-get item "__pool-active-next")
+        (cons item acc))))
+
+(define (pool-active-items pool)
+  (if (<= (entity-get pool "active") 0)
+      nil
+      (pool-active-items-loop (entity-get pool "active-head") nil)))
+
+; Call fn with each active item. Returns the active count. Releasing the
+; current item inside fn is safe because release leaves active-next intact.
+(define (pool-each pool fn)
+  (if (<= (entity-get pool "active") 0)
+      0
+      (pool-each-active (entity-get pool "active-head") fn 0)))
+
+(define (pool-each-active item fn count)
+  (if (null? item)
+      count
+      (if (entity-get item "__pool-active")
+          (begin
+            (fn item)
+            (pool-each-active (entity-get item "__pool-active-next")
+                              fn (+ count 1)))
+          (pool-each-active (entity-get item "__pool-active-next")
+                            fn count))))
+
+; ---------------------------------------------------------------------------
+; Handles (item + generation) for references that outlive one use
+; ---------------------------------------------------------------------------
+
+(define (pool-acquire-handle pool)
+  (let ((item (pool-acquire pool)))
+    (if item
+        (list item (pool-item-generation item))
+        nil)))
+
+(define (pool-handle-item handle)
+  (car handle))
+
+(define (pool-handle-generation handle)
+  (nth 1 handle))
+
+(define (pool-handle-valid? pool handle)
+  (and (pair? handle)
+       (pair? (cdr handle))
+       (pool-item-valid? pool (car handle) (nth 1 handle))))
+
+(define (pool-release-handle pool handle)
+  (if (and (pair? handle) (pair? (cdr handle)))
+      (pool-release pool (car handle) (nth 1 handle))
+      #f))
+
+; ---------------------------------------------------------------------------
+; Stats / configuration queries
+; ---------------------------------------------------------------------------
+
+(define (pool-name pool) (entity-get pool "name"))
+(define (pool-policy pool) (entity-get pool "policy"))
+(define (pool-capacity pool) (entity-get pool "capacity"))
+(define (pool-max-capacity pool) (entity-get pool "max-capacity"))
+(define (pool-active-count pool) (entity-get pool "active"))
+(define (pool-free-count pool)
+  (- (entity-get pool "capacity") (entity-get pool "active")))
+(define (pool-peak pool) (entity-get pool "peak"))
+(define (pool-overflow-count pool) (entity-get pool "overflows"))
+(define (pool-grown-count pool) (entity-get pool "grown"))
+(define (pool-rejected-count pool) (entity-get pool "rejected"))
+(define (pool-invalid-release-count pool)
+  (entity-get pool "invalid-releases"))
+(define (pool-double-release-count pool)
+  (entity-get pool "double-releases"))
+(define (pool-stale-release-count pool)
+  (entity-get pool "stale-releases"))
+
+(define (pool-set-reset! pool hook)
+  (pool-check-hook hook "reset-fn")
+  (entity-set pool "reset" hook)
+  #t)
+
+(define (pool-set-release! pool hook)
+  (pool-check-hook hook "release-fn")
+  (entity-set pool "release" hook)
+  #t)
+
+(define (pool-stats pool)
+  (list
+    (list "name" (pool-name pool))
+    (list "policy" (pool-policy pool))
+    (list "capacity" (pool-capacity pool))
+    (list "active" (pool-active-count pool))
+    (list "free" (pool-free-count pool))
+    (list "peak" (pool-peak pool))
+    (list "max-capacity" (pool-max-capacity pool))
+    (list "overflows" (pool-overflow-count pool))
+    (list "grown" (pool-grown-count pool))
+    (list "rejected" (pool-rejected-count pool))
+    (list "invalid-releases" (pool-invalid-release-count pool))
+    (list "double-releases" (pool-double-release-count pool))
+    (list "stale-releases" (pool-stale-release-count pool))))

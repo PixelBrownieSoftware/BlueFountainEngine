@@ -1,0 +1,67 @@
+; Phantom-camera (3D virtual camera manager) logic tests.
+(load-file "beal/core.beal")
+(load-file "beal/prelude.beal")
+(load-file "examples/lib/phantom-camera.beal")
+
+(define (update dt)
+  (let ((mgr (phantom-manager-create))
+        (cam-a (phantom-camera-create 0.5 0.3 10 0 1 0))
+        (cam-b (phantom-camera-create -0.5 0.4 5 2 2 2))
+        (target (entity-create "phantom-target")))
+    (entity-set target "x" 0) (entity-set target "y" 0) (entity-set target "z" 0)
+    (phantom-camera-set-priority cam-a 0)
+    (phantom-camera-set-priority cam-b 2)
+    (phantom-camera-set-enabled cam-b #f)
+    (phantom-camera-set-transition cam-b 1.0)
+    (phantom-manager-add mgr cam-a)
+    (phantom-manager-add mgr cam-b)
+    (phantom-manager-update mgr 0.016)
+    (assert (eq? (phantom-manager-active mgr) cam-a))
+    (assert-equal (nth 0 (phantom-manager-state mgr)) 0.5)
+    (assert-equal (nth 2 (phantom-manager-state mgr)) 10)
+
+    ; Follow + damping + limits
+    (phantom-camera-set-follow cam-a target 0 1 0)
+    (phantom-camera-set-damping cam-a 5)
+    (phantom-camera-set-limits cam-a (list -10 10 -10 10 -10 10))
+    (entity-set target "x" 20)
+    (phantom-manager-update mgr 0.1) ; factor 0.5, then clamp to 10
+    (assert-equal (nth 3 (phantom-manager-state mgr)) 5)
+    (assert-equal (nth 4 (phantom-manager-state mgr)) 1)
+    (phantom-camera-set-limits cam-a nil)
+    (entity-set target "x" 4)
+    (phantom-camera-set-damping cam-a 0)
+    (phantom-manager-update mgr 0.016)
+    (assert-equal (nth 3 (phantom-manager-state mgr)) 4)
+
+    ; Priority switch with eased transition (cam-a -> cam-b)
+    (phantom-camera-set-enabled cam-b #t)
+    (phantom-manager-update mgr 0.5)
+    (assert (eq? (phantom-manager-active mgr) cam-b))
+    (let ((mid (phantom-manager-state mgr)))
+      (assert (> (nth 2 mid) 5))
+      (assert (< (nth 2 mid) 10)))
+    (phantom-manager-update mgr 1.0)
+    (let ((end (phantom-manager-state mgr)))
+      (assert-equal (nth 0 end) -0.5)
+      (assert-equal (nth 2 end) 5)
+      (assert-equal (nth 3 end) 2))
+
+    ; Explicit transition-to with snapping duration 0
+    (phantom-manager-transition-to mgr cam-a 0)
+    (phantom-manager-update mgr 0.016)
+    (assert (eq? (phantom-manager-active mgr) cam-a))
+    (assert-equal (nth 0 (phantom-manager-state mgr)) 0.5)
+
+    ; Shake decays and returns to normal state
+    (phantom-camera-shake cam-a 2 8 0.5)
+    (phantom-manager-update mgr 0.1)
+    (let ((shaken (phantom-manager-state mgr)))
+      (assert (> (abs (- (nth 3 shaken) 4)) 0.01)))
+    (phantom-manager-update mgr 1.0)
+    (let ((rested (phantom-manager-state mgr)))
+      (assert (< (abs (- (nth 3 rested) 4)) 0.0001))))
+
+  (print "Phantom camera tests passed"))
+
+(define (render) nil)

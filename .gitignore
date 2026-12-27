@@ -1,0 +1,62 @@
+# BlueFountainEngine .gitignore
+
+# Build artifacts
+/build/
+/build-*/
+/cmake_build/
+/saves/
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+*.dll
+!seed/bluestone-runtime-native-win64.exe
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Test artifacts
+test_anima
+test_*.out
+__pycache__/
+
+# Temporary files
+*.log
+*.tmp
+*.bak
+
+# Compiled Lisp/BEAL bytecode (future)
+*.fasl
+*.compiled
+*.lfasl
+
+# Hot-reload artifacts
+*.so.old
+*.prev
+
+# User settings / local saves
+*.besvsl
+examples/config/user-options.beal
+examples/config/user-keybindings.beal
+
+# Local worlds/projects (public repo is engine-only)
+/projects/
+
+# Local/private notes excluded from the public engine repo
+/HANDOFF.md
+/OPENCODE_HANDOFF.md
+/DEV_DIARY.md
+/-f
+/*instructions*.txt

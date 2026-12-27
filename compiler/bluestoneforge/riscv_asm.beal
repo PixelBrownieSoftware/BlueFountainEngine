@@ -1,0 +1,723 @@
+; Blue Stone Forge RISC-V 64 machine-code builder and RV64IMAFDC encoder.
+;
+; Produces the same target-neutral image shape consumed by elf64.beal:
+;   ((text data rodata bss) labels fixups)
+; Like the AArch64 builder, instructions are emitted directly as fixed-width
+; 32-bit little-endian words (no compressed RVC instructions) with explicit
+; fixups for auipc/addi/jalr PC-relative pairs.  The AArch64 backend's codegen
+; and runtime emitters are reused through a register-compatible macro layer:
+; virtual AArch64 register numbers are mapped to RISC-V registers here.
+;
+; Fixup kinds:
+;   rv_auipc_hi   patch AUIPC imm20; addend = rd
+;   rv_addi_lo    patch ADDI imm12 (delta from preceding auipc); addend = rd | rs1<<5
+;   rv_jalr_lo    patch JALR imm12 (delta from preceding auipc); addend = rd | rs1<<5
+
+(define bsfrg-rv-section "text")
+(define bsfrg-rv-text-rev nil)
+(define bsfrg-rv-text-len 0)
+(define bsfrg-rv-data-rev nil)
+(define bsfrg-rv-data-len 0)
+(define bsfrg-rv-rodata-rev nil)
+(define bsfrg-rv-rodata-len 0)
+(define bsfrg-rv-bss-len 0)
+(define bsfrg-rv-labels-rev nil)
+(define bsfrg-rv-fixups-rev nil)
+
+(define bsfrg-rv-cond-eq 0)
+(define bsfrg-rv-cond-ne 1)
+(define bsfrg-rv-cond-hs 2)
+(define bsfrg-rv-cond-lo 3)
+(define bsfrg-rv-cond-mi 4)
+(define bsfrg-rv-cond-hi 8)
+(define bsfrg-rv-cond-ls 9)
+(define bsfrg-rv-cond-ge 10)
+(define bsfrg-rv-cond-lt 11)
+(define bsfrg-rv-cond-gt 12)
+(define bsfrg-rv-cond-le 13)
+
+(define bsfrg-rv-pending-kind 'none)
+(define bsfrg-rv-pending-a 0)
+(define bsfrg-rv-pending-b 0)
+
+(define (bsfrg-rv-reset)
+  (set! bsfrg-rv-section "text")
+  (set! bsfrg-rv-text-rev nil)
+  (set! bsfrg-rv-text-len 0)
+  (set! bsfrg-rv-data-rev nil)
+  (set! bsfrg-rv-data-len 0)
+  (set! bsfrg-rv-rodata-rev nil)
+  (set! bsfrg-rv-rodata-len 0)
+  (set! bsfrg-rv-bss-len 0)
+  (set! bsfrg-rv-labels-rev nil)
+  (set! bsfrg-rv-fixups-rev nil)
+  (set! bsfrg-rv-pending-kind 'none)
+  (set! bsfrg-rv-pending-a 0)
+  (set! bsfrg-rv-pending-b 0))
+
+(define (bsfrg-rv-set-section name)
+  (set! bsfrg-rv-section name))
+
+(define (bsfrg-rv-current-offset)
+  (cond
+    ((equal? bsfrg-rv-section "text") bsfrg-rv-text-len)
+    ((equal? bsfrg-rv-section "data") bsfrg-rv-data-len)
+    ((equal? bsfrg-rv-section "rodata") bsfrg-rv-rodata-len)
+    (else bsfrg-rv-bss-len)))
+
+(define (bsfrg-rv-emit-byte-raw byte)
+  (cond
+    ((equal? bsfrg-rv-section "text")
+     (set! bsfrg-rv-text-rev (cons byte bsfrg-rv-text-rev))
+     (set! bsfrg-rv-text-len (+ bsfrg-rv-text-len 1)))
+    ((equal? bsfrg-rv-section "data")
+     (set! bsfrg-rv-data-rev (cons byte bsfrg-rv-data-rev))
+     (set! bsfrg-rv-data-len (+ bsfrg-rv-data-len 1)))
+    ((equal? bsfrg-rv-section "rodata")
+     (set! bsfrg-rv-rodata-rev (cons byte bsfrg-rv-rodata-rev))
+     (set! bsfrg-rv-rodata-len (+ bsfrg-rv-rodata-len 1)))
+    (else
+     (set! bsfrg-rv-bss-len (+ bsfrg-rv-bss-len 1)))))
+
+(define (bsfrg-rv-emit-byte byte)
+  (bsfrg-rv-emit-byte-raw (bit-and byte 255)))
+
+(define (bsfrg-rv-emit-bytes-loop bytes)
+  (if (null? bytes)
+      #t
+      (begin
+        (bsfrg-rv-emit-byte (car bytes))
+        (bsfrg-rv-emit-bytes-loop (cdr bytes)))))
+
+(define (bsfrg-rv-emit-bytes bytes)
+  (bsfrg-rv-emit-bytes-loop bytes))
+
+(define (bsfrg-rv-emit-u32 value)
+  (bsfrg-rv-emit-byte (bit-and value 255))
+  (bsfrg-rv-emit-byte (bit-and (bit-shr value 8) 255))
+  (bsfrg-rv-emit-byte (bit-and (bit-shr value 16) 255))
+  (bsfrg-rv-emit-byte (bit-and (bit-shr value 24) 255)))
+
+(define (bsfrg-rv-emit-u64 value)
+  (bsfrg-rv-emit-u32 (bit-and value 4294967295))
+  (bsfrg-rv-emit-u32 (bit-and (bit-shr value 32) 4294967295)))
+
+(define (bsfrg-rv-label name)
+  (let ((entry (list name bsfrg-rv-section
+                     (bsfrg-rv-current-offset))))
+    (set! bsfrg-rv-labels-rev (cons entry bsfrg-rv-labels-rev))
+    name))
+
+(define (bsfrg-rv-fixup kind label addend)
+  (let ((fixup (list kind bsfrg-rv-section
+                     (bsfrg-rv-current-offset) 0 label addend)))
+    (set! bsfrg-rv-fixups-rev (cons fixup bsfrg-rv-fixups-rev))
+    fixup))
+
+(define (bsfrg-rv-align section alignment)
+  (bsfrg-rv-set-section section)
+  (let ((offset (bsfrg-rv-current-offset)))
+    (let ((rem (- offset (* alignment (floor (/ offset alignment))))))
+      (if (= rem 0)
+          #t
+          (begin
+            (bsfrg-rv-emit-byte 0)
+            (bsfrg-rv-align section alignment))))))
+
+(define (bsfrg-rv-build-image)
+  (list
+    (list
+      (list "text" (reverse bsfrg-rv-text-rev) bsfrg-rv-text-len)
+      (list "data" (reverse bsfrg-rv-data-rev) bsfrg-rv-data-len)
+      (list "rodata" (reverse bsfrg-rv-rodata-rev) bsfrg-rv-rodata-len)
+      (list "bss" nil bsfrg-rv-bss-len))
+    (reverse bsfrg-rv-labels-rev)
+    (reverse bsfrg-rv-fixups-rev)))
+
+(define (bsfrg-rv-bss-reserve count)
+  (set! bsfrg-rv-bss-len (+ bsfrg-rv-bss-len (if (> count 0) count 0))))
+
+; ---------------------------------------------------------- register mapping
+
+; Map virtual backend register numbers to RISC-V GPRs. Physical x1 (ra), x2
+; (sp), and x31 (t6 scratch) are reserved; every virtual register used by the
+; AArch64-derived codegen/runtime maps onto the remaining 28 registers.
+; Virtual x17/x18/x30 are never used as data operands.
+(define (bsfrg-rv-gpr virt)
+  (cond
+    ((< virt 0) 0)
+    ((<= virt 16) (+ virt 10))
+    ((= virt 19) 27)
+    ((= virt 20) 28)
+    ((= virt 21) 29)
+    ((= virt 22) 30)
+    ((= virt 23) 3)
+    ((= virt 24) 4)
+    ((= virt 25) 5)
+    ((= virt 26) 6)
+    ((= virt 27) 7)
+    ((= virt 28) 9)
+    ((= virt 29) 8)
+    ((= virt 31) 2)
+    (else
+     (error (string-append "unsupported virtual register in riscv64 backend: "
+                           (write-to-string virt))))))
+
+(define (bsfrg-rv-reg virt)
+  (bsfrg-rv-gpr virt))
+
+; ---------------------------------------------------------- encoder helpers
+
+(define (bsfrg-rv-bits2 a b) (bit-or (bit-and a 31) (bit-shl (bit-and b 31) 5)))
+(define (bsfrg-rv-or2 a b) (bit-or a b))
+(define (bsfrg-rv-or3 a b c) (bit-or (bit-or a b) c))
+(define (bsfrg-rv-or4 a b c d) (bit-or (bit-or (bit-or a b) c) d))
+
+(define (bsfrg-rv-emit-r opcode rd funct3 rs1 rs2 funct7)
+  (bsfrg-rv-emit-u32
+    (bsfrg-rv-or4 opcode
+                  (bit-shl (bit-and rd 31) 7)
+                  (bit-shl (bit-and funct3 7) 12)
+                  (bsfrg-rv-or3
+                    (bit-shl (bit-and rs1 31) 15)
+                    (bit-shl (bit-and rs2 31) 20)
+                    (bit-shl (bit-and funct7 127) 25)))))
+
+(define (bsfrg-rv-emit-i opcode rd funct3 rs1 imm)
+  (bsfrg-rv-emit-u32
+    (bsfrg-rv-or4 opcode
+                  (bit-shl (bit-and rd 31) 7)
+                  (bit-shl (bit-and funct3 7) 12)
+                  (bsfrg-rv-or3
+                    (bit-shl (bit-and rs1 31) 15)
+                    (bit-shl (bit-and imm 4095) 20)
+                    0))))
+
+(define (bsfrg-rv-emit-s opcode funct3 rs1 rs2 imm)
+  (let ((u (bit-and imm 4095)))
+    (bsfrg-rv-emit-u32
+      (bsfrg-rv-or4 opcode
+                    (bit-shl (bit-and funct3 7) 12)
+                    (bsfrg-rv-or3
+                      (bit-shl (bit-and rs1 31) 15)
+                      (bit-shl (bit-and rs2 31) 20)
+                      (bit-shl (bit-and (floor (/ u 32)) 127) 25))
+                    (bit-shl (bit-and u 31) 7)))))
+
+(define (bsfrg-rv-emit-b-funct3 funct3 rs1 rs2 imm)
+  (let* ((u (bit-and imm 8191))
+         (b12 (bit-and (floor (/ u 4096)) 1))
+         (b11 (bit-and (floor (/ u 2048)) 1))
+         (b10_5 (bit-and (floor (/ u 32)) 63))
+         (b4_1 (bit-and (floor (/ u 2)) 15)))
+    (bsfrg-rv-emit-u32
+      (bsfrg-rv-or4 99
+                    (bit-shl (bit-and funct3 7) 12)
+                    (bsfrg-rv-or3
+                      (bit-shl (bit-and rs1 31) 15)
+                      (bit-shl (bit-and rs2 31) 20)
+                      (bit-shl b10_5 25))
+                    (bsfrg-rv-or3
+                      (bit-shl b4_1 8)
+                      (bit-shl b11 7)
+                      (bit-shl b12 31))))))
+
+(define (bsfrg-rv-emit-u opcode rd imm20)
+  (bsfrg-rv-emit-u32
+    (bsfrg-rv-or3 opcode
+                  (bit-shl (bit-and rd 31) 7)
+                  (bit-shl (bit-and imm20 1048575) 12))))
+
+(define (bsfrg-rv-emit-addi-raw rd rs1 imm)
+  (bsfrg-rv-emit-i 19 rd 0 rs1 imm))
+
+(define (bsfrg-rv-emit-lui-raw rd imm20)
+  (bsfrg-rv-emit-u 55 rd imm20))
+
+; --------------------------------------------------------------- immediates
+
+(define (bsfrg-rv-emit-li16 rd value)
+  (let ((v (bit-and value 65535)))
+    (if (<= v 2047)
+        (bsfrg-rv-emit-addi-raw rd 0 v)
+        (let* ((hi (floor (/ (+ v 2048) 4096)))
+               (lo (- v (* hi 4096))))
+          (bsfrg-rv-emit-lui-raw rd hi)
+          (if (= lo 0)
+              #t
+              (bsfrg-rv-emit-addi-raw rd rd lo))))))
+
+(define (bsfrg-rv-emit-li-with-scratch rd scratch value)
+  (let* ((l0 (bit-and value 65535))
+         (rest (floor (/ (- value l0) 65536)))
+         (l1 (bit-and rest 65535))
+         (rest1 (floor (/ (- rest l1) 65536)))
+         (l2 (bit-and rest1 65535))
+         (rest2 (floor (/ (- rest1 l2) 65536)))
+         (l3 (bit-and rest2 65535)))
+    (bsfrg-rv-emit-li16 rd l3)
+    (bsfrg-rv-emit-i 19 rd 1 rd 16) ; slli rd,rd,16
+    (bsfrg-rv-emit-li16 scratch l2)
+    (bsfrg-rv-emit-r 51 rd 6 rd scratch 0) ; or rd,rd,scratch
+    (bsfrg-rv-emit-i 19 rd 1 rd 16)
+    (bsfrg-rv-emit-li16 scratch l1)
+    (bsfrg-rv-emit-r 51 rd 6 rd scratch 0)
+    (bsfrg-rv-emit-i 19 rd 1 rd 16)
+    (bsfrg-rv-emit-li16 scratch l0)
+    (bsfrg-rv-emit-r 51 rd 6 rd scratch 0)))
+
+(define (bsfrg-rv-emit-li rd value)
+  (if (and (>= value -2048) (<= value 2047))
+      (bsfrg-rv-emit-addi-raw rd 0 value)
+      (if (= rd 31)
+          ; x31 is the shared scratch register, so save/restore a second
+          ; scratch register around multi-limb materialization.
+          (begin
+            (bsfrg-rv-emit-addi-raw 2 2 -16)
+            (bsfrg-rv-emit-s 35 3 2 28 0)
+            (bsfrg-rv-emit-li-with-scratch 31 28 value)
+            (bsfrg-rv-emit-i 3 28 3 2 0)
+            (bsfrg-rv-emit-addi-raw 2 2 16))
+          (bsfrg-rv-emit-li-with-scratch rd 31 value))))
+
+(define (bsfrg-rv-movz rd imm16 hw)
+  (let ((phys (bsfrg-rv-gpr rd)))
+    (bsfrg-rv-emit-li16 phys imm16)
+    (if (> hw 0)
+        (bsfrg-rv-emit-i 19 phys 1 phys (* 16 hw))
+        #t)))
+
+(define (bsfrg-rv-movk rd imm16 hw)
+  (let ((phys (bsfrg-rv-gpr rd)))
+    (bsfrg-rv-emit-li16 31 imm16)
+    (if (> hw 0)
+        (bsfrg-rv-emit-i 19 31 1 31 (* 16 hw))
+        #t)
+    (bsfrg-rv-emit-r 51 phys 6 phys 31 0)))
+
+(define (bsfrg-rv-imm16-limb value index)
+  (bit-and (bit-shr value (* index 16)) 65535))
+
+(define (bsfrg-rv-emit-load-imm64 rd value)
+  (let ((lo (bit-and value 65535))
+        (rest (floor (/ (- value (bit-and value 65535)) 65536))))
+    (let ((u1 (bit-and rest 65535))
+          (rest1 (floor (/ (- rest (bit-and rest 65535)) 65536))))
+      (let ((u2 (bit-and rest1 65535))
+            (rest2 (floor (/ (- rest1 (bit-and rest1 65535)) 65536))))
+        (let ((u3 (bit-and rest2 65535)))
+          (bsfrg-rv-movz rd lo 0)
+          (if (= u1 0) #t (bsfrg-rv-movk rd u1 1))
+          (if (= u2 0) #t (bsfrg-rv-movk rd u2 2))
+          (if (= u3 0) #t (bsfrg-rv-movk rd u3 3)))))))
+
+(define (bsfrg-rv-mov rd rn)
+  (cond
+    ((and (= rd 31) (= rn 31)) #t)
+    ((= rd 31) (bsfrg-rv-emit-addi-raw 2 (bsfrg-rv-gpr rn) 0))
+    ((= rn 31) (bsfrg-rv-emit-addi-raw (bsfrg-rv-gpr rd) 2 0))
+    (else (bsfrg-rv-emit-addi-raw (bsfrg-rv-gpr rd) (bsfrg-rv-gpr rn) 0))))
+
+(define (bsfrg-rv-emit-add-imm rd rn imm)
+  (let ((rphys (if (= rd 31) 2 (bsfrg-rv-gpr rd)))
+        (nphys (if (= rn 31) 2 (bsfrg-rv-gpr rn))))
+    (if (and (>= imm -2048) (<= imm 2047))
+        (bsfrg-rv-emit-addi-raw rphys nphys imm)
+        (begin
+          (bsfrg-rv-emit-li 31 imm)
+          (bsfrg-rv-emit-r 51 rphys 0 nphys 31 0)))))
+
+(define (bsfrg-rv-addi rd rn imm)
+  (bsfrg-rv-emit-add-imm rd rn imm))
+
+(define (bsfrg-rv-subi rd rn imm)
+  (bsfrg-rv-emit-add-imm rd rn (- 0 imm)))
+
+(define (bsfrg-rv-sub-sp amount)
+  (bsfrg-rv-addi 31 31 (- 0 amount)))
+
+(define (bsfrg-rv-add-sp amount)
+  (bsfrg-rv-addi 31 31 amount))
+
+(define (bsfrg-rv-add-reg rd rn rm)
+  (let ((r (if (= rd 31) 2 (bsfrg-rv-gpr rd)))
+        (a (if (= rn 31) 2 (bsfrg-rv-gpr rn)))
+        (b (if (= rm 31) 2 (bsfrg-rv-gpr rm))))
+    (bsfrg-rv-emit-r 51 r 0 a b 0)))
+
+(define (bsfrg-rv-subr rd rn rm)
+  (let ((r (if (= rd 31) 2 (bsfrg-rv-gpr rd)))
+        (a (if (= rn 31) 2 (bsfrg-rv-gpr rn)))
+        (b (if (= rm 31) 2 (bsfrg-rv-gpr rm))))
+    (bsfrg-rv-emit-r 51 r 0 a b 32)))
+
+(define (bsfrg-rv-add-ext rd rn rm) (bsfrg-rv-add-reg rd rn rm))
+(define (bsfrg-rv-sub-ext rd rn rm) (bsfrg-rv-subr rd rn rm))
+
+(define (bsfrg-rv-andr rd rn rm)
+  (bsfrg-rv-emit-r 51 (bsfrg-rv-gpr rd) 7 (bsfrg-rv-gpr rn) (bsfrg-rv-gpr rm) 0))
+(define (bsfrg-rv-orr rd rn rm)
+  (bsfrg-rv-emit-r 51 (bsfrg-rv-gpr rd) 6 (bsfrg-rv-gpr rn) (bsfrg-rv-gpr rm) 0))
+(define (bsfrg-rv-eor rd rn rm)
+  (bsfrg-rv-emit-r 51 (bsfrg-rv-gpr rd) 4 (bsfrg-rv-gpr rn) (bsfrg-rv-gpr rm) 0))
+
+(define (bsfrg-rv-branch-reg virt)
+  (if (= virt 31) 2 (bsfrg-rv-gpr virt)))
+
+(define (bsfrg-rv-cmpr rn rm)
+  (set! bsfrg-rv-pending-kind 'reg)
+  (set! bsfrg-rv-pending-a (bsfrg-rv-branch-reg rn))
+  (set! bsfrg-rv-pending-b (bsfrg-rv-branch-reg rm)))
+
+(define (bsfrg-rv-cmpi rn imm)
+  (set! bsfrg-rv-pending-kind 'imm)
+  (set! bsfrg-rv-pending-a (bsfrg-rv-branch-reg rn))
+  (set! bsfrg-rv-pending-b imm))
+
+(define (bsfrg-rv-tst rn rm)
+  (set! bsfrg-rv-pending-kind 'tst)
+  (set! bsfrg-rv-pending-a (bsfrg-rv-branch-reg rn))
+  (set! bsfrg-rv-pending-b (bsfrg-rv-branch-reg rm)))
+
+(define (bsfrg-rv-lsl-imm rd rn amount)
+  (bsfrg-rv-emit-i 19 (bsfrg-rv-gpr rd) 1 (bsfrg-rv-gpr rn)
+                   (bit-and amount 63)))
+(define (bsfrg-rv-lsr-imm rd rn amount)
+  (bsfrg-rv-emit-i 19 (bsfrg-rv-gpr rd) 5 (bsfrg-rv-gpr rn)
+                   (bit-and amount 63)))
+(define (bsfrg-rv-asr-imm rd rn amount)
+  (bsfrg-rv-emit-i 19 (bsfrg-rv-gpr rd) 5 (bsfrg-rv-gpr rn)
+                   (bit-or 1024 (bit-and amount 63))))
+
+(define (bsfrg-rv-lsl-reg rd rn rm)
+  (bsfrg-rv-emit-r 51 (bsfrg-rv-gpr rd) 1 (bsfrg-rv-gpr rn)
+                   (bsfrg-rv-gpr rm) 0))
+(define (bsfrg-rv-lsr-reg rd rn rm)
+  (bsfrg-rv-emit-r 51 (bsfrg-rv-gpr rd) 5 (bsfrg-rv-gpr rn)
+                   (bsfrg-rv-gpr rm) 0))
+(define (bsfrg-rv-asr-reg rd rn rm)
+  (bsfrg-rv-emit-r 51 (bsfrg-rv-gpr rd) 5 (bsfrg-rv-gpr rn)
+                   (bsfrg-rv-gpr rm) 32))
+
+(define (bsfrg-rv-mul rd rn rm)
+  (bsfrg-rv-emit-r 51 (bsfrg-rv-gpr rd) 0 (bsfrg-rv-gpr rn)
+                   (bsfrg-rv-gpr rm) 1))
+(define (bsfrg-rv-sdiv rd rn rm)
+  (bsfrg-rv-emit-r 51 (bsfrg-rv-gpr rd) 4 (bsfrg-rv-gpr rn)
+                   (bsfrg-rv-gpr rm) 1))
+(define (bsfrg-rv-udiv rd rn rm)
+  (bsfrg-rv-emit-r 51 (bsfrg-rv-gpr rd) 5 (bsfrg-rv-gpr rn)
+                   (bsfrg-rv-gpr rm) 1))
+(define (bsfrg-rv-msub rd rn rm ra)
+  (bsfrg-rv-emit-r 51 31 0 (bsfrg-rv-gpr rn) (bsfrg-rv-gpr rm) 1)
+  (bsfrg-rv-emit-r 51 (bsfrg-rv-gpr rd) 0 (bsfrg-rv-gpr ra) 31 32))
+
+(define (bsfrg-rv-negr rd rn)
+  (bsfrg-rv-emit-r 51 (bsfrg-rv-gpr rd) 0 0 (bsfrg-rv-gpr rn) 32))
+(define (bsfrg-rv-neg rd rn) (bsfrg-rv-negr rd rn))
+(define (bsfrg-rv-mvn rd rm)
+  (bsfrg-rv-emit-i 19 (bsfrg-rv-gpr rd) 4 (bsfrg-rv-gpr rm) 4095))
+
+; --------------------------------------------------------------- memory ops
+
+(define (bsfrg-rv-emit-addr-base base-offset reg base)
+  ; Compute base+offset into scratch x31 when offset does not fit imm12.
+  (bsfrg-rv-emit-li 31 base-offset)
+  (bsfrg-rv-emit-r 51 31 0 base 31 0))
+
+(define (bsfrg-rv-ldr-x rd rn imm)
+  (let ((r (bsfrg-rv-gpr rd))
+        (b (if (= rn 31) 2 (bsfrg-rv-gpr rn))))
+    (if (and (>= imm -2048) (<= imm 2047))
+        (bsfrg-rv-emit-i 3 r 3 b imm)
+        (begin
+          (bsfrg-rv-emit-li 31 imm)
+          (bsfrg-rv-emit-r 51 31 0 b 31 0)
+          (bsfrg-rv-emit-i 3 r 3 31 0)))))
+
+(define (bsfrg-rv-str-x rt rn imm)
+  (let ((t (bsfrg-rv-gpr rt))
+        (b (if (= rn 31) 2 (bsfrg-rv-gpr rn))))
+    (if (and (>= imm -2048) (<= imm 2047))
+        (bsfrg-rv-emit-s 35 3 b t imm)
+        (begin
+          (bsfrg-rv-emit-li 31 imm)
+          (bsfrg-rv-emit-r 51 31 0 b 31 0)
+          (bsfrg-rv-emit-s 35 3 31 t 0)))))
+
+(define (bsfrg-rv-ldur-x rd rn imm) (bsfrg-rv-ldr-x rd rn imm))
+(define (bsfrg-rv-stur-x rt rn imm) (bsfrg-rv-str-x rt rn imm))
+
+(define (bsfrg-rv-ldrb-w rd rn imm)
+  (let ((r (bsfrg-rv-gpr rd))
+        (b (if (= rn 31) 2 (bsfrg-rv-gpr rn))))
+    (if (and (>= imm -2048) (<= imm 2047))
+        (bsfrg-rv-emit-i 3 r 4 b imm)
+        (begin
+          (bsfrg-rv-emit-li 31 imm)
+          (bsfrg-rv-emit-r 51 31 0 b 31 0)
+          (bsfrg-rv-emit-i 3 r 4 31 0)))))
+
+(define (bsfrg-rv-strb-w rt rn imm)
+  (let ((t (bsfrg-rv-gpr rt))
+        (b (if (= rn 31) 2 (bsfrg-rv-gpr rn))))
+    (if (and (>= imm -2048) (<= imm 2047))
+        (bsfrg-rv-emit-s 35 0 b t imm)
+        (begin
+          (bsfrg-rv-emit-li 31 imm)
+          (bsfrg-rv-emit-r 51 31 0 b 31 0)
+          (bsfrg-rv-emit-s 35 0 31 t 0)))))
+
+(define (bsfrg-rv-ldr-slot rd offset)
+  (let ((r (bsfrg-rv-gpr rd))
+        (neg (- 0 offset)))
+    (if (and (>= neg -2048) (<= neg 2047))
+        (bsfrg-rv-emit-i 3 r 3 8 neg)
+        (begin
+          (bsfrg-rv-emit-li 31 neg)
+          (bsfrg-rv-emit-r 51 31 0 8 31 0)
+          (bsfrg-rv-emit-i 3 r 3 31 0)))))
+
+(define (bsfrg-rv-str-slot rt offset)
+  (let ((t (bsfrg-rv-gpr rt))
+        (neg (- 0 offset)))
+    (if (and (>= neg -2048) (<= neg 2047))
+        (bsfrg-rv-emit-s 35 3 8 t neg)
+        (begin
+          (bsfrg-rv-emit-li 31 neg)
+          (bsfrg-rv-emit-r 51 31 0 8 31 0)
+          (bsfrg-rv-emit-s 35 3 31 t 0)))))
+
+; ---------------------------------------------------------- frame and flow
+
+(define (bsfrg-rv-stp-fp-lr)
+  (bsfrg-rv-emit-addi-raw 2 2 -16)
+  (bsfrg-rv-emit-s 35 3 2 8 0)
+  (bsfrg-rv-emit-s 35 3 2 1 8))
+
+(define (bsfrg-rv-ldp-fp-lr)
+  (bsfrg-rv-emit-i 3 8 3 2 0)
+  (bsfrg-rv-emit-i 3 1 3 2 8)
+  (bsfrg-rv-emit-addi-raw 2 2 16))
+
+(define (bsfrg-rv-mov-sp-to reg)
+  (bsfrg-rv-addi reg 31 0))
+
+(define (bsfrg-rv-mov-sp-from reg)
+  (bsfrg-rv-addi 31 reg 0))
+
+(define (bsfrg-rv-ret)
+  (bsfrg-rv-emit-i 103 0 0 1 0)) ; jalr x0, 0(ra)
+
+(define (bsfrg-rv-br reg)
+  (bsfrg-rv-emit-i 103 0 0 (bsfrg-rv-gpr reg) 0))
+
+(define (bsfrg-rv-blr reg)
+  (bsfrg-rv-emit-i 103 1 0 (bsfrg-rv-gpr reg) 0))
+
+(define (bsfrg-rv-svc)
+  ; AArch64 syscall number is virtual x8; RISC-V expects a7/x17.
+  (bsfrg-rv-emit-addi-raw 17 (bsfrg-rv-gpr 8) 0)
+  (bsfrg-rv-emit-u32 115)) ; ecall
+
+(define (bsfrg-rv-nop)
+  (bsfrg-rv-emit-u32 19)) ; addi x0,x0,0
+
+(define (bsfrg-rv-b-fix kind label addend)
+  (bsfrg-rv-fixup kind label addend)
+  (bsfrg-rv-emit-u32 0))
+
+(define (bsfrg-rv-emit-far-jump target link?)
+  ; auipc x31, hi; jalr rd, x31, lo  (rd=ra for call, x0 for jump)
+  (let ((rd (if link? 1 0)))
+    (bsfrg-rv-fixup "rv_auipc_hi" target 31)
+    (bsfrg-rv-emit-u32 (bsfrg-rv-or3 23 (bit-shl 31 7) (bit-shl 0 12)))
+    (bsfrg-rv-fixup "rv_jalr_lo" target (bit-or rd (bit-shl 31 5)))
+    (bsfrg-rv-emit-u32 (bsfrg-rv-or4 103 (bit-shl rd 7) (bit-shl 31 15) 0))))
+
+(define (bsfrg-rv-b label)
+  (bsfrg-rv-emit-far-jump label #f))
+
+(define (bsfrg-rv-bl label)
+  (bsfrg-rv-emit-far-jump label #t))
+
+(define (bsfrg-rv-emit-skip-branch funct3 rs1 rs2)
+  ; Branch to PC+12, skipping the 2-instruction far jump.
+  (bsfrg-rv-emit-b-funct3 funct3 rs1 rs2 12))
+
+(define (bsfrg-rv-cond-fail-branch cond a b)
+  (cond
+    ((= cond bsfrg-rv-cond-eq) (bsfrg-rv-emit-skip-branch 1 a b))
+    ((= cond bsfrg-rv-cond-ne) (bsfrg-rv-emit-skip-branch 0 a b))
+    ((= cond bsfrg-rv-cond-lt) (bsfrg-rv-emit-skip-branch 5 a b))
+    ((= cond bsfrg-rv-cond-ge) (bsfrg-rv-emit-skip-branch 4 a b))
+    ((= cond bsfrg-rv-cond-gt) (bsfrg-rv-emit-skip-branch 5 b a))
+    ((= cond bsfrg-rv-cond-le) (bsfrg-rv-emit-skip-branch 4 b a))
+    ((= cond bsfrg-rv-cond-hi) (bsfrg-rv-emit-skip-branch 7 b a))
+    ((= cond bsfrg-rv-cond-ls) (bsfrg-rv-emit-skip-branch 6 b a))
+    ((= cond bsfrg-rv-cond-hs) (bsfrg-rv-emit-skip-branch 6 a b))
+    ((= cond bsfrg-rv-cond-lo) (bsfrg-rv-emit-skip-branch 7 a b))
+    (else (error "unsupported condition in riscv64 branch"))))
+
+(define (bsfrg-rv-bcond cond label)
+  (cond
+    ((equal? bsfrg-rv-pending-kind 'reg)
+     (bsfrg-rv-cond-fail-branch cond bsfrg-rv-pending-a bsfrg-rv-pending-b))
+    ((equal? bsfrg-rv-pending-kind 'imm)
+     (bsfrg-rv-emit-li 31 bsfrg-rv-pending-b)
+     (bsfrg-rv-cond-fail-branch cond bsfrg-rv-pending-a 31))
+    ((equal? bsfrg-rv-pending-kind 'tst)
+     (bsfrg-rv-emit-r 51 31 7 bsfrg-rv-pending-a bsfrg-rv-pending-b 0)
+     (cond
+       ((= cond bsfrg-rv-cond-ne) (bsfrg-rv-emit-skip-branch 0 31 0))
+       ((= cond bsfrg-rv-cond-eq) (bsfrg-rv-emit-skip-branch 1 31 0))
+       ((= cond bsfrg-rv-cond-lt) (bsfrg-rv-emit-skip-branch 5 31 0))
+       ((= cond bsfrg-rv-cond-ge) (bsfrg-rv-emit-skip-branch 4 31 0))
+       (else (bsfrg-rv-cond-fail-branch cond 31 0))))
+    ((equal? bsfrg-rv-pending-kind 'fcmp)
+     (bsfrg-rv-emit-fcmp cond bsfrg-rv-pending-a bsfrg-rv-pending-b))
+    (else
+     (error "branch condition without preceding comparison in riscv64 backend")))
+  (bsfrg-rv-emit-far-jump label #f))
+
+(define (bsfrg-rv-cbz rt label)
+  (let ((r (bsfrg-rv-gpr rt)))
+    (bsfrg-rv-emit-skip-branch 1 r 0)
+    (bsfrg-rv-emit-far-jump label #f)))
+
+(define (bsfrg-rv-cbnz rt label)
+  (let ((r (bsfrg-rv-gpr rt)))
+    (bsfrg-rv-emit-skip-branch 0 r 0)
+    (bsfrg-rv-emit-far-jump label #f)))
+
+(define (bsfrg-rv-addr reg label)
+  (let ((r (bsfrg-rv-gpr reg)))
+    (bsfrg-rv-fixup "rv_auipc_hi" label r)
+    (bsfrg-rv-emit-u32 (bsfrg-rv-or3 23 (bit-shl r 7) 0))
+    (bsfrg-rv-fixup "rv_addi_lo" label (bit-or r (bit-shl r 5)))
+    (bsfrg-rv-emit-u32 (bsfrg-rv-or4 19 (bit-shl r 7) (bit-shl r 15) 0))))
+
+; ---------------------------------------------------------- FP (D ext)
+
+(define (bsfrg-rv-fmv-d-x dest-d src-x)
+  (bsfrg-rv-emit-r 83 (bit-and dest-d 31) 0 (bsfrg-rv-gpr src-x) 0 121))
+(define (bsfrg-rv-fmov-d-x dest-d src-x) (bsfrg-rv-fmv-d-x dest-d src-x))
+(define (bsfrg-rv-fmov-x-d dest-x src-d)
+  (bsfrg-rv-emit-r 83 (bsfrg-rv-gpr dest-x) 0 (bit-and src-d 31) 0 113))
+(define (bsfrg-rv-scvtf-d-x dest-d src-x)
+  ; fcvt.d.l: funct7=0x69, rs2=2 (64-bit signed), rm=RNE 0
+  (bsfrg-rv-emit-u32
+    (bsfrg-rv-or4 83
+                  (bit-shl (bit-and dest-d 31) 7)
+                  (bsfrg-rv-or3 (bit-shl (bsfrg-rv-gpr src-x) 15)
+                                (bit-shl 2 20)
+                                (bit-shl 105 25))
+                  0)))
+(define (bsfrg-rv-ucvtf-d-x dest-d src-x)
+  ; fcvt.d.lu: rs2=3
+  (bsfrg-rv-emit-u32
+    (bsfrg-rv-or4 83
+                  (bit-shl (bit-and dest-d 31) 7)
+                  (bsfrg-rv-or3 (bit-shl (bsfrg-rv-gpr src-x) 15)
+                                (bit-shl 3 20)
+                                (bit-shl 105 25))
+                  0)))
+(define (bsfrg-rv-fcvtzs-x-d dest-x src-d)
+  ; fcvt.l.d rm=1 (RTZ): funct7=0x61, rs2=2
+  (bsfrg-rv-emit-u32
+    (bsfrg-rv-or4 83
+                  (bit-shl (bsfrg-rv-gpr dest-x) 7)
+                  (bsfrg-rv-or3 (bit-shl (bit-and src-d 31) 15)
+                                (bit-shl 2 20)
+                                (bit-shl 97 25))
+                  (bit-shl 1 12))))
+(define (bsfrg-rv-fcvtms-x-d dest-x src-d)
+  ; fcvt.l.d rm=2 (RDN)
+  (bsfrg-rv-emit-u32
+    (bsfrg-rv-or4 83
+                  (bit-shl (bsfrg-rv-gpr dest-x) 7)
+                  (bsfrg-rv-or3 (bit-shl (bit-and src-d 31) 15)
+                                (bit-shl 2 20)
+                                (bit-shl 97 25))
+                  (bit-shl 2 12))))
+(define (bsfrg-rv-fadd-d dd dn dm)
+  (bsfrg-rv-emit-u32
+    (bsfrg-rv-or4 83 (bit-shl (bit-and dd 31) 7)
+      (bsfrg-rv-or3 (bit-shl (bit-and dn 31) 15)
+                    (bit-shl (bit-and dm 31) 20)
+                    (bit-shl 1 25)) 0)))
+(define (bsfrg-rv-fsub-d dd dn dm)
+  (bsfrg-rv-emit-u32
+    (bsfrg-rv-or4 83 (bit-shl (bit-and dd 31) 7)
+      (bsfrg-rv-or3 (bit-shl (bit-and dn 31) 15)
+                    (bit-shl (bit-and dm 31) 20)
+                    (bit-shl 5 25)) 0)))
+(define (bsfrg-rv-fmul-d dd dn dm)
+  (bsfrg-rv-emit-u32
+    (bsfrg-rv-or4 83 (bit-shl (bit-and dd 31) 7)
+      (bsfrg-rv-or3 (bit-shl (bit-and dn 31) 15)
+                    (bit-shl (bit-and dm 31) 20)
+                    (bit-shl 9 25)) 0)))
+(define (bsfrg-rv-fdiv-d dd dn dm)
+  (bsfrg-rv-emit-u32
+    (bsfrg-rv-or4 83 (bit-shl (bit-and dd 31) 7)
+      (bsfrg-rv-or3 (bit-shl (bit-and dn 31) 15)
+                    (bit-shl (bit-and dm 31) 20)
+                    (bit-shl 13 25)) 0)))
+(define (bsfrg-rv-fsqrt-d dd dn)
+  (bsfrg-rv-emit-u32
+    (bsfrg-rv-or3 83 (bit-shl (bit-and dd 31) 7)
+      (bsfrg-rv-or3 (bit-shl (bit-and dn 31) 15)
+                    (bit-shl 45 25) 0))))
+(define (bsfrg-rv-frintm-d dd dn)
+  ; Not used by the current runtime slice; approximate via conversion round-trip.
+  (bsfrg-rv-fcvtms-x-d 16 dn)
+  (bsfrg-rv-scvtf-d-x dd 16))
+(define (bsfrg-rv-fabs-d dd dn)
+  (bsfrg-rv-emit-u32
+    (bsfrg-rv-or4 83 (bit-shl (bit-and dd 31) 7)
+      (bsfrg-rv-or3 (bit-shl (bit-and dn 31) 15)
+                    (bit-shl (bit-and dn 31) 20)
+                    (bit-shl 17 25)) (bit-shl 2 12))))
+(define (bsfrg-rv-fneg-d dd dn)
+  (bsfrg-rv-emit-u32
+    (bsfrg-rv-or4 83 (bit-shl (bit-and dd 31) 7)
+      (bsfrg-rv-or3 (bit-shl (bit-and dn 31) 15)
+                    (bit-shl (bit-and dn 31) 20)
+                    (bit-shl 17 25)) (bit-shl 1 12))))
+
+(define (bsfrg-rv-fcmp-d dn dm)
+  (set! bsfrg-rv-pending-kind 'fcmp)
+  (set! bsfrg-rv-pending-a (bit-and dn 31))
+  (set! bsfrg-rv-pending-b (bit-and dm 31)))
+
+(define (bsfrg-rv-emit-fcmp-flag funct3 dn dm)
+  ; RISC-V FCMP funct3: 0=fle, 1=flt, 2=feq -> scratch x31 = 0/1
+  (bsfrg-rv-emit-u32
+    (bsfrg-rv-or4 83 (bit-shl 31 7)
+      (bsfrg-rv-or3 (bit-shl (bit-and dn 31) 15)
+                    (bit-shl (bit-and dm 31) 20)
+                    (bit-shl 81 25))
+      (bit-shl funct3 12))))
+
+(define (bsfrg-rv-emit-fcmp cond dn dm)
+  (cond
+    ((= cond bsfrg-rv-cond-eq)
+     (bsfrg-rv-emit-fcmp-flag 2 dn dm)
+     (bsfrg-rv-emit-skip-branch 0 31 0))
+    ((= cond bsfrg-rv-cond-ne)
+     (bsfrg-rv-emit-fcmp-flag 2 dn dm)
+     (bsfrg-rv-emit-skip-branch 1 31 0))
+    ((or (= cond bsfrg-rv-cond-lt) (= cond bsfrg-rv-cond-mi))
+     (bsfrg-rv-emit-fcmp-flag 1 dn dm)
+     (bsfrg-rv-emit-skip-branch 0 31 0))
+    ((= cond bsfrg-rv-cond-le)
+     (bsfrg-rv-emit-fcmp-flag 0 dn dm)
+     (bsfrg-rv-emit-skip-branch 0 31 0))
+    ((= cond bsfrg-rv-cond-gt)
+     (bsfrg-rv-emit-fcmp-flag 1 dm dn)
+     (bsfrg-rv-emit-skip-branch 0 31 0))
+    ((= cond bsfrg-rv-cond-ge)
+     (bsfrg-rv-emit-fcmp-flag 0 dm dn)
+     (bsfrg-rv-emit-skip-branch 0 31 0))
+    (else (error "unsupported float compare condition in riscv64 backend"))))

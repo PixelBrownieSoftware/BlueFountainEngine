@@ -1,0 +1,108 @@
+(require "examples/lib/math3d.beal")
+; Minimal orbit camera helper for the renderer3d bindings.
+; Camera state is an entity: yaw/pitch (radians), distance, target (x y z).
+
+(define (camera3d-create yaw pitch distance tx ty tz)
+  (let ((cam (entity-create "camera3d")))
+    (entity-set cam "yaw" yaw)
+    (entity-set cam "pitch" pitch)
+    (entity-set cam "distance" distance)
+    (entity-set cam "tx" tx)
+    (entity-set cam "ty" ty)
+    (entity-set cam "tz" tz)
+    cam))
+
+(define (camera3d-rotate cam dyaw dpitch)
+  (entity-set cam "yaw" (+ (entity-get cam "yaw") dyaw))
+  (entity-set cam "pitch"
+    (let ((p (+ (entity-get cam "pitch") dpitch)))
+      (if (< p -1.45) -1.45 (if (> p 1.45) 1.45 p))))
+  cam)
+
+(define (camera3d-zoom cam delta)
+  (let ((d (+ (entity-get cam "distance") delta)))
+    (entity-set cam "distance" (if (< d 0.5) 0.5 (if (> d 80) 80 d))))
+  cam)
+
+(define (camera3d-eye cam)
+  (let ((yaw (entity-get cam "yaw"))
+        (pitch (entity-get cam "pitch"))
+        (dist (entity-get cam "distance")))
+    (let ((horizontal (* dist (cos pitch))))
+      (list (+ (entity-get cam "tx") (* horizontal (sin yaw)))
+            (+ (entity-get cam "ty") (* dist (sin pitch)))
+            (+ (entity-get cam "tz") (* horizontal (cos yaw)))))))
+
+(define (camera3d-begin cam fov)
+  (let ((eye (camera3d-eye cam)))
+    (renderer3d-begin (nth 0 eye) (nth 1 eye) (nth 2 eye)
+                      (entity-get cam "tx") (entity-get cam "ty") (entity-get cam "tz")
+                      0 1 0 fov 0.05 500)))
+
+; ---------------------------- projection / picking ----------------------------
+
+(define (camera3d-forward cam)
+  (let ((yaw (entity-get cam "yaw"))
+        (pitch (entity-get cam "pitch")))
+    (v3-normalize
+      (list (- (* (cos pitch) (sin yaw)))
+            (- (sin pitch))
+            (- (* (cos pitch) (cos yaw)))))))
+
+(define (camera3d-right-vector cam)
+  (v3-normalize (v3-cross (camera3d-forward cam) (list 0 1 0))))
+
+(define (camera3d-up-vector cam)
+  (v3-normalize (v3-cross (camera3d-right-vector cam) (camera3d-forward cam))))
+
+(define (camera3d-target-vector cam)
+  (list (entity-get cam "tx") (entity-get cam "ty") (entity-get cam "tz")))
+
+; Project a world point into a viewport rectangle. Returns (sx sy depth) or nil.
+(define (camera3d-project cam point vx vy vw vh fov)
+  (let ((eye (camera3d-eye cam))
+        (target (camera3d-target-vector cam)))
+    (let ((forward (camera3d-forward cam))
+          (right (camera3d-right-vector cam))
+          (up (camera3d-up-vector cam)))
+      (let ((rel (v3-sub point eye)))
+        (let ((depth (v3-dot rel forward)))
+          (if (<= depth 0.05)
+              nil
+              (let ((f (/ 1 (tan (* (* fov 0.5) (/ 3.141592653589793 180)))))
+                    (aspect (/ vw vh)))
+                (let ((ndc-x (* (/ f aspect) (/ (v3-dot rel right) depth)))
+                      (ndc-y (* f (/ (v3-dot rel up) depth))))
+                  (list (+ vx (* (+ (* ndc-x 0.5) 0.5) vw))
+                        (+ vy (* (- 1 (+ (* ndc-y 0.5) 0.5)) vh))
+                        depth)))))))))
+
+; Screen point -> normalized world ray (origin x y z dir x y z).
+(define (camera3d-ray cam mx my vx vy vw vh fov)
+  (let ((eye (camera3d-eye cam))
+        (forward (camera3d-forward cam))
+        (right (camera3d-right-vector cam))
+        (up (camera3d-up-vector cam)))
+    (let ((ndc-x (- (* (/ (- mx vx) vw) 2) 1))
+          (ndc-y (- 1 (* (/ (- my vy) vh) 2))))
+      (let ((f (/ 1 (tan (* (* fov 0.5) (/ 3.141592653589793 180)))))
+            (aspect (/ vw vh)))
+        (let ((dir (v3-normalize
+                     (v3-add forward
+                             (v3-add (v3-scale right (* ndc-x (/ aspect f)))
+                                     (v3-scale up (/ ndc-y f)))))))
+          (list (nth 0 eye) (nth 1 eye) (nth 2 eye)
+                (nth 0 dir) (nth 1 dir) (nth 2 dir)))))))
+
+; Intersect a screen ray with horizontal plane y = plane-y. Returns (x z) or nil.
+(define (camera3d-ground-point cam mx my vx vy vw vh fov plane-y)
+  (let ((ray (camera3d-ray cam mx my vx vy vw vh fov)))
+    (let ((oy (nth 1 ray))
+          (dy (nth 4 ray)))
+      (if (= dy 0)
+          nil
+          (let ((t (/ (- plane-y oy) dy)))
+            (if (< t 0)
+                nil
+                (list (+ (nth 0 ray) (* (nth 3 ray) t))
+                      (+ (nth 2 ray) (* (nth 5 ray) t)))))))))

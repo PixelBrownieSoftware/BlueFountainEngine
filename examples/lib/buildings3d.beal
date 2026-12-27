@@ -1,0 +1,147 @@
+; Stackable buildings — BEAL building stacker.
+;
+; A storefront/base mesh plus a repeated upper-floor mesh (GLB pieces can be
+; extracted with tools/extract_glb_nodes.beal into a project asset directory).
+; Projects set the asset directory with building3d-set-asset-dir; when models
+; are unavailable, draw-stack falls back to primitive blocks using preset sizes.
+;
+; Use:
+;   (building3d-set-asset-dir (project-file "assets/models/buildings"))
+;   (building3d-draw-stack "south-shop" x y z yaw floors scale tint)
+
+(load-file "examples/lib/math3d.beal")
+
+(define building3d-asset-dir "")
+
+(define (building3d-set-asset-dir dir)
+  (let ((base (if (string? dir) dir "")))
+    (set! building3d-asset-dir
+      (if (and (> (string-byte-length base) 0)
+               (not (equal? (string-byte-drop base (- (string-byte-length base) 1)) "/")))
+          (string-append base "/")
+          base))
+    #t))
+
+(define building3d-part-files
+  (list
+    (list "IntroBaseCity" "introbasecity.glb")
+    (list "IntroCityBuildingResidental" "introcitybuildingresidental.glb")
+    (list "IntroCityBuilding.001" "introcitybuilding_001.glb")
+    (list "BaseSouth" "basesouth.glb")
+    (list "SouthBuilding.005" "southbuilding_005.glb")
+    (list "CouthCityBuildingResidental" "couthcitybuildingresidental.glb")
+    (list "ShopOkaCityBase" "shopokacitybase.glb")
+    (list "OkaCityBuildingResidental" "okacitybuildingresidental.glb")
+    (list "OkaCityBuilding.003" "okacitybuilding_003.glb")
+    (list "ShopBaseHorDaw" "shopbasehordaw.glb")
+    (list "HorzDawnCityBuildingResidental" "horzdawncitybuildingresidental.glb")
+    (list "HorizDawnBuildingBase.002" "horizdawnbuildingbase_002.glb")
+    (list "HorizDawnBuildingRuined" "horizdawnbuildingruined.glb")
+    (list "HighStreetTemplate" "highstreettemplate.glb")
+    (list "HighStreetTemplate.002" "highstreettemplate_002.glb")
+    (list "HighStreetTemplate.004" "highstreettemplate_004.glb")
+    (list "Brick.001" "brick_001.glb")
+    (list "Biofoods" "biofoods.glb")))
+
+; Preset record:
+;   (name base-node floor-node default-floors base-height floor-height width depth)
+(define building3d-presets
+  (list
+    (list "intro-shop" "IntroBaseCity" "IntroCityBuilding.001" 3 6.42 3.00 8.32 8.58)
+    (list "intro-resd" "IntroCityBuildingResidental" "IntroCityBuilding.001" 3 4.00 3.00 8.32 8.01)
+    (list "south-shop" "BaseSouth" "SouthBuilding.005" 3 6.67 2.89 7.58 9.30)
+    (list "south-resd" "CouthCityBuildingResidental" "SouthBuilding.005" 3 4.00 2.89 7.70 9.30)
+    (list "oka-shop" "ShopOkaCityBase" "OkaCityBuildingResidental" 3 6.60 4.00 7.70 7.70)
+    (list "oka-tall" "ShopOkaCityBase" "OkaCityBuilding.003" 4 6.60 3.00 8.32 8.01)
+    (list "horz-shop" "ShopBaseHorDaw" "HorizDawnBuildingBase.002" 3 6.42 2.99 7.68 8.58)
+    (list "horz-resd" "HorzDawnCityBuildingResidental" "HorizDawnBuildingBase.002" 3 4.00 2.99 7.70 8.58)
+    (list "horz-ruin" "HorzDawnCityBuildingResidental" "HorizDawnBuildingRuined" 2 4.00 2.99 8.66 8.58)))
+
+; Persistent cache: node-name -> (model-id min-y height) for the current backend.
+(define-persistent building3d-cache (entity-create "building3d-cache"))
+
+(define (building3d-part-path node)
+  (let ((entry (assoc node building3d-part-files)))
+    (if entry (string-append building3d-asset-dir (nth 1 entry)) nil)))
+
+(define (building3d-model-info node)
+  (let ((cached (entity-get building3d-cache node)))
+    (if cached
+        cached
+        (let ((path (building3d-part-path node)))
+          (if path
+              (let ((id (renderer3d-load-model path)))
+                (if id
+                    (let ((b (renderer3d-model-bounds id)))
+                      (if b
+                          (let ((info (list id (nth 1 b) (- (nth 4 b) (nth 1 b)))))
+                            (entity-set building3d-cache node info)
+                            info)
+                          nil))
+                    nil))
+              nil)))))
+
+(define (building3d-preset name)
+  (let ((entry (assoc name building3d-presets)))
+    (if entry entry (error (string-append "building3d: unknown preset " name)))))
+
+(define (building3d-preset-exists? name)
+  (if (assoc name building3d-presets) #t #f))
+
+(define (building3d-preset-names)
+  (map (lambda (entry) (nth 0 entry)) building3d-presets))
+
+(define (building3d-preset-default-floors name)
+  (nth 3 (building3d-preset name)))
+
+(define (building3d-stack-height name floors scale)
+  (let ((preset (building3d-preset name)))
+    (* scale (+ (nth 4 preset) (* (max 0 floors) (nth 5 preset))))))
+
+(define (building3d-draw-piece node x y z yaw scale tint width height depth)
+  (let ((info (building3d-model-info node)))
+    (if info
+        (let ((id (nth 0 info))
+              (min-y (nth 1 info)))
+          (renderer3d-draw-model id x (+ y (* (- min-y) scale)) z
+                                 scale scale scale yaw 0 0
+                                 (nth 0 tint) (nth 1 tint) (nth 2 tint) (nth 3 tint)))
+        (renderer3d-draw-primitive "cube" x (+ y (* scale (/ height 2))) z
+                                   (* scale width) (* scale height) (* scale depth)
+                                   yaw 0 0
+                                   (nth 0 tint) (nth 1 tint) (nth 2 tint) (nth 3 tint)))))
+
+; Draw a stacked building. y is the world ground height.
+(define (building3d-draw-stack name x y z yaw floors scale tint)
+  (let ((preset (building3d-preset name)))
+    (let ((base-node (nth 1 preset))
+          (floor-node (nth 2 preset))
+          (base-height (nth 4 preset))
+          (floor-height (nth 5 preset))
+          (width (nth 6 preset))
+          (depth (nth 7 preset)))
+      (building3d-draw-piece base-node x y z yaw scale tint width base-height depth)
+      (let ((count (if (< floors 0) 0 floors)))
+        (letrec ((draw-floors
+                   (lambda (i)
+                     (if (>= i count)
+                         nil
+                         (begin
+                           (building3d-draw-piece
+                             floor-node x
+                             (+ y (* scale (+ base-height (* i floor-height))))
+                             z yaw scale tint width floor-height depth)
+                           (draw-floors (+ i 1)))))))
+          (draw-floors 0))))))
+
+; Conservative world-space bounds for selection / orthographic views:
+; (minx miny minz maxx maxy maxz). Handles yaw by expanding the footprint.
+(define (building3d-bounds name x y z yaw floors scale)
+  (let ((preset (building3d-preset name)))
+    (let ((width (* (nth 6 preset) scale))
+          (depth (* (nth 7 preset) scale))
+          (height (building3d-stack-height name floors scale)))
+      (let ((rad (* yaw (/ 3.141592653589793 180))))
+        (let ((hx (/ (+ (* (abs (cos rad)) width) (* (abs (sin rad)) depth)) 2))
+              (hz (/ (+ (* (abs (sin rad)) width) (* (abs (cos rad)) depth)) 2)))
+          (list (- x hx) y (- z hz) (+ x hx) (+ y height) (+ z hz)))))))

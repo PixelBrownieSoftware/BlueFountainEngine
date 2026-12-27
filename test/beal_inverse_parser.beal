@@ -1,0 +1,40 @@
+; Headless smoke test for the debug inverse-parser library.
+(load-file "beal/runtime/inverse_parser.beal")
+
+(define context (entity-create "context"))
+(entity-set context "ready" #t)
+
+(define words
+  (list (list "Give" "Give" nil)
+        (list "Joe" "Joe" nil)
+        (list "Ball" "ball" (lambda (s c) (entity-get c "ready")))
+        (list "@end" "done" (lambda (s c) (entity-get c "ready")))))
+
+(define rules
+  (list (list 0 "Give" nil)
+        (list 1 "Joe" (list (list 0 "Give")))
+        (list 2 "Ball" (list (list 0 "Give") (list 1 "Joe")))
+        (list 3 "@end" (list (list 0 "Give")))))
+
+(define (expect-equal actual expected message)
+  (if (equal? actual expected)
+      #t
+      (error message)))
+
+(define (update dt)
+  (expect-equal (ip-validate words rules) #t "grammar should validate")
+  (expect-equal (ip-option-labels words rules nil context) (list "Give")
+                "initial choices should match grammar")
+  (expect-equal (ip-autofill words rules (ip-select words rules nil context "Give")
+                             context)
+                (list "Give" "Joe" "Ball")
+                "autofill should complete deterministic path")
+  (expect-equal (ip-complete? words rules (list "Give" "Joe" "Ball") context) #t
+                "sentence should be complete")
+  (expect-equal (ip-replace words rules (list "Give" "Joe" "Ball") context 0 "Give")
+                (list "Give")
+                "replace should restart from the replaced position")
+  (print "Inverse parser BEAL tests passed"))
+
+(define (render)
+  nil)

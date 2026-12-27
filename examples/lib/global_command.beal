@@ -1,0 +1,170 @@
+; Engine-wide command overlay.
+; The C host only polls input and invokes these hooks. Menu state, navigation,
+; and command decisions are BEAL.
+
+(require "beal/runtime/ui.beal")
+(require "examples/lib/text-ui.beal")
+(require "examples/lib/options-menu.beal")
+(load-file "examples/config/projects.beal")
+
+(define-persistent engine-command-state (entity-create "engine-command"))
+(define-persistent engine-command-state-init
+  (begin
+    (entity-set engine-command-state "open" #f)
+    (entity-set engine-command-state "selected" 0)))
+
+(define-persistent engine-options-menu (options-menu-create))
+
+(define (engine-command-strip-suffix text suffix)
+  (let ((n (string-byte-length text))
+        (m (string-byte-length suffix)))
+    (if (and (>= n m)
+             (equal? (string-byte-drop text (- n m)) suffix))
+        (string-byte-take text (- n m))
+        text)))
+
+(define (engine-command-strip-prefix text prefix)
+  (let ((n (string-byte-length text))
+        (m (string-byte-length prefix)))
+    (if (and (>= n m)
+             (equal? (string-byte-take text m) prefix))
+        (string-byte-drop text m)
+        text)))
+
+(define (engine-command-humanize text)
+  (if (= (string-byte-length text) 0)
+      ""
+      (let ((ch (string-utf8-first-char text))
+            (rest (string-utf8-rest text)))
+        (string-append (if (equal? ch "_") " " ch)
+                       (engine-command-humanize rest)))))
+
+(define (engine-command-project-label path)
+  (let ((title (engine-project-title path)))
+    (if title
+        title
+        (engine-command-humanize
+          (engine-command-strip-suffix
+            (engine-command-strip-prefix
+              (engine-command-strip-prefix path "BEAL demos/game/")
+              "projects/")
+            ".beal")))))
+
+(define (engine-command-labels)
+  (append
+    (list "Open launcher")
+    (map (lambda (path)
+           (string-append "Open " (engine-command-project-label path)))
+         (engine-project-files))
+    (list "Quit" "Close")))
+
+(define (engine-command-menu)
+  (list "Commands" (engine-command-labels)))
+
+(define (engine-command-close)
+  (entity-set engine-command-state "open" #f)
+  (entity-set engine-command-state "selected" 0))
+
+; True while a global menu owns input and the project underneath is paused.
+(define (engine-command-overlay-open?)
+  (or (entity-get engine-command-state "open")
+      (options-menu-open? engine-options-menu)))
+
+(define (engine-command-choose index)
+  (let ((labels (engine-command-labels)))
+    (if (or (< index 0) (>= index (length labels)))
+        nil
+        (let ((label (nth index labels)))
+          (if (equal? label "Close")
+              (engine-command-close)
+              (if (equal? label "Quit")
+                  (begin
+                    (engine-command-close)
+                    (request-quit))
+                  (if (equal? label "Open launcher")
+                      (begin
+                        (engine-command-close)
+                        (engine-launch-project "examples/launcher.beal"))
+                      (let ((path (nth (- index 1) (engine-project-files))))
+                        (if path
+                            (begin
+                              (engine-command-close)
+                              (engine-launch-project path))
+                            (error "Engine command: project not found"))))))))))
+
+; Called before project update. #t means the overlay owns this frame's input.
+(define (engine-command-update)
+  (if (options-menu-open? engine-options-menu)
+      (begin
+        (options-menu-update engine-options-menu)
+        #t)
+      (if (not (entity-get engine-command-state "open"))
+          (if (engine-action-pressed? "options-menu")
+              (if (options-renderer-ready?)
+                  (begin
+                    (options-menu-open engine-options-menu)
+                    #t)
+                  #f)
+              (if (engine-action-pressed? "command-menu")
+                  (begin
+                    (entity-set engine-command-state "open" #t)
+                    (entity-set engine-command-state "selected" 0)
+                    #t)
+                  (if (engine-action-pressed? "menu-cancel")
+                      (begin (request-quit) #t)
+                      #f)))
+          (let ((count (length (engine-command-labels))))
+            (if (engine-action-pressed? "menu-up")
+                (entity-set engine-command-state "selected"
+                  (ui-menu-move (entity-get engine-command-state "selected")
+                                count "up")))
+            (if (engine-action-pressed? "menu-down")
+                (entity-set engine-command-state "selected"
+                  (ui-menu-move (entity-get engine-command-state "selected")
+                                count "down")))
+            (if (engine-action-pressed? "menu-cancel")
+                (engine-command-close)
+                (if (engine-action-pressed? "menu-confirm")
+                    (engine-command-choose
+                      (ui-menu-clamp (entity-get engine-command-state "selected") count))))
+            #t))))
+
+(define (engine-command-render)
+  ; Engine menus use the startup/default font even if the running project
+  ; loaded a custom font with renderer-set-font.
+  (let ((pushed-default-font (renderer-push-default-font)))
+    (let ((size (renderer-size)))
+    (if (entity-get engine-command-state "open")
+        (let ((x (/ (- (car size) 840) 2))
+              (y (/ (- (car (cdr size)) 590) 2)))
+          (let ((menu (engine-command-menu)))
+            ; Input was polled before this render hook. Route the click in the
+            ; same frame and immediately apply the selection.
+            (let ((pos (renderer-mouse-pos)))
+              (let ((hit (ui-menu-hit menu (+ x 30) (+ y 78) 780 34 1
+                                      (car pos) (car (cdr pos)))))
+                (if (and hit (mouse-button-pressed? MOUSE-LEFT))
+                    (begin
+                      (entity-set engine-command-state "selected" hit)
+                      (engine-command-choose hit)))))
+            (if (entity-get engine-command-state "open")
+                (begin
+                  (renderer-draw-rect x y 840 590 15 18 26 245 1)
+                  (ui-draw-label (+ x 30) (+ y 10)
+                                 "Global commands"
+                                 780 28 "left" 1 #f)
+                  (ui-draw-label (+ x 30) (+ y 42)
+                                 "Click or Enter chooses. F1 or Escape closes. F2 opens Options."
+                                 780 22 "left" 1 #f)
+                  (let ((count (length (engine-command-labels))))
+                    (ui-draw-menu (engine-command-menu)
+                                  (ui-menu-clamp
+                                    (entity-get engine-command-state "selected")
+                                    count)
+                                  (+ x 30) (+ y 78) 780 34 1)))
+                nil))
+        (ui-draw-label (- (car size) 220) 8 "F1 Commands  F2 Options" 210 22 "right" 1 #t))
+    (if (options-menu-open? engine-options-menu)
+        (options-menu-render engine-options-menu)
+        nil)))
+    (if pushed-default-font (renderer-pop-font) nil)))

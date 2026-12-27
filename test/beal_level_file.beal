@@ -1,0 +1,24 @@
+; Headless checks for the platformer level format and camera helpers.
+(load-file "examples/lib/camera2d.beal")
+(load-file "examples/lib/level-file.beal")
+
+(define (expect-equal actual expected message)
+  (if (equal? actual expected) #t (error message)))
+
+(define (update dt)
+  (let ((level (level-read "BEAL demos/levels/demo.beal")))
+    (expect-equal (level-valid? level) #t "demo level should validate")
+    (expect-equal (level-name level) "Demo room" "demo level name")
+    (expect-equal (length (level-platforms level)) 6 "demo platform count")
+    (expect-equal (length (level-goals level)) 1 "demo goal count")
+    (expect-equal (level-valid? (level-default)) #t "default level should validate"))
+  (let ((cam (camera2d-create 1020 676 2560 720)))
+    (camera2d-center-on cam 800 360)
+    (expect-equal (> (entity-get cam "x") 0) #t "camera should follow center")
+    (camera2d-pan cam 99999 0)
+    (expect-equal (entity-get cam "x") 1540 "camera should clamp to world edge")
+    (let ((world (camera2d-screen-to-world cam 510 338)))
+      (expect-equal (> (nth 0 world) 0) #t "screen-to-world should return world x")))
+  (print "Level file and camera tests passed"))
+
+(define (render) nil)

@@ -1,0 +1,131 @@
+; Pure BEAL PNG writer for RGBA8 images (8-bit, non-interlaced).
+;
+; Stores pixels as uncompressed ("stored") deflate blocks wrapped in a valid
+; zlib/PNG container: the output is accepted by any PNG decoder (BFE's
+; stb_image path, browsers, image tools), without needing C helpers.
+;
+; Images are flat RGBA byte lists: (r g b a r g b a ...), length w*h*4.
+; Main entries:
+;   (png-encode-rgba width height pixels) -> byte list
+;   (png-write-rgba path width height pixels) -> bool
+
+(define png-signature (list 137 80 78 71 13 10 26 10))
+
+(define (png-u32-be value)
+  (list (bit-and (bit-shr value 24) 255)
+        (bit-and (bit-shr value 16) 255)
+        (bit-and (bit-shr value 8) 255)
+        (bit-and value 255)))
+
+(define (png-u16-le value)
+  (list (bit-and value 255) (bit-and (bit-shr value 8) 255)))
+
+(define (png-u32-le value)
+  (list (bit-and value 255)
+        (bit-and (bit-shr value 8) 255)
+        (bit-and (bit-shr value 16) 255)
+        (bit-and (bit-shr value 24) 255)))
+
+(define (png-ascii-bytes text)
+  (letrec ((loop (lambda (i acc)
+                   (if (>= i (string-byte-length text))
+                       (reverse acc)
+                       (loop (+ i 1) (cons (string-byte-code text i) acc))))))
+    (loop 0 nil)))
+
+(define (png-take bytes n)
+  (letrec ((loop (lambda (xs remaining acc)
+                   (if (or (<= remaining 0) (null? xs))
+                       (reverse acc)
+                       (loop (cdr xs) (- remaining 1) (cons (car xs) acc))))))
+    (loop bytes n nil)))
+
+(define (png-drop bytes n)
+  (letrec ((loop (lambda (xs remaining)
+                   (if (or (<= remaining 0) (null? xs))
+                       xs
+                       (loop (cdr xs) (- remaining 1))))))
+    (loop bytes n)))
+
+(define (png-crc32-byte crc byte)
+  (letrec ((bits (lambda (c i)
+                   (if (= i 8)
+                       c
+                       (bits (if (= (bit-and c 1) 1)
+                                 (bit-xor (bit-shr c 1) 3988292384)
+                                 (bit-shr c 1))
+                             (+ i 1))))))
+    (bits (bit-xor crc byte) 0)))
+
+(define (png-crc32 bytes)
+  (letrec ((loop (lambda (xs crc)
+                   (if (null? xs)
+                       (bit-xor crc 4294967295)
+                       (loop (cdr xs) (png-crc32-byte crc (car xs)))))))
+    (loop bytes 4294967295)))
+
+(define (png-adler32 bytes)
+  (letrec ((loop (lambda (xs s1 s2)
+                   (if (null? xs)
+                       (list (mod s1 65521) (mod s2 65521))
+                       (let ((next-s1 (+ s1 (car xs))))
+                         (loop (cdr xs) next-s1 (+ s2 next-s1)))))))
+    (let ((sums (loop bytes 1 0)))
+      (bit-or (bit-shl (nth 1 sums) 16) (nth 0 sums)))))
+
+(define (png-chunk type-text data)
+  (let* ((type-bytes (png-ascii-bytes type-text))
+         (crc (png-crc32 (append type-bytes data))))
+    (append (png-u32-be (length data))
+            type-bytes
+            data
+            (png-u32-be crc))))
+
+(define (png-scanlines width height pixels)
+  (letrec ((rows (lambda (px y acc)
+                   (if (>= y height)
+                       (reverse acc)
+                       (let ((row-bytes (* width 4)))
+                         (rows (png-drop px row-bytes)
+                               (+ y 1)
+                               (cons (cons 0 (png-take px row-bytes)) acc)))))))
+    (apply append (rows pixels 0 nil))))
+
+(define (png-deflate-stored-blocks bytes)
+  (letrec ((blocks (lambda (xs acc)
+                     (if (null? xs)
+                         (reverse acc)
+                         (let* ((chunk (png-take xs 65535))
+                                (rest (png-drop xs 65535))
+                                (final (if (null? rest) 1 0))
+                                (len (length chunk))
+                                (nlen (bit-xor len 65535))
+                                (header (cons final
+                                          (append (png-u16-le len)
+                                                  (png-u16-le nlen)))))
+                           (blocks rest (cons (append header chunk) acc)))))))
+    (apply append (blocks bytes nil))))
+
+(define (png-zlib-stream raw)
+  (append (list 120 1)
+          (png-deflate-stored-blocks raw)
+          (png-u32-be (png-adler32 raw))))
+
+(define (png-encode-rgba width height pixels)
+  (unless (and (integer? width) (> width 0)
+               (integer? height) (> height 0))
+    (error "png-encode-rgba: width and height must be positive integers"))
+  (unless (= (length pixels) (* width height 4))
+    (error "png-encode-rgba: pixel list length does not match width*height*4"))
+  (let* ((raw (png-scanlines width height pixels))
+         (header (append (png-u32-be width)
+                         (png-u32-be height)
+                         (list 8 6 0 0 0)))
+         (idat (png-zlib-stream raw)))
+    (append png-signature
+            (png-chunk "IHDR" header)
+            (png-chunk "IDAT" idat)
+            (png-chunk "IEND" nil))))
+
+(define (png-write-rgba path width height pixels)
+  (file-write-bytes path (png-encode-rgba width height pixels)))

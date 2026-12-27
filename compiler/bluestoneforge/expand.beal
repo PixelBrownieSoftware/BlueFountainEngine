@@ -1,0 +1,758 @@
+(load-file "compiler/bluestoneforge/macro.beal")
+(load-file "compiler/bluestoneforge/eval.beal")
+
+(define bsfrg-expand-macros nil)
+(define bsfrg-expand-allow-inline-macros #f)
+
+; BEAL compiler bsfrg syntax expander.
+;
+; Expands derived forms and quasiquote at the spanned syntax-node level before
+; core AST lowering. Macro definitions (syntax-rules/procedural) will plug into
+; this pass next; for now unsupported macro forms produce structured expand
+; errors.
+
+(define (bsfrg-expand-fail message source file)
+  (throw 'bsfrg-expand-error
+         (list message
+               (bsfrg-node-line source)
+               (bsfrg-node-column source)
+               (bsfrg-node-start source)
+               file)))
+
+(define (bsfrg-expand-node-copy kind data source)
+  (list 'bsfrg-node kind data
+        (bsfrg-node-start source)
+        (bsfrg-node-end source)
+        (bsfrg-node-line source)
+        (bsfrg-node-column source)
+        (bsfrg-node-end-line source)
+        (bsfrg-node-end-column source)))
+
+(define (bsfrg-expand-atom datum source)
+  (bsfrg-expand-node-copy 'atom datum source))
+
+(define (bsfrg-expand-list items tail source)
+  (bsfrg-expand-node-copy 'list (cons items tail) source))
+
+(define (bsfrg-expand-call name args source)
+  (bsfrg-expand-list (cons (bsfrg-expand-atom name source) args) nil source))
+
+(define (bsfrg-expand-datum-list-parts datum source file)
+  (cond
+    ((null? datum) (list nil nil))
+    ((pair? datum)
+     (let ((rest (bsfrg-expand-datum-list-parts (cdr datum) source file)))
+       (list (cons (bsfrg-expand-datum->syntax (car datum) source file)
+                   (nth 0 rest))
+             (nth 1 rest))))
+    (else (list nil (bsfrg-expand-datum->syntax datum source file)))))
+
+(define (bsfrg-expand-datum->syntax datum source file)
+  (cond
+    ((null? datum) (bsfrg-expand-list nil nil source))
+    ((pair? datum)
+     (let ((parts (bsfrg-expand-datum-list-parts datum source file)))
+       (bsfrg-expand-list (nth 0 parts) (nth 1 parts) source)))
+    ((or (symbol? datum) (number? datum) (string? datum)
+         (equal? datum #t) (equal? datum #f))
+     (bsfrg-expand-atom datum source))
+    (else
+     (bsfrg-expand-fail "unsupported macro-generated datum" source file))))
+
+(define (bsfrg-expand-symbol-node? node)
+  (and (bsfrg-node-atom? node) (symbol? (bsfrg-node-data node))))
+
+(define (bsfrg-expand-list-items node file)
+  (if (not (bsfrg-node-list? node))
+      (bsfrg-expand-fail "expected a list syntax node" node file)
+      (let ((data (bsfrg-node-data node)))
+        (if (null? (cdr data))
+            (car data)
+            (bsfrg-expand-fail "dotted list is not valid expression syntax"
+                            node file)))))
+
+(define (bsfrg-expand-map-nodes-loop nodes file depth acc)
+  (if (null? nodes)
+      (reverse acc)
+      (bsfrg-expand-map-nodes-loop (cdr nodes) file depth
+        (cons (bsfrg-expand-node (car nodes) file depth) acc))))
+
+(define (bsfrg-expand-map-nodes nodes file depth)
+  (bsfrg-expand-map-nodes-loop nodes file depth nil))
+
+(define (bsfrg-expand-begin body source)
+  (cond
+    ((null? body) (bsfrg-expand-atom nil source))
+    ((null? (cdr body)) (car body))
+    (else (bsfrg-expand-call 'begin body source))))
+
+(define (bsfrg-expand-temp-call param body arg source)
+  ; ((lambda (param) body) arg)
+  (let* ((params-node (bsfrg-expand-list (list param) nil source))
+        (lambda-node (bsfrg-expand-list
+                       (list (bsfrg-expand-atom 'lambda source)
+                             params-node
+                             body)
+                       nil source)))
+    (bsfrg-expand-list (list lambda-node arg) nil source)))
+
+; --------------------------------------------------------------- quasiquote
+
+(define (bsfrg-expand-unquote-node node)
+  (let ((kind (bsfrg-node-kind node)))
+    (cond
+      ((equal? kind 'unquote)
+       (list 'unquote (bsfrg-node-data node)))
+      ((equal? kind 'unquote-splicing)
+       (list 'unquote-splicing (bsfrg-node-data node)))
+      ((equal? kind 'list)
+       (let ((data (bsfrg-node-data node)))
+         (if (null? (cdr data))
+             (let ((items (car data)))
+               (if (and (pair? items)
+                        (pair? (cdr items))
+                        (null? (cdr (cdr items)))
+                        (bsfrg-expand-symbol-node? (car items)))
+                   (let ((name (bsfrg-node-data (car items))))
+                     (if (equal? name 'unquote)
+                         (list 'unquote (nth 1 items))
+                         (if (equal? name 'unquote-splicing)
+                             (list 'unquote-splicing (nth 1 items))
+                             nil)))
+                   nil))
+             nil)))
+      (else nil))))
+
+(define (bsfrg-expand-qq-list-form symbol inner source)
+  (bsfrg-expand-call 'list
+    (list (bsfrg-expand-call 'quote
+            (list (bsfrg-expand-atom symbol source))
+            source)
+          inner)
+    source))
+
+(define (bsfrg-expand-qq node depth file)
+  (let ((kind (bsfrg-node-kind node)))
+    (cond
+      ((equal? kind 'quasiquote)
+       (bsfrg-expand-qq-list-form 'quasiquote
+         (bsfrg-expand-qq (bsfrg-node-data node) (+ depth 1) file)
+         node))
+      ((equal? kind 'unquote)
+       (if (= depth 1)
+           (bsfrg-node-data node)
+           (bsfrg-expand-qq-list-form 'unquote
+             (bsfrg-expand-qq (bsfrg-node-data node) (- depth 1) file)
+             node)))
+      ((equal? kind 'unquote-splicing)
+       (if (= depth 1)
+           (bsfrg-expand-fail "unquote-splicing outside quasiquote list" node file)
+           (bsfrg-expand-qq-list-form 'unquote-splicing
+             (bsfrg-expand-qq (bsfrg-node-data node) (- depth 1) file)
+             node)))
+      ((equal? kind 'list)
+       (bsfrg-expand-qq-list node depth file))
+      ((equal? kind 'atom)
+       (bsfrg-expand-call 'quote (list node) node))
+      ((equal? kind 'quote)
+       (bsfrg-expand-qq-list-form 'quote
+         (bsfrg-expand-qq (bsfrg-node-data node) depth file)
+         node))
+      (else
+       (bsfrg-expand-fail "unsupported quasiquote node" node file)))))
+
+(define (bsfrg-expand-qq-collect-items items depth source file)
+  ; Return a list of (splicing? . code-node) entries in order.
+  (if (null? items)
+      nil
+      (let ((item (car items)))
+        (let ((unquote (bsfrg-expand-unquote-node item)))
+          (cond
+            ((and unquote (equal? (car unquote) 'unquote))
+             (if (= depth 1)
+                 (cons (list #f (nth 1 unquote))
+                       (bsfrg-expand-qq-collect-items
+                         (cdr items) depth source file))
+                 (cons (list #f
+                             (bsfrg-expand-qq-list-form 'unquote
+                               (bsfrg-expand-qq (nth 1 unquote)
+                                 (- depth 1) file)
+                               item))
+                       (bsfrg-expand-qq-collect-items
+                         (cdr items) depth source file))))
+            ((and unquote (equal? (car unquote) 'unquote-splicing))
+             (if (= depth 1)
+                 (cons (list #t (nth 1 unquote))
+                       (bsfrg-expand-qq-collect-items
+                         (cdr items) depth source file))
+                 (cons (list #f
+                             (bsfrg-expand-qq-list-form 'unquote-splicing
+                               (bsfrg-expand-qq (nth 1 unquote)
+                                 (- depth 1) file)
+                               item))
+                       (bsfrg-expand-qq-collect-items
+                         (cdr items) depth source file))))
+            (else
+             (cons (list #f (bsfrg-expand-qq item depth file))
+                   (bsfrg-expand-qq-collect-items
+                     (cdr items) depth source file))))))))
+
+(define (bsfrg-expand-qq-build entries tail source)
+  (if (null? entries)
+      tail
+      (let ((entry (car entries)))
+        (if (nth 0 entry)
+            (bsfrg-expand-call 'append
+              (list (nth 1 entry)
+                    (bsfrg-expand-qq-build (cdr entries) tail source))
+              source)
+            (bsfrg-expand-call 'cons
+              (list (nth 1 entry)
+                    (bsfrg-expand-qq-build (cdr entries) tail source))
+              source)))))
+
+(define (bsfrg-expand-qq-list node depth file)
+  (let ((items (bsfrg-expand-list-items node file))
+        (data (bsfrg-node-data node)))
+    (let* ((tail-node (cdr data))
+           (tail-expr
+             (if (null? tail-node)
+                 (bsfrg-expand-atom nil node)
+                 (bsfrg-expand-qq tail-node depth file)))
+           (entries (bsfrg-expand-qq-collect-items items depth node file)))
+      (bsfrg-expand-qq-build entries tail-expr node))))
+
+; ------------------------------------------------------------- derived forms
+
+(define (bsfrg-expand-cond-clauses clauses source file)
+  (if (null? clauses)
+      (bsfrg-expand-atom nil source)
+      (let ((clause (car clauses)))
+        (if (not (bsfrg-node-list? clause))
+            (bsfrg-expand-fail "cond clause must be a list" clause file)
+            (let ((parts (bsfrg-expand-list-items clause file)))
+              (if (null? parts)
+                  (bsfrg-expand-fail "cond clause is empty" clause file)
+                  (let ((test (car parts))
+                        (body (cdr parts)))
+                    (if (and (bsfrg-expand-symbol-node? test)
+                             (equal? (bsfrg-node-data test) 'else))
+                        (bsfrg-expand-begin body clause)
+                        (let ((rest (bsfrg-expand-cond-clauses
+                                      (cdr clauses) clause file)))
+                          (if (null? body)
+                              (let ((tmp (bsfrg-expand-atom
+                                           (gensym "bsfrg_cond_") clause)))
+                                (bsfrg-expand-temp-call
+                                  tmp
+                                  (bsfrg-expand-call 'if
+                                    (list tmp tmp rest) clause)
+                                  test clause))
+                              (bsfrg-expand-call 'if
+                                (list test
+                                      (bsfrg-expand-begin body clause)
+                                      rest)
+                                clause)))))))))))
+
+(define (bsfrg-expand-and args source file)
+  (cond
+    ((null? args) (bsfrg-expand-atom #t source))
+    ((null? (cdr args)) (car args))
+    (else
+     (let ((tmp (bsfrg-expand-atom (gensym "bsfrg_and_") source)))
+       (bsfrg-expand-temp-call
+         tmp
+         (bsfrg-expand-call 'if
+           (list tmp
+                 (bsfrg-expand-and (cdr args) source file)
+                 tmp)
+           source)
+         (car args) source)))))
+
+(define (bsfrg-expand-or args source file)
+  (cond
+    ((null? args) (bsfrg-expand-atom nil source))
+    ((null? (cdr args)) (car args))
+    (else
+     (let ((tmp (bsfrg-expand-atom (gensym "bsfrg_or_") source)))
+       (bsfrg-expand-temp-call
+         tmp
+         (bsfrg-expand-call 'if
+           (list tmp tmp (bsfrg-expand-or (cdr args) source file))
+           source)
+         (car args) source)))))
+
+(define (bsfrg-expand-when node items file negative?)
+  (if (< (length items) 2)
+      (bsfrg-expand-fail "when/unless expects a test" node file)
+      (let ((test (nth 1 items))
+            (body (cdr (cdr items))))
+        (bsfrg-expand-call 'if
+          (list test
+                (if negative?
+                    (bsfrg-expand-atom nil node)
+                    (bsfrg-expand-begin body node))
+                (if negative?
+                    (bsfrg-expand-begin body node)
+                    (bsfrg-expand-atom nil node)))
+          node))))
+
+(define (bsfrg-expand-binding-parts binding file)
+  (if (not (bsfrg-node-list? binding))
+      (bsfrg-expand-fail "let binding must be (name expression)" binding file)
+      (let ((parts (bsfrg-expand-list-items binding file)))
+        (if (not (= (length parts) 2))
+            (bsfrg-expand-fail "let binding must be (name expression)" binding file)
+            (if (not (bsfrg-expand-symbol-node? (car parts)))
+                (bsfrg-expand-fail "let binding name must be a symbol" binding file)
+                parts)))))
+
+(define (bsfrg-expand-let-bindings bindings file)
+  (if (null? bindings)
+      nil
+      (let ((parts (bsfrg-expand-binding-parts (car bindings) file)))
+        (cons (car parts)
+              (bsfrg-expand-let-bindings (cdr bindings) file)))))
+
+(define (bsfrg-expand-let-inits bindings file)
+  (if (null? bindings)
+      nil
+      (let ((parts (bsfrg-expand-binding-parts (car bindings) file)))
+        (cons (nth 1 parts)
+              (bsfrg-expand-let-inits (cdr bindings) file)))))
+
+(define (bsfrg-expand-let node items file)
+  (if (< (length items) 3)
+      (bsfrg-expand-fail "let expects bindings and body" node file)
+      (if (not (bsfrg-node-list? (nth 1 items)))
+          (bsfrg-expand-fail "let bindings must be a list" node file)
+          (let* ((bindings (bsfrg-expand-list-items (nth 1 items) file))
+                 (params (bsfrg-expand-let-bindings bindings file))
+                 (inits (bsfrg-expand-let-inits bindings file))
+                 (body (cdr (cdr items)))
+                 (params-node (bsfrg-expand-list params nil node))
+                 (lambda-node (bsfrg-expand-list
+                                (cons (bsfrg-expand-atom 'lambda node)
+                                      (cons params-node body))
+                                nil node)))
+            (bsfrg-expand-list (cons lambda-node inits) nil node)))))
+
+(define (bsfrg-expand-let*-build node bindings body file)
+  (cond
+    ((null? bindings) (bsfrg-expand-begin body node))
+    (else
+     (let* ((binding (car bindings))
+            (parts (bsfrg-expand-binding-parts binding file))
+            (name (car parts))
+            (init (nth 1 parts))
+            (params-node (bsfrg-expand-list (list name) nil node))
+            (inner-body (if (null? (cdr bindings))
+                            body
+                            (list (bsfrg-expand-let*-build
+                                    node (cdr bindings) body file)))))
+       (let ((lambda-node (bsfrg-expand-list
+                            (cons (bsfrg-expand-atom 'lambda node)
+                                  (cons params-node inner-body))
+                            nil node)))
+         (bsfrg-expand-list (list lambda-node init) nil node))))))
+
+(define (bsfrg-expand-let* node items file)
+  (if (< (length items) 3)
+      (bsfrg-expand-fail "let* expects bindings and body" node file)
+      (if (not (bsfrg-node-list? (nth 1 items)))
+          (bsfrg-expand-fail "let* bindings must be a list" node file)
+          (bsfrg-expand-let*-build node
+                                (bsfrg-expand-list-items (nth 1 items) file)
+                                (cdr (cdr items)) file))))
+
+(define (bsfrg-expand-letrec-build node bindings body file)
+  (if (null? bindings)
+      (bsfrg-expand-begin body node)
+      (let* ((params (bsfrg-expand-let-bindings bindings file))
+             (inits (bsfrg-expand-let-inits bindings file))
+             (count (length bindings))
+             (set-forms (bsfrg-expand-letrec-set-forms params inits node))
+             (params-node (bsfrg-expand-list params nil node))
+             (body-node (bsfrg-expand-begin (append set-forms body) node))
+             (lambda-node
+               (bsfrg-expand-list
+                 (list (bsfrg-expand-atom 'lambda node)
+                       params-node
+                       body-node)
+                 nil node))
+             (nils (bsfrg-expand-nils count node)))
+        (bsfrg-expand-list (cons lambda-node nils) nil node))))
+
+(define (bsfrg-expand-letrec-set-forms names inits source)
+  (if (null? names)
+      nil
+      (cons (bsfrg-expand-call 'set!
+              (list (car names) (car inits)) source)
+            (bsfrg-expand-letrec-set-forms (cdr names) (cdr inits) source))))
+
+(define (bsfrg-expand-nils count source)
+  (if (<= count 0)
+      nil
+      (cons (bsfrg-expand-atom nil source)
+            (bsfrg-expand-nils (- count 1) source))))
+
+(define (bsfrg-expand-letrec node items file)
+  (if (< (length items) 3)
+      (bsfrg-expand-fail "letrec expects bindings and body" node file)
+      (if (not (bsfrg-node-list? (nth 1 items)))
+          (bsfrg-expand-fail "letrec bindings must be a list" node file)
+          (bsfrg-expand-letrec-build node
+                                   (bsfrg-expand-list-items (nth 1 items) file)
+                           (cdr (cdr items)) file))))
+
+; ------------------------------------------------------------------ expander
+
+(define (bsfrg-expand-proc-node-datums nodes)
+  (if (not (pair? nodes))
+      nil
+      (cons (bsfrg->datum (car nodes))
+            (bsfrg-expand-proc-node-datums (cdr nodes)))))
+
+(define (bsfrg-expand-proc-macro-call name node items file depth)
+  (let ((macro (bsfrg-eval-macro-find name bsfrg-eval-macros)))
+    (if (not macro)
+        #f
+        (let ((caught
+                (catch-result 'bsfrg-eval-error
+                  (lambda ()
+                    (bsfrg-eval-apply-closure
+                      (cdr macro)
+                      (bsfrg-expand-proc-node-datums (cdr items)))))))
+          (if (nth 0 caught)
+              (bsfrg-expand-node
+                (bsfrg-expand-datum->syntax (nth 1 caught) node file)
+                file (+ depth 1))
+              (bsfrg-expand-fail
+                (string-append "procedural macro "
+                               (write-to-string name)
+                               " failed: "
+                               (bsfrg-eval-result-message (nth 1 caught)))
+                node file))))))
+
+(define (bsfrg-expand-define-syntax-node? node)
+  (if (bsfrg-node-list? node)
+      (let* ((data (bsfrg-node-data node))
+             (items (car data)))
+        (and (pair? items)
+             (bsfrg-node-atom? (car items))
+             (symbol? (bsfrg-node-data (car items)))
+             (equal? (bsfrg-node-data (car items)) 'define-syntax)))
+      #f))
+
+(define (bsfrg-expand-macro-definition-names macros acc)
+  (if (null? macros)
+      acc
+      (let ((entry (car macros)))
+        (bsfrg-expand-macro-definition-names
+          (cdr macros)
+          (cons (if (number? (nth 0 entry)) (nth 1 entry) (car entry)) acc)))))
+
+(define (bsfrg-expand-active-macro-names)
+  (append
+    (bsfrg-expand-macro-definition-names bsfrg-expand-macros nil)
+    (bsfrg-expand-macro-definition-names bsfrg-eval-macros nil)))
+
+(define (bsfrg-expand-hygiene-atoms hygiene index source)
+  (if (null? hygiene)
+      nil
+      (cons (bsfrg-expand-atom (nth index (car hygiene)) source)
+            (bsfrg-expand-hygiene-atoms (cdr hygiene) index source))))
+
+(define (bsfrg-expand-wrap-local-hygiene hygiene rest source)
+  (if (or (null? rest) (null? hygiene))
+      rest
+      (let* ((params-node
+               (bsfrg-expand-list
+                 (bsfrg-expand-hygiene-atoms hygiene 1 source) nil source))
+             (args
+               (bsfrg-expand-hygiene-atoms hygiene 0 source))
+             (lambda-node
+               (bsfrg-expand-list
+                 (cons (bsfrg-expand-atom 'lambda source)
+                       (cons params-node rest))
+                 nil source))
+             (application
+               (bsfrg-expand-list (cons lambda-node args) nil source)))
+        (list application))))
+
+(define (bsfrg-expand-local-body-loop nodes file depth)
+  (if (null? nodes)
+      nil
+      (let ((node (car nodes)))
+        (if (bsfrg-expand-define-syntax-node? node)
+            (let* ((items (car (bsfrg-node-data node)))
+                   (reserved
+                     (append bsfrg-macro-known-names
+                             (bsfrg-expand-active-macro-names)))
+                   (definition
+                     (bsfrg-macro-parse-definition
+                       node items file reserved))
+                   (hygiene (nth 4 definition))
+                   (saved-macros bsfrg-expand-macros))
+              (set! bsfrg-expand-macros
+                    (append bsfrg-expand-macros (list definition)))
+              (let ((rest (bsfrg-expand-local-body-loop
+                            (cdr nodes) file depth)))
+                (set! bsfrg-expand-macros saved-macros)
+                (bsfrg-expand-wrap-local-hygiene hygiene rest node)))
+            (cons (bsfrg-expand-node node file depth)
+                  (bsfrg-expand-local-body-loop
+                    (cdr nodes) file depth))))))
+
+(define (bsfrg-expand-form-items name node items file depth)
+  (let ((proc-expanded
+          (bsfrg-expand-proc-macro-call name node items file depth)))
+    (if proc-expanded
+        proc-expanded
+        (if (not (null? (bsfrg-macro-find name bsfrg-expand-macros)))
+            (let ((expanded-datum (bsfrg-macro-expand-datum name node items file)))
+              (bsfrg-expand-node (bsfrg-expand-datum->syntax expanded-datum node file)
+                              file (+ depth 1)))
+            (cond
+    ((equal? name 'quote) node)
+    ((equal? name 'quasiquote)
+     (if (not (= (length items) 2))
+         (bsfrg-expand-fail "quasiquote expects one template" node file)
+         (bsfrg-expand-node (bsfrg-expand-qq (nth 1 items) 1 file)
+                         file (+ depth 1))))
+    ((or (equal? name 'unquote) (equal? name 'unquote-splicing))
+     (bsfrg-expand-fail "unquote outside quasiquote" node file))
+    ((equal? name 'define-syntax)
+     (bsfrg-expand-fail "macro definitions are not supported by the bsfrg expander yet"
+                     node file))
+    ((or (equal? name 'define-macro) (equal? name 'defmacro))
+     (if (not bsfrg-expand-allow-inline-macros)
+         (bsfrg-expand-fail
+           "macro definitions are not supported by the bsfrg expander yet"
+           node file)
+         (bsfrg-expand-list
+           (bsfrg-expand-map-nodes items file depth)
+           nil node)))
+    ((equal? name 'cond)
+     (bsfrg-expand-node
+       (bsfrg-expand-cond-clauses (cdr items) node file)
+       file (+ depth 1)))
+    ((equal? name 'and)
+     (bsfrg-expand-node
+       (bsfrg-expand-and (cdr items) node file)
+       file (+ depth 1)))
+    ((equal? name 'or)
+     (bsfrg-expand-node
+       (bsfrg-expand-or (cdr items) node file)
+       file (+ depth 1)))
+    ((equal? name 'when)
+     (bsfrg-expand-node (bsfrg-expand-when node items file #f)
+                     file (+ depth 1)))
+    ((equal? name 'unless)
+     (bsfrg-expand-node (bsfrg-expand-when node items file #t)
+                     file (+ depth 1)))
+    ((equal? name 'let)
+     (bsfrg-expand-node (bsfrg-expand-let node items file)
+                     file (+ depth 1)))
+    ((equal? name 'let*)
+     (bsfrg-expand-node (bsfrg-expand-let* node items file)
+                     file (+ depth 1)))
+    ((or (equal? name 'letrec) (equal? name 'letrec*))
+     (bsfrg-expand-node (bsfrg-expand-letrec node items file)
+                     file (+ depth 1)))
+    ((equal? name 'lambda)
+     (if (< (length items) 3)
+         node
+         (bsfrg-expand-list
+           (append (list (car items) (nth 1 items))
+                   (bsfrg-expand-local-body-loop
+                     (cdr (cdr items)) file depth))
+           nil node)))
+    ((equal? name 'if)
+     (if (< (length items) 3)
+         node
+         (bsfrg-expand-list
+           (cons (car items)
+                 (bsfrg-expand-map-nodes (cdr items) file depth))
+           nil node)))
+    ((equal? name 'begin)
+     (bsfrg-expand-list
+       (cons (car items)
+             (bsfrg-expand-local-body-loop (cdr items) file depth))
+       nil node))
+    ((equal? name 'set!)
+     (if (< (length items) 3)
+         node
+         (bsfrg-expand-list
+           (list (car items)
+                 (nth 1 items)
+                 (bsfrg-expand-node (nth 2 items) file depth))
+           nil node)))
+    ((or (equal? name 'define) (equal? name 'define-persistent))
+     (if (< (length items) 3)
+         node
+         (bsfrg-expand-list
+           (append (list (car items) (nth 1 items))
+                   (bsfrg-expand-local-body-loop
+                     (cdr (cdr items)) file depth))
+           nil node)))
+    (else
+     (bsfrg-expand-list
+       (bsfrg-expand-map-nodes items file depth)
+       nil node)))))))
+
+(define (bsfrg-expand-node node file depth)
+  (if (> depth 500)
+      (bsfrg-expand-fail "expansion recursion limit exceeded" node file)
+      (if (not (bsfrg-node? node))
+          (bsfrg-expand-fail "expected a syntax node" node file)
+          (let ((kind (bsfrg-node-kind node)))
+            (cond
+              ((equal? kind 'atom) node)
+              ((equal? kind 'quote) node)
+              ((equal? kind 'quasiquote)
+               (bsfrg-expand-node (bsfrg-expand-qq (bsfrg-node-data node) 1 file)
+                               file (+ depth 1)))
+              ((or (equal? kind 'unquote) (equal? kind 'unquote-splicing))
+               (bsfrg-expand-fail "unquote outside quasiquote" node file))
+              ((equal? kind 'list)
+               (let ((items (bsfrg-expand-list-items node file)))
+                 (if (null? items)
+                     node
+                     (if (bsfrg-expand-symbol-node? (car items))
+                         (bsfrg-expand-form-items
+                           (bsfrg-node-data (car items)) node items file depth)
+                         (bsfrg-expand-list
+                           (bsfrg-expand-map-nodes items file depth)
+                           nil node)))))
+              (else
+               (bsfrg-expand-fail "unsupported syntax node kind" node file)))))))
+
+(define (bsfrg-expand-program-list-loop nodes file acc)
+  (if (null? nodes)
+      (reverse acc)
+      (bsfrg-expand-program-list-loop (cdr nodes) file
+        (cons (bsfrg-expand-node (car nodes) file 0) acc))))
+
+(define (bsfrg-expand-program-list nodes file)
+  (bsfrg-expand-program-list-loop nodes file nil))
+
+(define (bsfrg-expand-top-define-node? node)
+  (if (bsfrg-node-list? node)
+      (let* ((data (bsfrg-node-data node))
+             (items (car data)))
+        (and (pair? items)
+             (bsfrg-node-atom? (car items))
+             (symbol? (bsfrg-node-data (car items)))
+             (let ((name (bsfrg-node-data (car items))))
+               (or (equal? name 'define)
+                   (equal? name 'define-persistent)))))
+      #f))
+
+(define (bsfrg-expand-literal-datum? datum)
+  (or (number? datum) (string? datum) (equal? datum #t)
+      (equal? datum #f) (null? datum)))
+
+(define (bsfrg-expand-compile-time-define? datum)
+  (if (and (pair? datum)
+           (symbol? (car datum))
+           (or (equal? (car datum) 'define)
+               (equal? (car datum) 'define-persistent))
+           (pair? (cdr datum)))
+      (let ((target (nth 1 datum))
+            (parts (cdr (cdr datum))))
+        (cond
+          ((pair? target) #t)
+          ((and (symbol? target) (pair? parts))
+           (let ((value (car parts)))
+             (or (bsfrg-expand-literal-datum? value)
+                 (and (pair? value)
+                      (symbol? (car value))
+                      (or (equal? (car value) 'lambda)
+                          (equal? (car value) 'quote))))))
+          (else #f)))
+      #f))
+
+(define (bsfrg-expand-collect-proc-program-loop forms file macros kept-reversed)
+  (if (null? forms)
+      (list macros (reverse kept-reversed))
+      (let ((node (car forms)))
+        (if (bsfrg-eval-procedural-macro-def? node)
+            (begin
+              (bsfrg-eval-register-proc-macro node file)
+              (bsfrg-expand-collect-proc-program-loop
+                (cdr forms) file macros kept-reversed))
+            (let ((expanded (bsfrg-expand-node node file 0)))
+              (if (bsfrg-expand-top-define-node? node)
+                  (let ((datum (bsfrg->datum expanded)))
+                    (if (bsfrg-expand-compile-time-define? datum)
+                        (begin
+                          (bsfrg-eval-top-define datum #f)
+                          #t)
+                        #t)))
+              (bsfrg-expand-collect-proc-program-loop
+                (cdr forms) file macros (cons expanded kept-reversed)))))))
+
+(define (bsfrg-expand-compile-time-program forms file)
+  (bsfrg-expand-collect-proc-program-loop forms file bsfrg-eval-macros nil))
+
+(define (bsfrg-expand-syntax-list-result nodes file)
+  (let ((saved-globals bsfrg-eval-globals)
+        (saved-stage bsfrg-eval-stage)
+        (saved-isolated bsfrg-eval-isolated)
+        (saved-detached bsfrg-eval-detached)
+        (saved-transaction bsfrg-eval-transaction-active)
+        (saved-eval-macros bsfrg-eval-macros)
+        (saved-expand-macros bsfrg-expand-macros)
+        (saved-inline bsfrg-expand-allow-inline-macros))
+    (set! bsfrg-expand-allow-inline-macros #f)
+    (let ((caught
+            (catch-result 'bsfrg-expand-error
+              (lambda ()
+                (set! bsfrg-expand-macros nil)
+                (set! bsfrg-eval-globals nil)
+                (set! bsfrg-eval-stage nil)
+                (bsfrg-eval-cache-invalidate!)
+                (set! bsfrg-eval-isolated #t)
+                (set! bsfrg-eval-detached #t)
+                (set! bsfrg-eval-transaction-active #t)
+                (set! bsfrg-eval-macros nil)
+                (let* ((collected (bsfrg-macro-collect-top nodes file))
+                       (macros (nth 0 collected))
+                       (forms (nth 1 collected)))
+                  (set! bsfrg-expand-macros macros)
+                  (nth 1 (bsfrg-expand-compile-time-program forms file)))))))
+      (set! bsfrg-eval-globals saved-globals)
+      (set! bsfrg-eval-stage saved-stage)
+      (set! bsfrg-eval-isolated saved-isolated)
+      (set! bsfrg-eval-detached saved-detached)
+      (set! bsfrg-eval-transaction-active saved-transaction)
+      (set! bsfrg-eval-macros saved-eval-macros)
+      (bsfrg-eval-cache-invalidate!)
+      (set! bsfrg-expand-macros saved-expand-macros)
+      (set! bsfrg-expand-allow-inline-macros saved-inline)
+      (if (nth 0 caught)
+          (list #t (nth 1 caught))
+          (let ((info (nth 1 caught)))
+            (list #f
+                  (nth 0 info)
+                  "expand"
+                  (nth 4 info)
+                  (nth 1 info)
+                  (nth 2 info)
+                  (nth 3 info)))))))
+
+(define (bsfrg-expand-result-named text file)
+  (let ((read (bsfrg-r-read-all-result-named text file)))
+    (if (nth 0 read)
+        (bsfrg-expand-syntax-list-result (nth 1 read) file)
+        read)))
+
+(define (bsfrg-expand-result text)
+  (bsfrg-expand-result-named text ""))
+
+(define (bsfrg-expand text)
+  (let ((result (bsfrg-expand-result text)))
+    (if (nth 0 result)
+        (nth 1 result)
+        (error (nth 1 result)))))

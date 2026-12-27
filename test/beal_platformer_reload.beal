@@ -1,0 +1,26 @@
+; Headless check for the platformer's character-look live reload path.
+(load-file "BEAL demos/game/platformer_demo.beal")
+
+(define (expect-equal actual expected message)
+  (if (equal? actual expected) #t (error message)))
+
+(define temp-path "/tmp/bfe_look_reload_test.beal")
+
+(define (update dt)
+  (if (file-exists? temp-path) (file-delete temp-path))
+  (file-write temp-path
+    "(\"character-look-v3\" ((\"part\" 2 1 0 0 #f #f 41 64)) ((0 0 0 12 34 56)))")
+  (set! LOOK-PATH temp-path)
+  (entity-set platformer-state "look-mtime" 0)
+  (platformer-poll-files)
+  (expect-equal (entity-get platformer-state "status") "Look reloaded"
+                "look change should trigger live reload")
+  (expect-equal (length (entity-get platformer-state "layers")) 1
+                "reloaded look should replace layers")
+  (expect-equal (car (entity-get platformer-state "swaps"))
+                (list 0 0 0 12 34 56)
+                "reloaded look should replace swaps")
+  (if (file-exists? temp-path) (file-delete temp-path))
+  (print "Platformer live look reload tests passed"))
+
+(define (render) nil)

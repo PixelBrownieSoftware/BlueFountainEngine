@@ -1,0 +1,106 @@
+; Variadic runtime shims evaluated at native runtime startup.
+;
+; The native runtime core functions are fixed-arity compiled BEAL; these
+; evaluator-level wrappers expose optional arguments and the variadic
+; rvm-world-call entry point.
+
+(define (native-shim-boolean? value)
+  (if (eq? value #t) #t (if (eq? value #f) #t #f)))
+
+(define (draw-rect x y width height red green blue alpha &rest rest)
+  (draw-rect-impl x y width height red green blue alpha
+    (if (null? rest) #t (car rest))))
+
+(define (draw-line x1 y1 x2 y2 red green blue alpha &rest rest)
+  (draw-line-impl x1 y1 x2 y2 red green blue alpha
+    (if (null? rest) 1 (car rest))))
+
+(define (draw-texture texture x y width height &rest rest)
+  (let ((rotation (if (and (pair? rest)) (nth 0 rest) 0))
+        (scale-x (if (and (pair? rest) (pair? (cdr rest))) (nth 1 rest) 1))
+        (scale-y (if (and (pair? rest) (pair? (cdr rest))
+                          (pair? (cdr (cdr rest))))
+                      (nth 2 rest) 1)))
+    (draw-texture-impl texture x y width height rotation scale-x scale-y)))
+
+(define (draw-texture-region texture sx sy sw sh x y width height &rest rest)
+  (cond
+    ((null? rest)
+     (draw-texture-region-impl texture sx sy sw sh x y width height
+                               #f #f 0))
+    ((native-shim-boolean? (car rest))
+     (let ((flip-x (car rest))
+           (flip-y (if (pair? (cdr rest)) (nth 1 rest) #f))
+           (rotation (if (and (pair? (cdr rest))
+                              (pair? (cdr (cdr rest))))
+                         (nth 2 rest) 0)))
+       (draw-texture-region-impl texture sx sy sw sh x y width height
+                                 flip-x flip-y rotation)))
+    (else
+      (draw-texture-region-impl texture sx sy sw sh x y width height
+                                #f #f (car rest)))))
+
+(define (measure-text text &rest rest)
+  (measure-text-impl text (if (null? rest) 1 (car rest))))
+
+(define renderer-draw-rect draw-rect)
+(define renderer-draw-line draw-line)
+(define renderer-draw-texture draw-texture)
+(define renderer-draw-texture-region draw-texture-region)
+
+(define (file-append path text)
+  (file-append-impl path text))
+
+(define (mkdir path)
+  (host-mkdir path))
+
+(define (file-write-bytes path bytes)
+  (host-file-write-bytes path bytes))
+
+(define (file-chmod path mode)
+  (host-file-chmod path mode))
+
+(define (rvm-world-call name &rest args)
+  (rvm-world-call-impl name args))
+
+(define (console-read-line &rest rest)
+  (cond
+    ((null? rest) (console-read-line-impl ""))
+    ((and (pair? rest) (null? (cdr rest)) (string? (car rest)))
+     (console-read-line-impl (car rest)))
+    (else (error "console-read-line expects zero arguments or one string prompt"))))
+
+(define (renderer3d-normalize-records rest)
+  (if (and (pair? rest) (null? (cdr rest))
+           (or (pair? (car rest)) (null? (car rest))))
+      (car rest)
+      rest))
+
+(define (renderer3d-draw-model-batch id &rest rest)
+  (renderer3d-draw-model-batch-impl id (renderer3d-normalize-records rest)))
+
+(define (renderer3d-draw-primitive-batch kind &rest rest)
+  (renderer3d-draw-primitive-batch-impl kind (renderer3d-normalize-records rest)))
+
+(define (renderer3d-draw-primitive-textured-batch kind tex-id &rest rest)
+  (renderer3d-draw-primitive-textured-batch-impl kind tex-id
+    (renderer3d-normalize-records rest)))
+
+(define (renderer3d-set-shader-uniform shader uniform &rest values)
+  (renderer3d-set-shader-uniform-impl shader uniform values))
+
+(define (renderer3d-begin &rest args)
+  (let ((count (length args)))
+    (renderer3d-begin-impl
+      (nth 0 args) (nth 1 args) (nth 2 args)
+      (nth 3 args) (nth 4 args) (nth 5 args)
+      (nth 6 args) (nth 7 args) (nth 8 args)
+      (nth 9 args)
+      (if (>= count 12) (nth 10 args) 0.1)
+      (if (>= count 12) (nth 11 args) 500))))
+
+(define (gc-collect) (host-runtime-gc-collect))
+(define (heap-live) (host-runtime-heap-live))
+(define (heap-used) (host-runtime-heap-used))
+(define (heap-allocated) (host-runtime-heap-allocated))
+(define (symbol-count) (host-runtime-symbol-count))

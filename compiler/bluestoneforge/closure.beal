@@ -1,0 +1,427 @@
+; BEAL compiler bsfrg closure conversion.
+;
+; Converts optimized ANF IR into closure-converted IR suitable for a native
+; backend.  Every nested lambda becomes a closed closure:
+;   data = (label params captures body)
+; where captures is a list of atoms evaluated in the enclosing lambda (the
+; values stored into the closure environment) and body references them through
+; env atoms.
+;
+; Captured local variables are uniformly boxed so multiple closures and the
+; originating frame share mutation.  Non-captured locals stay direct params.
+;
+; Closure-converted atom kinds:
+;   literal / quote / global / external / temp
+;   param     data = (index name)
+;   env       data = (index name)
+;   box-ref   data = location atom (param / env / temp holding the box)
+;   lambda    data = (label params capture-atoms body-ir)
+;
+; New expression kinds:
+;   box       data = initial atom (expression returning a fresh box)
+;   box-set!  data = (box-location-atom value-atom)
+;   set!      target is (param index name) or (global name index)
+
+(load-file "compiler/bluestoneforge/ir.beal")
+
+(define bsfrg-clo-current-file "")
+(define bsfrg-clo-fn-counter 0)
+(define bsfrg-clo-box-counter 0)
+
+(define (bsfrg-clo-fail message source)
+  (throw 'bsfrg-closure-error
+         (list message
+               (bsfrg-ir-line source)
+               (bsfrg-ir-column source)
+               (bsfrg-ir-start source)
+               bsfrg-clo-current-file)))
+
+(define (bsfrg-clo-reset)
+  (set! bsfrg-clo-fn-counter 0)
+  (set! bsfrg-clo-box-counter 0))
+
+(define (bsfrg-clo-fresh-fn)
+  (set! bsfrg-clo-fn-counter (+ bsfrg-clo-fn-counter 1))
+  (string->symbol
+    (string-append "bsfrg_fn_"
+                   (write-to-string bsfrg-clo-fn-counter))))
+
+(define (bsfrg-clo-fresh-box)
+  (set! bsfrg-clo-box-counter (+ bsfrg-clo-box-counter 1))
+  (string->symbol
+    (string-append "bsfrg_box_"
+                   (write-to-string bsfrg-clo-box-counter))))
+
+(define (bsfrg-clo-member? item items)
+  (cond
+    ((null? items) #f)
+    ((equal? item (car items)) #t)
+    (else (bsfrg-clo-member? item (cdr items)))))
+
+; --------------------------------------------------------------- environments
+
+; Access records:
+;   (boxed location-atom)             ; read = box-ref, write = box-set!
+;   (value value-atom target-target)  ; read = value-atom, write = set!
+; Context entries:
+;   (key access)                      ; key = (name depth index)
+
+(define (bsfrg-clo-access-boxed location)
+  (list 'boxed location))
+
+(define (bsfrg-clo-access-value atom target)
+  (list 'value atom target))
+
+(define (bsfrg-clo-ctx-find key ctx)
+  (cond
+    ((null? ctx) #f)
+    ((equal? key (nth 0 (car ctx))) (nth 1 (car ctx)))
+    (else (bsfrg-clo-ctx-find key (cdr ctx)))))
+
+(define (bsfrg-clo-local-key name depth index)
+  (list name depth index))
+
+(define (bsfrg-clo-binding-key binding)
+  (bsfrg-clo-local-key (nth 1 binding) (nth 2 binding) (nth 3 binding)))
+
+; ------------------------------------------------------- free-variable analysis
+
+(define (bsfrg-clo-add-free key state)
+  (if (bsfrg-clo-member? key (nth 0 state))
+      state
+      (list (append (nth 0 state) (list key))
+            (nth 1 state))))
+
+(define (bsfrg-clo-add-captured index state)
+  (if (bsfrg-clo-member? index (nth 1 state))
+      state
+      (list (nth 0 state)
+            (append (nth 1 state) (list index)))))
+
+(define (bsfrg-clo-analyze-local name depth index nest state)
+  (let ((relative (- depth nest)))
+    (cond
+      ((> relative 0)
+       (bsfrg-clo-add-free
+         (bsfrg-clo-local-key name relative index) state))
+      ((and (= relative 0) (> nest 0))
+       (bsfrg-clo-add-captured index state))
+      (else state))))
+
+(define (bsfrg-clo-analyze-list items nest state)
+  (if (null? items)
+      state
+      (bsfrg-clo-analyze-list (cdr items) nest
+        (bsfrg-clo-analyze-node (car items) nest state))))
+
+(define (bsfrg-clo-analyze-binding binding nest state)
+  (if (and (pair? binding)
+           (equal? (car binding) 'local))
+      (bsfrg-clo-analyze-local (nth 1 binding) (nth 2 binding)
+                            (nth 3 binding) nest state)
+      state))
+
+(define (bsfrg-clo-analyze-node ir nest state)
+  (if (not (bsfrg-ir? ir))
+      state
+      (let ((kind (bsfrg-ir-kind ir))
+            (data (bsfrg-ir-data ir)))
+        (cond
+          ((equal? kind 'local)
+           (bsfrg-clo-analyze-local (nth 1 data) (nth 2 data)
+                                 (nth 3 data) nest state))
+          ((equal? kind 'lambda)
+           (bsfrg-clo-analyze-node (nth 1 data) (+ nest 1) state))
+          ((equal? kind 'let)
+           (bsfrg-clo-analyze-node
+             (nth 2 data) nest
+             (bsfrg-clo-analyze-node (nth 1 data) nest state)))
+          ((equal? kind 'if)
+           (bsfrg-clo-analyze-node
+             (nth 2 data) nest
+             (bsfrg-clo-analyze-node
+               (nth 1 data) nest
+               (bsfrg-clo-analyze-node (nth 0 data) nest state))))
+          ((equal? kind 'call)
+           (bsfrg-clo-analyze-list data nest state))
+          ((equal? kind 'set!)
+           (bsfrg-clo-analyze-node
+             (nth 1 data) nest
+             (bsfrg-clo-analyze-binding (nth 0 data) nest state)))
+          ((or (equal? kind 'define)
+               (equal? kind 'define-persistent))
+           (bsfrg-clo-analyze-node (nth 2 data) nest state))
+          (else state)))))
+
+; ----------------------------------------------------------- lambda conversion
+
+(define (bsfrg-clo-build-envs free-keys parent-ctx index ir captures ctx)
+  (if (null? free-keys)
+      (list (reverse captures) ctx)
+      (let* ((key (car free-keys))
+             (name (nth 0 key))
+             (depth (nth 1 key))
+             (param-index (nth 2 key))
+             (parent-key (bsfrg-clo-local-key name (- depth 1) param-index))
+             (parent-access (bsfrg-clo-ctx-find parent-key parent-ctx)))
+        (if (not parent-access)
+            (bsfrg-clo-fail
+              (string-append "unresolved free variable in closure: "
+                             (write-to-string name))
+              ir)
+            (let* ((capture-atom (nth 1 parent-access))
+                   (env-atom (bsfrg-ir 'env (list index name) ir))
+                   (entry (list key (bsfrg-clo-access-boxed env-atom))))
+              (bsfrg-clo-build-envs
+                (cdr free-keys) parent-ctx (+ index 1) ir
+                (cons capture-atom captures)
+                (cons entry ctx)))))))
+
+(define (bsfrg-clo-build-params params index captured-indices ir ctx wrappers)
+  (if (null? params)
+      (list ctx (reverse wrappers))
+      (let ((name (car params)))
+        (if (bsfrg-clo-member? index captured-indices)
+            (let* ((box-temp (bsfrg-clo-fresh-box))
+                   (temp-atom (bsfrg-ir 'temp box-temp ir))
+                   (key (bsfrg-clo-local-key name 0 index))
+                   (entry (list key (bsfrg-clo-access-boxed temp-atom))))
+              (bsfrg-clo-build-params
+                (cdr params) (+ index 1) captured-indices ir
+                (cons entry ctx)
+                (cons (list box-temp index name) wrappers)))
+            (let* ((param-atom (bsfrg-ir 'param (list index name) ir))
+                   (target (list 'param index name))
+                   (key (bsfrg-clo-local-key name 0 index))
+                   (entry (list key
+                                (bsfrg-clo-access-value param-atom target))))
+              (bsfrg-clo-build-params
+                (cdr params) (+ index 1) captured-indices ir
+                (cons entry ctx) wrappers))))))
+
+(define (bsfrg-clo-wrap-boxes wrappers body source)
+  (if (null? wrappers)
+      body
+      (let* ((wrapper (car wrappers))
+             (box-temp (nth 0 wrapper))
+             (index (nth 1 wrapper))
+             (name (nth 2 wrapper))
+             (param-atom (bsfrg-ir 'param (list index name) source))
+             (box-expr (bsfrg-ir 'box param-atom source))
+             (rest (bsfrg-clo-wrap-boxes (cdr wrappers) body source)))
+        (bsfrg-ir 'let (list box-temp box-expr rest) source))))
+
+(define (bsfrg-clo-convert-lambda ir parent-ctx)
+  (let* ((data (bsfrg-ir-data ir))
+         (params (nth 0 data))
+         (body (nth 1 data))
+         (analysis (bsfrg-clo-analyze-node body 0 (list nil nil)))
+         (free-keys (nth 0 analysis))
+         (captured-indices (nth 1 analysis))
+         (label (bsfrg-clo-fresh-fn))
+         (env-built (bsfrg-clo-build-envs
+                      free-keys parent-ctx 0 ir nil nil))
+         (captures (nth 0 env-built))
+         (env-ctx (nth 1 env-built))
+         (param-built (bsfrg-clo-build-params
+                        params 0 captured-indices ir nil nil))
+         (param-ctx (nth 0 param-built))
+         (wrappers (nth 1 param-built))
+         (ctx (append param-ctx env-ctx))
+         (converted-body (bsfrg-clo-convert-expr body ctx))
+         (wrapped-body (bsfrg-clo-wrap-boxes
+                         wrappers converted-body ir)))
+    (bsfrg-ir 'lambda
+           (list label params captures wrapped-body)
+           ir)))
+
+; ------------------------------------------------------------ node conversion
+
+(define (bsfrg-clo-retag atom source)
+  (bsfrg-ir (bsfrg-ir-kind atom) (bsfrg-ir-data atom) source))
+
+(define (bsfrg-clo-convert-local-atom atom ctx)
+  (let* ((data (bsfrg-ir-data atom))
+         (name (nth 1 data))
+         (depth (nth 2 data))
+         (index (nth 3 data))
+         (key (bsfrg-clo-local-key name depth index))
+         (access (bsfrg-clo-ctx-find key ctx)))
+    (if (not access)
+        (bsfrg-clo-fail
+          (string-append "unresolved local in closure conversion: "
+                         (write-to-string name))
+          atom)
+        (if (equal? (nth 0 access) 'boxed)
+            (bsfrg-ir 'box-ref (nth 1 access) atom)
+            (bsfrg-clo-retag (nth 1 access) atom)))))
+
+(define (bsfrg-clo-convert-atom atom ctx)
+  (let ((kind (bsfrg-ir-kind atom)))
+    (cond
+      ((equal? kind 'local)
+       (bsfrg-clo-convert-local-atom atom ctx))
+      ((equal? kind 'lambda)
+       (bsfrg-clo-convert-lambda atom ctx))
+      ((or (equal? kind 'literal) (equal? kind 'quote)
+           (equal? kind 'global) (equal? kind 'external)
+           (equal? kind 'temp))
+       atom)
+      (else
+       (bsfrg-clo-fail "expected ANF atom during closure conversion" atom)))))
+
+(define (bsfrg-clo-convert-atom-list-loop atoms ctx reversed)
+  (if (null? atoms)
+      (reverse reversed)
+      (bsfrg-clo-convert-atom-list-loop (cdr atoms) ctx
+        (cons (bsfrg-clo-convert-atom (car atoms) ctx) reversed))))
+
+(define (bsfrg-clo-convert-atom-list atoms ctx)
+  (bsfrg-clo-convert-atom-list-loop atoms ctx nil))
+
+(define (bsfrg-clo-convert-set! ir ctx)
+  (let* ((data (bsfrg-ir-data ir))
+         (binding (nth 0 data))
+         (value (bsfrg-clo-convert-atom (nth 1 data) ctx)))
+    (cond
+      ((equal? (car binding) 'local)
+       (let* ((key (bsfrg-clo-binding-key binding))
+              (access (bsfrg-clo-ctx-find key ctx)))
+         (if (not access)
+             (bsfrg-clo-fail
+               "unresolved set! target in closure conversion"
+               ir)
+             (if (equal? (nth 0 access) 'boxed)
+                 (bsfrg-ir 'box-set! (list (nth 1 access) value) ir)
+                 (bsfrg-ir 'set!
+                        (list (nth 2 access) value)
+                        ir)))))
+      ((equal? (car binding) 'global)
+       (bsfrg-ir 'set! (list binding value) ir))
+      (else
+       (bsfrg-clo-fail "unsupported set! target in closure conversion" ir)))))
+
+(define (bsfrg-clo-convert-expr ir ctx)
+  (if (not (bsfrg-ir? ir))
+      ir
+      (if (bsfrg-ir-atom? ir)
+          (bsfrg-clo-convert-atom ir ctx)
+          (let ((kind (bsfrg-ir-kind ir))
+                (data (bsfrg-ir-data ir)))
+            (cond
+              ((equal? kind 'let)
+               (bsfrg-ir 'let
+                      (list (nth 0 data)
+                            (bsfrg-clo-convert-expr (nth 1 data) ctx)
+                            (bsfrg-clo-convert-expr (nth 2 data) ctx))
+                      ir))
+              ((equal? kind 'if)
+               (bsfrg-ir 'if
+                      (list (bsfrg-clo-convert-atom (nth 0 data) ctx)
+                            (bsfrg-clo-convert-expr (nth 1 data) ctx)
+                            (bsfrg-clo-convert-expr (nth 2 data) ctx))
+                      ir))
+              ((equal? kind 'call)
+               (bsfrg-ir 'call
+                      (cons (bsfrg-clo-convert-atom (car data) ctx)
+                            (bsfrg-clo-convert-atom-list (cdr data) ctx))
+                      ir))
+              ((equal? kind 'set!)
+               (bsfrg-clo-convert-set! ir ctx))
+              ((or (equal? kind 'define)
+                   (equal? kind 'define-persistent))
+               (bsfrg-ir kind
+                      (list (nth 0 data)
+                            (nth 1 data)
+                            (bsfrg-clo-convert-expr (nth 2 data) ctx))
+                      ir))
+              (else
+               (bsfrg-clo-fail "unknown ANF node during closure conversion" ir)))))))
+
+(define (bsfrg-clo-convert-program-loop irs reversed)
+  (if (null? irs)
+      (reverse reversed)
+      (bsfrg-clo-convert-program-loop
+        (cdr irs)
+        (cons (bsfrg-clo-convert-expr (car irs) nil) reversed))))
+
+(define (bsfrg-clo-convert-program irs)
+  (bsfrg-clo-convert-program-loop irs nil))
+
+; ------------------------------------------------------------------- public
+
+(define (bsfrg-closure-convert-result irs file)
+  (set! bsfrg-clo-current-file (if (string? file) file ""))
+  (bsfrg-clo-reset)
+  (let ((caught
+          (catch-result 'bsfrg-closure-error
+            (lambda ()
+              (bsfrg-clo-convert-program irs)))))
+    (if (nth 0 caught)
+        (list #t (nth 1 caught))
+        (let ((info (nth 1 caught)))
+          (list #f
+                (nth 0 info)
+                "closure"
+                (nth 4 info)
+                (nth 1 info)
+                (nth 2 info)
+                (nth 3 info))))))
+
+(define (bsfrg-closure-convert irs file)
+  (let ((result (bsfrg-closure-convert-result irs file)))
+    (if (nth 0 result)
+        (nth 1 result)
+        (error (nth 1 result)))))
+
+; --------------------------------------------------------------------- dump
+
+(define (bsfrg-closure-dump-list irs)
+  (if (null? irs)
+      nil
+      (cons (bsfrg-closure-dump (car irs))
+            (bsfrg-closure-dump-list (cdr irs)))))
+
+(define (bsfrg-closure-dump ir)
+  (let ((kind (bsfrg-ir-kind ir))
+        (data (bsfrg-ir-data ir)))
+    (cond
+      ((equal? kind 'literal) (list 'literal data))
+      ((equal? kind 'quote) (list 'quote data))
+      ((or (equal? kind 'global) (equal? kind 'external)) data)
+      ((equal? kind 'temp) (list 'temp data))
+      ((equal? kind 'param) (cons 'param data))
+      ((equal? kind 'env) (cons 'env data))
+      ((equal? kind 'box-ref)
+       (list 'box-ref (bsfrg-closure-dump data)))
+      ((equal? kind 'lambda)
+       (list 'lambda
+             (nth 0 data)
+             (nth 1 data)
+             (bsfrg-closure-dump-list (nth 2 data))
+             (bsfrg-closure-dump (nth 3 data))))
+      ((equal? kind 'let)
+       (list 'let (nth 0 data)
+             (bsfrg-closure-dump (nth 1 data))
+             (bsfrg-closure-dump (nth 2 data))))
+      ((equal? kind 'if)
+       (list 'if
+             (bsfrg-closure-dump (nth 0 data))
+             (bsfrg-closure-dump (nth 1 data))
+             (bsfrg-closure-dump (nth 2 data))))
+      ((equal? kind 'call)
+       (cons 'call
+             (cons (bsfrg-closure-dump (car data))
+                   (bsfrg-closure-dump-list (cdr data)))))
+      ((equal? kind 'set!)
+       (list 'set! (nth 0 data) (bsfrg-closure-dump (nth 1 data))))
+      ((equal? kind 'box)
+       (list 'box (bsfrg-closure-dump data)))
+      ((equal? kind 'box-set!)
+       (list 'box-set!
+             (bsfrg-closure-dump (nth 0 data))
+             (bsfrg-closure-dump (nth 1 data))))
+      ((or (equal? kind 'define) (equal? kind 'define-persistent))
+       (list kind (nth 0 data) (nth 1 data)
+             (bsfrg-closure-dump (nth 2 data))))
+      (else (list 'unknown kind)))))

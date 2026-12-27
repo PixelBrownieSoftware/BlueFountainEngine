@@ -1,0 +1,22 @@
+; Shared temp-path helper for headless BEAL tests.
+; test/test_headless.sh sets BFE_TEST_TMP_DIR to a unique mktemp directory.
+; Direct runs fall back to a per-process directory under TMPDIR (or /tmp).
+(define bfe-test-tmp-root nil)
+(define (bfe-test-tmp-dir)
+  (if (string? bfe-test-tmp-root)
+      (begin (mkdir bfe-test-tmp-root) bfe-test-tmp-root)
+      (begin
+        (set! bfe-test-tmp-root
+          (let ((configured (getenv "BFE_TEST_TMP_DIR")))
+            (if (and (string? configured) (> (string-byte-length configured) 0))
+                configured
+                (let* ((tmp (getenv "TMPDIR"))
+                       (base (if (and (string? tmp) (> (string-byte-length tmp) 0))
+                                 tmp
+                                 "/tmp")))
+                  (string-append base "/bfe-test-"
+                                 (write-to-string (random-u32)))))))
+        (mkdir bfe-test-tmp-root)
+        bfe-test-tmp-root)))
+(define (bfe-test-tmp name)
+  (string-append (bfe-test-tmp-dir) "/" name))
