@@ -579,7 +579,10 @@
                                                 (export-err "[EXPORT] Out of memory")
                                                 (let ((host (export-select-host arc-mode)))
                                                   (if (not (string? host))
-                                                      #f
+                                                      (begin
+                                                        (export-err
+                                                          (export-host-missing-message arc-mode))
+                                                        #f)
                                                       (if (not (export-validate-host host arc-mode))
                                                           #f
                                                           (let ((metadata (export-bundle-metadata

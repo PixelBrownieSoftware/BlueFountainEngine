@@ -2,6 +2,7 @@
 #include "sound.h"
 #include "renderer_3d.h"
 #include "vector_raster.h"
+#include "platform_compat.h"
 #include <stdio.h>
 #include <assert.h>
 #include <string.h>
@@ -371,18 +372,33 @@ int main(void) {
 
         assert(sound_load(sound, "test/assets/audio/missing.ogg") == SOUND_HANDLE_INVALID);
         assert(sound_load(sound, "test/assets/audio/missing.mp3") == SOUND_HANDLE_INVALID);
-        FILE *bad = fopen("/tmp/bfe-bad-audio.ogg", "wb");
-        assert(bad != NULL);
+        char bad_ogg[BFE_PATH_MAX];
+        char bad_mp3[BFE_PATH_MAX];
+        if (!bfe_make_temp_path("bfe-bad-audio", ".ogg",
+                                bad_ogg, sizeof(bad_ogg)) ||
+            !bfe_make_temp_path("bfe-bad-audio", ".mp3",
+                                bad_mp3, sizeof(bad_mp3))) {
+            fprintf(stderr, "could not create temp audio test paths\n");
+            return 1;
+        }
+        FILE *bad = fopen(bad_ogg, "wb");
+        if (!bad) {
+            fprintf(stderr, "could not create %s\n", bad_ogg);
+            return 1;
+        }
         fputs("not an ogg file", bad);
         fclose(bad);
-        assert(sound_load(sound, "/tmp/bfe-bad-audio.ogg") == SOUND_HANDLE_INVALID);
-        remove("/tmp/bfe-bad-audio.ogg");
-        bad = fopen("/tmp/bfe-bad-audio.mp3", "wb");
-        assert(bad != NULL);
+        assert(sound_load(sound, bad_ogg) == SOUND_HANDLE_INVALID);
+        remove(bad_ogg);
+        bad = fopen(bad_mp3, "wb");
+        if (!bad) {
+            fprintf(stderr, "could not create %s\n", bad_mp3);
+            return 1;
+        }
         fputs("not an mp3 file", bad);
         fclose(bad);
-        assert(sound_load(sound, "/tmp/bfe-bad-audio.mp3") == SOUND_HANDLE_INVALID);
-        remove("/tmp/bfe-bad-audio.mp3");
+        assert(sound_load(sound, bad_mp3) == SOUND_HANDLE_INVALID);
+        remove(bad_mp3);
         printf("  ✓ Missing/corrupt OGG and MP3 files are rejected\n");
 
         sound_free(sound, wav);
