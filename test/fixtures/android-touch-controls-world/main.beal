@@ -1,0 +1,215 @@
+; Android touch-controls screen test.
+;
+; Draws a virtual D-pad and A/B buttons plus a response panel. Touch events
+; update the active control, highlight the matching on-screen button, and log
+; machine-readable layout/control lines to android-touch-log.txt for the
+; automated screen test.
+
+(define touch-log-path "android-touch-log.txt")
+(define touch-state (entity-create "touch-controls-state"))
+
+(entity-set touch-state "control" "NONE")
+(entity-set touch-state "slot" -1)
+(entity-set touch-state "layout-logged" #f)
+(entity-set touch-state "ready-logged" #f)
+(define touch-frames 0)
+
+(define (touch-log text)
+  (file-append touch-log-path (string-append text "\n")))
+
+(define (in-box? x y cx cy half)
+  (and (>= x (- cx half)) (< x (+ cx half))
+       (>= y (- cy half)) (< y (+ cy half))))
+
+(define (layout-values)
+  (let* ((size (renderer-size))
+         (w (car size))
+         (h (nth 1 size))
+         (pad-x (floor (/ w 6)))
+         (pad-y (floor (/ (* h 2) 3)))
+         (btn-x (floor (/ (* w 5) 6)))
+         (a-y (- pad-y 100))
+         (b-y (+ pad-y 100)))
+    (list w h pad-x pad-y btn-x a-y b-y)))
+
+(define (hit-control x y)
+  (let* ((l (layout-values))
+         (px (nth 2 l))
+         (py (nth 3 l))
+         (bx (nth 4 l))
+         (ay (nth 5 l))
+         (by (nth 6 l)))
+    (cond
+      ((in-box? x y px (- py 120) 60) "UP")
+      ((in-box? x y px (+ py 120) 60) "DOWN")
+      ((in-box? x y (- px 120) py 60) "LEFT")
+      ((in-box? x y (+ px 120) py 60) "RIGHT")
+      ((in-box? x y bx ay 70) "A")
+      ((in-box? x y bx by 70) "B")
+      (else "NONE"))))
+
+(define (set-control next x y)
+  (let ((old (entity-get touch-state "control")))
+    (if (equal? old next)
+        #t
+        (begin
+          (entity-set touch-state "control" next)
+          (touch-log
+            (string-append "CONTROL " old "->" next
+                           " x=" (write-to-string x)
+                           " y=" (write-to-string y)))
+          (if (equal? next "NONE")
+              (touch-log (string-append "RELEASE " old))
+              (touch-log (string-append "PRESS " next)))
+          #t))))
+
+(define (log-layout)
+  (let* ((l (layout-values))
+         (w (nth 0 l))
+         (h (nth 1 l))
+         (px (nth 2 l))
+         (py (nth 3 l))
+         (bx (nth 4 l))
+         (ay (nth 5 l))
+         (by (nth 6 l)))
+    (touch-log
+      (string-append
+        "LAYOUT w=" (write-to-string w)
+        " h=" (write-to-string h)
+        " up_x=" (write-to-string px)
+        " up_y=" (write-to-string (- py 120))
+        " down_x=" (write-to-string px)
+        " down_y=" (write-to-string (+ py 120))
+        " left_x=" (write-to-string (- px 120))
+        " left_y=" (write-to-string py)
+        " right_x=" (write-to-string (+ px 120))
+        " right_y=" (write-to-string py)
+        " a_x=" (write-to-string bx)
+        " a_y=" (write-to-string ay)
+        " b_x=" (write-to-string bx)
+        " b_y=" (write-to-string by)))))
+
+(define (log-touch kind slot x y hit)
+  (touch-log
+    (string-append
+      kind
+      " slot=" (write-to-string slot)
+      " x=" (write-to-string x)
+      " y=" (write-to-string y)
+      " hit=" hit
+      " count=" (write-to-string (touch-count))
+      " active=" (write-to-string (touch-active? slot))
+      " pos=" (write-to-string (touch-pos slot))
+      " pressure=" (write-to-string (touch-pressure slot)))))
+
+(define (on-touch-down slot x y)
+  (let ((hit (hit-control x y)))
+    (entity-set touch-state "slot" slot)
+    (log-touch "TOUCH-DOWN" slot x y hit)
+    (set-control hit x y)))
+
+(define (on-touch-move slot x y)
+  (let ((hit (hit-control x y)))
+    (log-touch "TOUCH-MOVE" slot x y hit)
+    (if (equal? slot (entity-get touch-state "slot"))
+        (set-control hit x y)
+        #f)))
+
+(define (on-touch-up slot x y)
+  (let ((hit (hit-control x y)))
+    (log-touch "TOUCH-UP" slot x y hit)
+    (if (equal? slot (entity-get touch-state "slot"))
+        (begin
+          (set-control "NONE" x y)
+          (entity-set touch-state "slot" -1))
+        #f)))
+
+(define (on-touch-cancel slot x y)
+  (let ((hit (hit-control x y)))
+    (log-touch "TOUCH-CANCEL" slot x y hit)
+    (if (equal? slot (entity-get touch-state "slot"))
+        (begin
+          (set-control "NONE" x y)
+          (entity-set touch-state "slot" -1))
+        #f)))
+
+(define (update dt)
+  (set! touch-frames (+ touch-frames 1))
+  (if (and (not (entity-get touch-state "layout-logged"))
+           (renderer-available?))
+      (begin
+        (touch-log (string-append "BOOT project=" (write-to-string (project-id))))
+        (touch-log (string-append "SIZE=" (write-to-string (renderer-size))))
+        (log-layout)
+        (entity-set touch-state "layout-logged" #t)
+        #t)
+      #t)
+  (if (and (not (entity-get touch-state "ready-logged"))
+           (>= touch-frames 20))
+      (begin
+        (touch-log (string-append "READY frames=" (write-to-string touch-frames)))
+        (entity-set touch-state "ready-logged" #t)
+        #t)
+      #t)
+  #t)
+
+(define (active? label)
+  (equal? (entity-get touch-state "control") label))
+
+(define (response-color)
+  (let ((c (entity-get touch-state "control")))
+    (cond
+      ((equal? c "NONE") (list 30 37 51))
+      ((or (equal? c "UP") (equal? c "DOWN")
+           (equal? c "LEFT") (equal? c "RIGHT"))
+       (list 60 120 210))
+      ((equal? c "A") (list 230 130 50))
+      ((equal? c "B") (list 70 180 115))
+      (else (list 30 37 51)))))
+
+(define (draw-pad-button label cx cy)
+  (let ((active (active? label)))
+    (renderer-draw-rect (- cx 60) (- cy 60) 120 120
+      (if active 90 52) (if active 170 68) (if active 255 96) 255 1)
+    (renderer-draw-text label (+ (- cx 60) 8) (+ (- cy 60) 8)
+      255 255 255 255 1)))
+
+(define (draw-action-button label cx cy active-r active-g active-b)
+  (let ((active (active? label)))
+    (renderer-draw-rect (- cx 70) (- cy 70) 140 140
+      (if active active-r 58) (if active active-g 72)
+      (if active active-b 112) 255 1)
+    (renderer-draw-text label (+ (- cx 70) 8) (+ (- cy 70) 8)
+      255 255 255 255 2)))
+
+(define (render)
+  (let* ((l (layout-values))
+         (w (nth 0 l))
+         (h (nth 1 l))
+         (px (nth 2 l))
+         (py (nth 3 l))
+         (bx (nth 4 l))
+         (ay (nth 5 l))
+         (by (nth 6 l))
+         (control (entity-get touch-state "control"))
+         (rc (response-color))
+         (rx (- (floor (/ w 2)) 180))
+         (ry (- (floor (/ h 2)) 80)))
+    (renderer-clear 18 22 32 255)
+    (renderer-draw-text "BFE Touch Controls Screen Test" 40 180
+      240 244 255 255 2)
+    (renderer-draw-text "Tap/hold D-pad or A/B; drag between controls" 40 235
+      170 190 220 255 1)
+    (renderer-draw-rect rx ry 360 160 (nth 0 rc) (nth 1 rc) (nth 2 rc) 255 1)
+    (renderer-draw-text (string-append "CONTROL " control) (+ rx 20) (+ ry 62)
+      255 255 255 255 2)
+    (renderer-draw-text (string-append "TOUCH COUNT " (write-to-string (touch-count)))
+      (+ rx 20) (+ ry 112) 230 235 245 255 1)
+    (draw-pad-button "UP" px (- py 120))
+    (draw-pad-button "DOWN" px (+ py 120))
+    (draw-pad-button "LEFT" (- px 120) py)
+    (draw-pad-button "RIGHT" (+ px 120) py)
+    (draw-action-button "A" bx ay 255 150 60)
+    (draw-action-button "B" bx by 90 220 140)
+    #t))
+

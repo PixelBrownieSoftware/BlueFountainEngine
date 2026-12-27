@@ -82,11 +82,37 @@ Useful variables:
   existing native BEAL runtime image instead of rebuilding one with the host
   compiler. The image must be an ELF matching `ANDROID_ABI` (`EM_X86_64` for
   `x86_64`, `EM_AARCH64` for `arm64-v8a`); CMake rejects mismatched images.
+- `-DBFE_ANDROID_PROJECT=/path/to/world-or-file.beal` bundles a real project or
+  demo instead of the default smoke fixture. A directory containing
+  `manifest.beal` is copied as project root; a repo-relative `.beal` file keeps
+  its path and stages its top-level repo folder so sibling demo assets resolve
+  at the bundle root.
 - `-DBFE_ANDROID_PACKAGE=org.example.app` changes the Android application id.
+- `-DBFE_ANDROID_OUTPUT_NAME=bfe-android-touch` changes the APK output base name
+  under `<build>/android/` (default `bfe-android-smoke`).
 - `cmake --build build/android-x86_64 --target bfe-android-install` installs the
   APK on the connected emulator/device (use the matching build directory).
 - `cmake --build build/android-arm64-v8a --target bfe-android-start`
-  force-stops and starts the smoke Activity.
+  force-stops and starts the Activity.
+
+### Bundle a real demo
+
+For example, package and run the desktop platformer demo on an emulator:
+
+```sh
+cmake -S . -B build/android-x86_64 -G "Unix Makefiles" \
+  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI=x86_64 -DANDROID_PLATFORM=android-24 -DANDROID_STL=c++_static \
+  -DBFE_WITH_SDL=ON \
+  -DBFE_ANDROID_PACKAGE=org.bluefountain.platformer \
+  -DBFE_ANDROID_PROJECT="BEAL demos/game/platformer_demo.beal"
+cmake --build build/android-x86_64 --target bfe-android-apk --parallel
+adb install -r build/android-x86_64/android/bfe-android-smoke.apk
+adb shell am start -n org.bluefountain.platformer/.BfeActivity
+```
+
+Use a separate `BFE_ANDROID_PACKAGE` when switching between demos so the APK
+does not replace the smoke-test app.
 
 ## Run the smoke test
 
@@ -122,6 +148,46 @@ Overrides:
 The smoke project writes diagnostics to app-private storage at
 `files/bfe/android-smoke-log.txt`; the script reads it through `adb` `run-as`.
 
+## Touch controls screen test
+
+`test/fixtures/android-touch-controls-world` is a visual on-screen touch test:
+it draws a virtual D-pad, A/B buttons, and a response panel, highlights the
+active control, and logs layout/control/touch lines to
+`files/bfe/android-touch-log.txt`.
+
+`test/android_touch_screen_test.sh` installs the APK, reads the layout
+coordinates from the log so it works in portrait or landscape, checks the idle
+screen, holds each control and verifies the on-screen active highlight plus the
+response panel color, checks release returns to idle, drags from RIGHT to UP,
+and validates `TOUCH-DOWN`/`TOUCH-MOVE`/`TOUCH-UP` logging.
+
+Build and run the touch test APK:
+
+```sh
+cmake -S . -B build/android-touch-x86_64 -G "Unix Makefiles" \
+  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI=x86_64 -DANDROID_PLATFORM=android-24 -DANDROID_STL=c++_static \
+  -DBFE_WITH_SDL=ON \
+  -DBFE_ANDROID_PACKAGE=org.bluefountain.touch \
+  -DBFE_ANDROID_OUTPUT_NAME=bfe-android-touch \
+  -DBFE_ANDROID_PROJECT=test/fixtures/android-touch-controls-world
+cmake --build build/android-touch-x86_64 --target bfe-android-apk --parallel
+sh test/android_touch_screen_test.sh \
+  build/android-touch-x86_64/android/bfe-android-touch.apk
+
+# ARM64 device
+cmake -S . -B build/android-touch-arm64-v8a -G "Unix Makefiles" \
+  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DANDROID_STL=c++_static \
+  -DBFE_WITH_SDL=ON \
+  -DBFE_ANDROID_PACKAGE=org.bluefountain.touch \
+  -DBFE_ANDROID_OUTPUT_NAME=bfe-android-touch \
+  -DBFE_ANDROID_PROJECT=test/fixtures/android-touch-controls-world
+cmake --build build/android-touch-arm64-v8a --target bfe-android-apk --parallel
+BFE_ANDROID_SERIAL=<adb-serial> sh test/android_touch_screen_test.sh \
+  build/android-touch-arm64-v8a/android/bfe-android-touch.apk
+```
+
 ## How the APK works
 
 - `anima/src/main.c` is compiled as `libmain.so` (the SDLActivity entry point).
@@ -147,8 +213,10 @@ The smoke project writes diagnostics to app-private storage at
 
 ## Current limitations
 
-- The Android target is a smoke-test harness, not yet a general Android project
-  exporter.
+- The Android target is still a smoke/demo harness (it extracts bundled assets
+  and launches one project), not yet a general project exporter. Desktop demos
+  use desktop-sized canvases; rotate the emulator to landscape for demos such
+  as `platformer_demo.beal`.
 - Only `x86_64` and `arm64-v8a` are supported; 32-bit ARM/x86 ABIs are not
   packaged.
 - The smoke APK uses the engine's default windowed configuration. On physical

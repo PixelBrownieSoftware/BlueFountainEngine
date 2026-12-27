@@ -495,8 +495,6 @@ your camera each tick.
 | `examples/lib/input-actions.beal` | Multi-source binding model/matching/labels |
 | `examples/lib/camera2d.beal`, `camera3d.beal`, `math3d.beal` | Camera and 3D math helpers |
 | `examples/lib/level-file.beal`, `level3d-file.beal` | 2D/3D level formats |
-| `examples/lib/cosmic-bloom.beal` | `cosmic-bloom-v1` model format validation/file IO (spec: `docs/COSMIC_BLOOM.md`) |
-| `examples/lib/cosmic-bloom-glb.beal` | `cosmic-bloom-v1` -> GLB exporter (nodes/TRS, material primitives, attributes, embedded textures, array/mirror baking, rig/skin) built on `meshgen`/`json`/`glb-tool` |
 | `examples/lib/tscn.beal` | `bfe-tscn-v1` converted Godot scene accessors and validation |
 | `examples/lib/tscn-convert.beal` | Pure BEAL `.tscn` parser/converter and project generator |
 | `examples/lib/tscn-viewer.beal` | Batched textured 3D viewer for converted `bfe-tscn-v1` scenes with CSGPolygon3D extrusion and `.tscn`/`.glb` object resolution |

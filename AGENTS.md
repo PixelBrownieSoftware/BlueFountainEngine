@@ -156,6 +156,59 @@ Before adding a dependency, tell the user what will be downloaded, why, the
 exact version/commit, license and build impact, and wait for approval. Keep
 third-party license files and `THIRD_PARTY_NOTICES.md` synchronized.
 
+## Android build and device workflow
+
+Android packaging is CMake-driven via `cmake/BfeAndroid.cmake`; no Gradle
+project is needed. It supports `ANDROID_ABI=x86_64` (emulator) and
+`ANDROID_ABI=arm64-v8a` (physical devices/emulators). The host
+`build/linux-headless-release/bin/bluestone` must exist first because APK
+packaging builds the matching native BEAL runtime image (`--target
+aarch64-linux` for arm64-v8a). Set `ANDROID_HOME`/`ANDROID_SDK_ROOT`,
+`ANDROID_NDK_HOME`, and `JAVA_HOME` (or `PATH` for the SDK tools/JDK).
+
+```sh
+cmake -S . -B build/android-arm64-v8a -G "Unix Makefiles" \
+  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 \
+  -DANDROID_STL=c++_static -DBFE_WITH_SDL=ON \
+  -DBFE_ANDROID_PROJECT=/path/to/world \
+  -DBFE_ANDROID_PACKAGE=org.example.world \
+  -DBFE_ANDROID_OUTPUT_NAME=bfe-android-world
+cmake --build build/android-arm64-v8a --target bfe-android-apk --parallel
+```
+
+- `BFE_ANDROID_PROJECT` accepts an external BFW/world directory containing
+  `manifest.beal`, a repo-relative `.beal` demo file, or a `.beal` path. Never
+  copy external world content into the engine repository; packaging stages it
+  into the APK as a build artifact. For repo `.beal` demos, the top-level repo
+  folder (e.g. `BEAL demos/`) is staged so sibling assets resolve.
+- Use a distinct `BFE_ANDROID_PACKAGE` and `BFE_ANDROID_OUTPUT_NAME` per
+  world/demo so APKs do not overwrite the smoke-test app.
+- `BFE_ANDROID_RUNTIME_IMAGE` can supply a prebuilt ELF runtime image; CMake
+  validates its ELF machine against `ANDROID_ABI`. `BFE_ANDROID_SERIAL`
+  selects a device/emulator for `test/android_smoke_test.sh` (default
+  `emulator-5554`; `BFE_ANDROID_AVD` defaults to `bfe-api36`).
+- Keep `BFE_ANDROID_KEEP_EMULATOR` unset unless debugging; tests start/stop the
+  AVD headlessly. For physical devices keep the screen awake/unlocked.
+- Android text loads system TrueType fonts
+  (`/system/fonts/Roboto-Regular.ttf`, `RobotoStatic-Regular.ttf`,
+  `DroidSans.ttf`, `NotoSans-Regular.ttf`). Do not rely on the 8x8 bitmap
+  fallback for Android UI.
+- Default engine config is windowed; on phones status/navigation bars can
+  overlay edge-to-edge content. Place test/UI content clear of them or use the
+  usable-rect/fullscreen APIs.
+- Automated Android checks:
+  - `test/android_smoke_test.sh [apk]` checks boot, render, tap/swipe touch
+    logging, and screenshot pixels.
+  - `test/android_touch_screen_test.sh [apk]` runs the visual touch-controls
+    fixture (`test/fixtures/android-touch-controls-world`) and verifies idle,
+    active and released control pixels for D-pad/A/B plus drag transitions.
+- Android platform/runtime changes stay in C/platform code
+  (`anima/src/native_runtime_host.c`, `renderer_2d.c`, `input_manager.c`,
+  `cmake/BfeAndroid.cmake`, `android/`); game-world behavior and content stay
+  in BEAL/world files. See `docs/ANDROID.md` for full prerequisites, variables
+  and current limitations.
+
 ## World/project workflow
 
 - **BFW = Blue Fountain World.** A BFW is one self-contained game/world

@@ -249,7 +249,7 @@ BEAL demos/character-look.beal Default character look data
 android/           Android SDLActivity/Java/manifest templates and bootstrap shim
 cmake/             CMake helpers (platform-host metadata, Android APK packaging)
 third_party/       Vendored third-party libraries (Monocypher)
-docs/              SOUND.md, RENDERER.md, RENDERER_3D.md, BEAL.md, COSMIC_BLOOM.md, PLATFORM_MODULES.md, WINDOWS.md, ANDROID.md
+docs/              SOUND.md, RENDERER.md, RENDERER_3D.md, BEAL.md, PLATFORM_MODULES.md, WINDOWS.md, ANDROID.md
 tools/             Non-runtime helpers: bootstrap/seed verification, GLB extraction, TSCN -> BEAL conversion
 seed/              Checked-in checksummed Red Stone Forge / stage-0 Blue Stone Forge bootstrap seed
 test/              C unit tests, headless integration tests, fixtures and audio test assets
@@ -472,7 +472,10 @@ headlessly for x86_64 or uses `BFE_ANDROID_SERIAL` for an online device, install
 the APK, checks project/render bootstrap, injects tap/swipe touch input, verifies
 BEAL touch callbacks/queries, and validates the rendered framebuffer. See
 `docs/ANDROID.md` for prerequisites, variables (`BFE_ANDROID_RUNTIME_IMAGE`,
-`BFE_ANDROID_SERIAL`, `BFE_ANDROID_AVD`), supported ABIs, and limitations.
+`BFE_ANDROID_PROJECT`, `BFE_ANDROID_PACKAGE`, `BFE_ANDROID_OUTPUT_NAME`,
+`BFE_ANDROID_SERIAL`, `BFE_ANDROID_AVD`), bundling a demo such as
+`BEAL demos/game/platformer_demo.beal`, the on-screen touch-controls test
+(`test/android_touch_screen_test.sh`), supported ABIs, and limitations.
 
 Fresh-checkout bootstrap: the Blue Stone Forge compiler builds from the
 checked-in checksummed seed in `seed/` (`redstone` and

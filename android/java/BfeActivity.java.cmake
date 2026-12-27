@@ -93,7 +93,7 @@ public class BfeActivity extends SDLActivity {
         if (extraArgs != null && extraArgs.length > 0) {
             mArguments = extraArgs;
         } else {
-            mArguments = new String[] { "--project", "android-smoke-world" };
+            mArguments = new String[] { "--project", "@BFE_ANDROID_PROJECT_ARG@" };
         }
         super.onCreate(savedInstanceState);
     }

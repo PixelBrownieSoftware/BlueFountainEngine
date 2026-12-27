@@ -64,12 +64,6 @@ grep -q '^\[TICK 0\]' "$dir/other"
 "$game" --headless --ticks 1 test/beal_level3d.beal > "$dir/actual"
 grep -q '3D level and building tests passed' "$dir/actual"
 
-"$game" --headless --ticks 1 test/beal_cosmic_bloom.beal > "$dir/actual"
-grep -q 'Cosmic Bloom model format tests passed' "$dir/actual"
-
-"$game" --headless --ticks 1 test/beal_cosmic_bloom_glb.beal > "$dir/actual"
-grep -q 'Cosmic Bloom GLB export tests passed' "$dir/actual"
-
 python3 test/tscn_to_beal_test.py > "$dir/actual"
 grep -q 'TSCN Python converter tests passed' "$dir/actual"
 python3 test/tscn_cutscene_export_test.py > "$dir/actual"

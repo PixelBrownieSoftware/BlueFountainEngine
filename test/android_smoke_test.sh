@@ -121,11 +121,19 @@ printf '%s\n' "$log" | grep -q '^BOOT project="bfe-android-smoke"' || { echo "mi
 printf '%s\n' "$log" | grep -q '^RENDERER-AVAILABLE=#t' || { echo "renderer unavailable" >&2; exit 1; }
 printf '%s\n' "$log" | grep -q '^SIZE=' || { echo "missing renderer size" >&2; exit 1; }
 
-size=$("$adb" -s "$serial" shell wm size 2>/dev/null | tr -d '\r' |
-    sed -n 's/.*: \([0-9][0-9]*\)x\([0-9][0-9]*\).*/\1 \2/p' | head -1)
+# Use the active logical display size (cur=WxH) so rotation does not break
+# injected touch coordinates; fall back to physical wm size.
+size=$("$adb" -s "$serial" shell \
+    "dumpsys window displays 2>/dev/null | grep -m1 -o 'cur=[0-9]*x[0-9]*'" 2>/dev/null |
+    tr -d '\r' | sed 's/^cur=//; s/x/ /')
+if [ -z "$size" ]; then
+    size=$("$adb" -s "$serial" shell wm size 2>/dev/null | tr -d '\r' |
+        sed -n 's/.*: \([0-9][0-9]*\)x\([0-9][0-9]*\).*/\1 \2/p' | head -1)
+fi
 width=$(printf '%s\n' "$size" | awk '{print $1}')
 height=$(printf '%s\n' "$size" | awk '{print $2}')
 [ -n "$width" ] && [ -n "$height" ] || { width=1080; height=2340; }
+echo "Using logical display ${width}x${height}"
 
 echo "Injecting tap and swipe ..."
 "$adb" -s "$serial" shell input tap $((width / 2)) $((height / 2))

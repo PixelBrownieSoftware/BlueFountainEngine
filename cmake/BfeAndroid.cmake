@@ -10,6 +10,10 @@ set(BFE_ANDROID_PACKAGE "org.bluefountain.smoke" CACHE STRING
     "Android application id for the BFE smoke-test APK")
 set(BFE_ANDROID_RUNTIME_IMAGE "" CACHE FILEPATH
     "Prebuilt bluestone-runtime-native image for ANDROID_ABI to bundle in the APK")
+set(BFE_ANDROID_PROJECT "" CACHE STRING
+    "Optional project directory, manifest.beal, or .beal file to bundle instead of the smoke world")
+set(BFE_ANDROID_OUTPUT_NAME "bfe-android-smoke" CACHE STRING
+    "Output APK file base name under the Android build directory")
 
 function(_bfe_android_find_sdk_tools)
     if(DEFINED ENV{ANDROID_HOME} AND NOT "$ENV{ANDROID_HOME}" STREQUAL "")
@@ -159,16 +163,78 @@ function(bfe_configure_android_apk)
                                             "${_expected_elf_machine}")
     endif()
 
-    # Stage the engine runtime/project assets under build/android-assets/bfe.
     set(_stage_root "${CMAKE_BINARY_DIR}/android-assets")
     set(_stage_stamp "${_stage_root}/.stamp")
+
+    # Select the project staged into assets/bfe. By default this is the
+    # android-smoke-world fixture; BFE_ANDROID_PROJECT can bundle a real BEAL
+    # demo or world instead.
+    set(_project_arg "android-smoke-world")
+    set(_project_stage_commands
+        COMMAND "${CMAKE_COMMAND}" -E copy_directory
+                "${CMAKE_SOURCE_DIR}/test/fixtures/android-smoke-world"
+                "${_stage_root}/android-smoke-world")
+    file(GLOB_RECURSE _project_depends
+        "${CMAKE_SOURCE_DIR}/test/fixtures/android-smoke-world/*")
+    if(BFE_ANDROID_PROJECT)
+        get_filename_component(_project_abs "${BFE_ANDROID_PROJECT}" ABSOLUTE
+                               BASE_DIR "${CMAKE_SOURCE_DIR}")
+        if(NOT EXISTS "${_project_abs}")
+            message(FATAL_ERROR "BFE_ANDROID_PROJECT does not exist: ${BFE_ANDROID_PROJECT}")
+        endif()
+        file(RELATIVE_PATH _project_rel "${CMAKE_SOURCE_DIR}" "${_project_abs}")
+        string(REPLACE "\\" "/" _project_rel "${_project_rel}")
+        if(IS_DIRECTORY "${_project_abs}")
+            if(NOT _project_rel MATCHES "^\\.\\.")
+                set(_project_arg "${_project_rel}")
+                set(_project_stage_commands
+                    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+                            "${_project_abs}" "${_stage_root}/${_project_rel}")
+            else()
+                set(_project_arg "project")
+                set(_project_stage_commands
+                    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+                            "${_project_abs}" "${_stage_root}/project")
+            endif()
+            file(GLOB_RECURSE _project_depends "${_project_abs}/*")
+        elseif(NOT _project_rel MATCHES "^\\.\\.")
+            # Repo file: preserve its path and stage the top-level repo folder
+            # so sibling assets (demos, levels, PNGs) are available in the bundle.
+            set(_project_arg "${_project_rel}")
+            string(FIND "${_project_rel}" "/" _project_slash)
+            if(_project_slash GREATER 0)
+                string(SUBSTRING "${_project_rel}" 0 ${_project_slash} _project_top)
+                set(_project_stage_commands
+                    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+                            "${CMAKE_SOURCE_DIR}/${_project_top}"
+                            "${_stage_root}/${_project_top}")
+                file(GLOB_RECURSE _project_depends
+                    "${CMAKE_SOURCE_DIR}/${_project_top}/*")
+            else()
+                set(_project_stage_commands
+                    COMMAND "${CMAKE_COMMAND}" -E copy
+                            "${_project_abs}" "${_stage_root}/${_project_rel}")
+                set(_project_depends "${_project_abs}")
+            endif()
+        else()
+            get_filename_component(_project_name "${_project_abs}" NAME)
+            set(_project_arg "project/${_project_name}")
+            set(_project_stage_commands
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${_stage_root}/project"
+                COMMAND "${CMAKE_COMMAND}" -E copy
+                        "${_project_abs}" "${_stage_root}/project/${_project_name}")
+            set(_project_depends "${_project_abs}")
+        endif()
+    endif()
+
+    # Stage the engine runtime/project assets under build/android-assets/bfe.
     file(GLOB_RECURSE _asset_depends
         "${CMAKE_SOURCE_DIR}/beal/*"
         "${CMAKE_SOURCE_DIR}/examples/lib/*"
         "${CMAKE_SOURCE_DIR}/examples/config/*"
-        "${CMAKE_SOURCE_DIR}/compiler/bluestoneforge/*"
-        "${CMAKE_SOURCE_DIR}/test/fixtures/android-smoke-world/*")
+        "${CMAKE_SOURCE_DIR}/compiler/bluestoneforge/*")
     list(APPEND _asset_depends
+        ${_project_depends}
         "${CMAKE_SOURCE_DIR}/blue_fountain_pull.beal"
         "${BFE_ANDROID_RUNTIME_IMAGE}")
     add_custom_command(
@@ -188,9 +254,7 @@ function(bfe_configure_android_apk)
         COMMAND "${CMAKE_COMMAND}" -E copy
                 "${CMAKE_SOURCE_DIR}/blue_fountain_pull.beal"
                 "${_stage_root}/blue_fountain_pull.beal"
-        COMMAND "${CMAKE_COMMAND}" -E copy_directory
-                "${CMAKE_SOURCE_DIR}/test/fixtures/android-smoke-world"
-                "${_stage_root}/android-smoke-world"
+        ${_project_stage_commands}
         COMMAND "${CMAKE_COMMAND}" -E copy "${BFE_ANDROID_RUNTIME_IMAGE}"
                 "${_stage_root}/runtime/bluestone-runtime-native"
         COMMAND "${CMAKE_COMMAND}" -E touch "${_stage_stamp}"
@@ -211,6 +275,7 @@ function(bfe_configure_android_apk)
 
     set(_java_dir "${_android_build}/java/${_package_path}")
     set(_activity_java "${_java_dir}/BfeActivity.java")
+    set(BFE_ANDROID_PROJECT_ARG "${_project_arg}")
     configure_file("${CMAKE_SOURCE_DIR}/android/java/BfeActivity.java.cmake"
                    "${_activity_java}" @ONLY)
 
@@ -317,7 +382,7 @@ function(bfe_configure_android_apk)
         COMMENT "Creating Android debug keystore"
         VERBATIM)
 
-    set(_final_apk "${_android_build}/bfe-android-smoke.apk")
+    set(_final_apk "${_android_build}/${BFE_ANDROID_OUTPUT_NAME}.apk")
     add_custom_command(
         OUTPUT "${_final_apk}"
         COMMAND "${BFE_ANDROID_APKSIGNER}" sign
