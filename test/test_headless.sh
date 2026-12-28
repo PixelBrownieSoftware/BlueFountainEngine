@@ -39,7 +39,7 @@ grep -q 'Vessel save tests passed' "$dir/actual"
 
 printf '%s\n' '(define (update dt) (print (length (engine-world-project-entries))))' > "$dir/worlds.beal"
 BFE_WORLDS_DIR="$PWD/test/fixtures" "$game" --headless --ticks 1 "$dir/worlds.beal" > "$dir/actual"
-grep -q '^4$' "$dir/actual"
+grep -q '^5$' "$dir/actual"
 
 printf '%s\n' '(define (update dt) (print (user-data-path "sub/options.beal")))' > "$dir/userpath.beal"
 BFE_USER_DIR="$dir/userdata" "$game" --headless --ticks 1 "$dir/userpath.beal" > "$dir/actual"
