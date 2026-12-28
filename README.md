@@ -1,6 +1,6 @@
 # BlueFountainEngine
 
-BlueFountainEngine (BFE) is an independent, conventional game engine focused
+BlueFountainEngine (BFE) is an independent, real-time engine focused
 on real-time loops, graphics, audio, and eventual 3D support. It is a sibling
 project to RedFountainEngine (RFE), not a fork: the engines are independent and
 may borrow selected code, patterns, or documentation with provenance noted.
