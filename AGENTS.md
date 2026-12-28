@@ -156,6 +156,84 @@ Before adding a dependency, tell the user what will be downloaded, why, the
 exact version/commit, license and build impact, and wait for approval. Keep
 third-party license files and `THIRD_PARTY_NOTICES.md` synchronized.
 
+## Performance, profiling and FPS stress testing
+
+Performance is an engine feature: preserve or improve startup time, steady-state
+frame rate, frame pacing, input latency and allocations when changing runtime,
+renderer, compiler, BEAL libraries or project-loading code. Optimize based on
+measurements, not guesses.
+
+### Measure before and after
+
+- Use a **Release** build for performance measurements. Distinguish real GPU
+  runs from CPU software fallback (`SDL_VIDEODRIVER=dummy`) and headless runs;
+  CPU fallback is useful for logic/load/GC stress but is not a GPU FPS result.
+- Use the engine profiler: set `BFE_PROFILE_LOG` and run either a headless
+  deterministic session (`--headless --ticks N`) or an interactive/offscreen
+  GPU session, then close normally so the `phase=shutdown` sample is written.
+- Inspect `phase=project` load/reload times, update/render counts,
+  `update_ms`/`render_ms` and max values, `render_beal_ms`,
+  `update_ge_16ms`/`render_ge_16ms` and `_ge_50ms` missed-frame counters,
+  `input_to_present_ms`, `update_allocated`/`render_allocated`,
+  `gc_ms`/`gc_max_ms` and GC pause buckets, and heap live/used/allocated/
+  collection counts. Do not treat profiler overhead (`phase=profiler`) as game
+  frame cost.
+- For hotspots the profiler does not identify, use a sampling profiler against
+  the Release binary (for example `gdb` interrupts with disassembly/backtrace)
+  while the workload is running; confirm the instruction/function is actually
+  hot before editing it.
+- Record a baseline on the same machine/build/device and rerun the identical
+  workload after each optimization. Report before/after numbers and keep the
+  comparison honest (same resolution, scene, frame cap, driver and warmup).
+
+### FPS stress tests
+
+- Test representative stress scenarios, not just small demos: cold project
+  load and first rendered frame, dense static scenes/buildings, many dynamic
+  entities/bullets/particles, projectile-heavy combat, large UI/SVG icon sets,
+  cutscene/editor workloads, and save/reload. Use external heavy worlds for
+  stress testing; never commit their content or hardcode their names/paths in
+  the engine.
+- For sustained FPS, skip initial warmup/asset loading, then measure 30-60
+  seconds of active gameplay or headless ticks. Track average FPS, worst frame
+  time, missed 16.7 ms (60 FPS) and 50 ms frames, GC pauses and input-to-present
+  latency. Target 60 FPS on desktop when feasible; document platform/device
+  targets and thermal/emulator limitations for Android/Windows.
+- Treat loading/startup separately from steady-state FPS: heavy first-frame
+  asset setup (GLB/SVG/texture/model loading) must be bounded and should not
+  appear as per-frame stalls. Validate both interactive and headless paths when
+  startup/loading changes.
+- Test on the GPU/offscreen path for renderer changes and on real devices for
+  Android; `dummy` SDL hides GPU work and can make software rasterization look
+  like an engine hang.
+
+### Optimization rules and known lessons
+
+- Fix general engine/runtime causes instead of game-specific hacks: remove
+  linear scans/O(n^2) list appends/string concatenation from hot/startup paths,
+  use hash/index lookups for interned symbols/large tables, cache parsed
+  scenes/SVGs/textures/models/meshes/shaders, batch render work and reuse object
+  pools/buffers.
+- Keep steady-state update/render allocations near zero and avoid large
+  temporary structures per frame. Watch `update_allocated`/`render_allocated`,
+  `update_freed`/`render_freed`, `gc_ms`, and pause buckets; never raise GC
+  thresholds or disable GC to hide leaks, and never call full GC every frame.
+- Avoid per-frame file I/O, synchronous asset reloads, debug logging/printf-style
+  host calls, and repeated full-heap/symbol/entity scans in interactive loops.
+- For SVG/vector or image work, rasterize assets once at load and cache them;
+  avoid per-pixel/per-edge work that scales badly with canvas size or path
+  complexity. Verify both fill and stroke paths and keep deterministic output.
+- Native C primitives and compiler/runtime helpers may need the optimization
+  even when the symptom appears in a BEAL game (for example allocator free-list
+  scanning, symbol interning, vector rasterization, evaluator lookup/caching);
+  keep BEAL behavior and structured data in BEAL, and keep C limited to
+  primitives/platform services.
+- Never mask slowness by lowering quality, resolution, entity counts, frame cap
+  or default settings without explicit user approval; investigate the actual
+  bottleneck. After optimization, rerun tests/CI and the same stress profile,
+  and add a regression check or documented benchmark when a fragile hotspot is
+  fixed.
+
 ## Android build and device workflow
 
 Android packaging is CMake-driven via `cmake/BfeAndroid.cmake`; no Gradle
