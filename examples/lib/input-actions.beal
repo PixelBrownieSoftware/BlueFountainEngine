@@ -140,8 +140,24 @@
 ; Input matching
 ; ---------------------------------------------------------------------------
 
+; Engine command polling computes once per update whether any gamepad is
+; connected, so desktop-only action checks do not query all four gamepad slots
+; for every action. The flag is cleared after the command update so direct
+; input-action callers always observe live connectivity.
+(define ia-gamepad-skip-checks #f)
+(define (ia-refresh-gamepad-state)
+  (set! ia-gamepad-skip-checks
+    (not (or (gamepad-connected? 0)
+             (gamepad-connected? 1)
+             (gamepad-connected? 2)
+             (gamepad-connected? 3))))
+  #t)
+(define (ia-clear-gamepad-state)
+  (set! ia-gamepad-skip-checks #f)
+  #t)
+
 (define (ia-gamepad-held-any? button pad)
-  (if (>= pad 4)
+  (if (or ia-gamepad-skip-checks (>= pad 4))
       #f
       (if (and (gamepad-connected? pad)
                (gamepad-button-held? pad button))
@@ -149,7 +165,7 @@
           (ia-gamepad-held-any? button (+ pad 1)))))
 
 (define (ia-gamepad-pressed-any? button pad)
-  (if (>= pad 4)
+  (if (or ia-gamepad-skip-checks (>= pad 4))
       #f
       (if (and (gamepad-connected? pad)
                (gamepad-button-pressed? pad button))
@@ -157,7 +173,7 @@
           (ia-gamepad-pressed-any? button (+ pad 1)))))
 
 (define (ia-gamepad-released-any? button pad)
-  (if (>= pad 4)
+  (if (or ia-gamepad-skip-checks (>= pad 4))
       #f
       (if (and (gamepad-connected? pad)
                (gamepad-button-released? pad button))
@@ -168,7 +184,7 @@
   (* (gamepad-axis pad axis) (if (< direction 0) -1 1)))
 
 (define (ia-axis-held-any? axis direction threshold pad)
-  (if (>= pad 4)
+  (if (or ia-gamepad-skip-checks (>= pad 4))
       #f
       (if (and (gamepad-connected? pad)
                (>= (ia-axis-signed axis direction pad) threshold))
@@ -176,7 +192,7 @@
           (ia-axis-held-any? axis direction threshold (+ pad 1)))))
 
 (define (ia-axis-pressed-any? axis direction threshold pad)
-  (if (>= pad 4)
+  (if (or ia-gamepad-skip-checks (>= pad 4))
       #f
       (if (and (gamepad-connected? pad)
                (gamepad-axis-pressed? pad axis direction threshold))
@@ -184,7 +200,7 @@
           (ia-axis-pressed-any? axis direction threshold (+ pad 1)))))
 
 (define (ia-axis-released-any? axis direction threshold pad)
-  (if (>= pad 4)
+  (if (or ia-gamepad-skip-checks (>= pad 4))
       #f
       (if (and (gamepad-connected? pad)
                (gamepad-axis-released? pad axis direction threshold))
@@ -192,7 +208,7 @@
           (ia-axis-released-any? axis direction threshold (+ pad 1)))))
 
 (define (ia-axis-value-any axis direction threshold pad best)
-  (if (>= pad 4)
+  (if (or ia-gamepad-skip-checks (>= pad 4))
       best
       (let ((value (if (gamepad-connected? pad)
                        (ia-axis-signed axis direction pad)
@@ -202,57 +218,97 @@
             (ia-axis-value-any axis direction threshold (+ pad 1) best)))))
 
 (define (ia-binding-held? binding)
-  (let ((kind (ia-binding-kind binding)))
-    (cond
-      ((equal? kind "key") (key-held? (ia-binding-code binding)))
-      ((equal? kind "mouse") (mouse-button-held? (ia-binding-code binding)))
-      ((equal? kind "gamepad") (ia-gamepad-held-any? (ia-binding-code binding) 0))
-      ((equal? kind "axis")
-       (ia-axis-held-any? (nth 1 binding) (ia-binding-direction binding)
-                          (nth 3 binding) 0))
-      (else #f))))
+  (if (not (pair? binding))
+      #f
+      (let ((kind (car binding))
+            (code (if (pair? (cdr binding)) (car (cdr binding)) nil)))
+        (cond
+          ((equal? kind "key") (key-held? code))
+          ((equal? kind "gamepad")
+           (if ia-gamepad-skip-checks
+               #f
+               (ia-gamepad-held-any? code 0)))
+          ((equal? kind "mouse") (mouse-button-held? code))
+          ((equal? kind "axis")
+           (ia-axis-held-any? code
+             (if (< (nth 2 binding) 0) -1 1) (nth 3 binding) 0))
+          (else #f)))))
 
 (define (ia-binding-pressed? binding)
-  (let ((kind (ia-binding-kind binding)))
-    (cond
-      ((equal? kind "key") (key-pressed? (ia-binding-code binding)))
-      ((equal? kind "mouse") (mouse-button-pressed? (ia-binding-code binding)))
-      ((equal? kind "gamepad") (ia-gamepad-pressed-any? (ia-binding-code binding) 0))
-      ((equal? kind "axis")
-       (ia-axis-pressed-any? (nth 1 binding) (ia-binding-direction binding)
-                             (nth 3 binding) 0))
-      (else #f))))
+  (if (not (pair? binding))
+      #f
+      (let ((kind (car binding))
+            (code (if (pair? (cdr binding)) (car (cdr binding)) nil)))
+        (cond
+          ((equal? kind "key") (key-pressed? code))
+          ((equal? kind "gamepad")
+           (if ia-gamepad-skip-checks
+               #f
+               (ia-gamepad-pressed-any? code 0)))
+          ((equal? kind "mouse") (mouse-button-pressed? code))
+          ((equal? kind "axis")
+           (ia-axis-pressed-any? code
+             (if (< (nth 2 binding) 0) -1 1) (nth 3 binding) 0))
+          (else #f)))))
 
 (define (ia-binding-released? binding)
-  (let ((kind (ia-binding-kind binding)))
-    (cond
-      ((equal? kind "key") (key-released? (ia-binding-code binding)))
-      ((equal? kind "mouse") (mouse-button-released? (ia-binding-code binding)))
-      ((equal? kind "gamepad") (ia-gamepad-released-any? (ia-binding-code binding) 0))
-      ((equal? kind "axis")
-       (ia-axis-released-any? (nth 1 binding) (ia-binding-direction binding)
-                              (nth 3 binding) 0))
-      (else #f))))
+  (if (not (pair? binding))
+      #f
+      (let ((kind (car binding))
+            (code (if (pair? (cdr binding)) (car (cdr binding)) nil)))
+        (cond
+          ((equal? kind "key") (key-released? code))
+          ((equal? kind "gamepad")
+           (if ia-gamepad-skip-checks
+               #f
+               (ia-gamepad-released-any? code 0)))
+          ((equal? kind "mouse") (mouse-button-released? code))
+          ((equal? kind "axis")
+           (ia-axis-released-any? code
+             (if (< (nth 2 binding) 0) -1 1) (nth 3 binding) 0))
+          (else #f)))))
 
 (define (ia-binding-value binding)
-  (let ((kind (ia-binding-kind binding)))
-    (cond
-      ((equal? kind "key") (if (key-held? (ia-binding-code binding)) 1 0))
-      ((equal? kind "mouse")
-       (if (mouse-button-held? (ia-binding-code binding)) 1 0))
-      ((equal? kind "gamepad")
-       (if (ia-gamepad-held-any? (ia-binding-code binding) 0) 1 0))
-      ((equal? kind "axis")
-       (ia-axis-value-any (nth 1 binding) (ia-binding-direction binding)
-                          (nth 3 binding) 0 0))
-      (else 0))))
+  (if (not (pair? binding))
+      0
+      (let ((kind (car binding))
+            (code (if (pair? (cdr binding)) (car (cdr binding)) nil)))
+        (cond
+          ((equal? kind "key") (if (key-held? code) 1 0))
+          ((equal? kind "gamepad")
+           (if (and (not ia-gamepad-skip-checks)
+                    (ia-gamepad-held-any? code 0))
+               1 0))
+          ((equal? kind "mouse")
+           (if (mouse-button-held? code) 1 0))
+          ((equal? kind "axis")
+           (ia-axis-value-any code
+             (if (< (nth 2 binding) 0) -1 1) (nth 3 binding) 0 0))
+          (else 0)))))
 
 (define (ia-any-pressed? descriptors)
   (if (null? descriptors)
       #f
-      (if (ia-binding-pressed? (car descriptors))
-          #t
-          (ia-any-pressed? (cdr descriptors)))))
+      (let ((binding (car descriptors)))
+        (if (and (pair? binding)
+                 (let ((kind (car binding))
+                       (code (if (pair? (cdr binding))
+                                 (car (cdr binding))
+                                 nil)))
+                   (cond
+                     ((equal? kind "key") (key-pressed? code))
+                     ((equal? kind "gamepad")
+                      (if ia-gamepad-skip-checks
+                          #f
+                          (ia-gamepad-pressed-any? code 0)))
+                     ((equal? kind "mouse") (mouse-button-pressed? code))
+                     ((equal? kind "axis")
+                      (ia-axis-pressed-any? code
+                        (if (< (nth 2 binding) 0) -1 1)
+                        (nth 3 binding) 0))
+                     (else #f))))
+            #t
+            (ia-any-pressed? (cdr descriptors))))))
 
 (define (ia-any-held? descriptors)
   (if (null? descriptors)

@@ -88,18 +88,38 @@
     (else (engine-first-key-binding (cdr descriptors)))))
 
 (define (engine-action-bindings name)
-  (engine-action-cache-sync)
+  (if (not (eq? engine-action-cache-source engine-keybindings))
+      (engine-action-cache-sync)
+      #t)
   (let ((cached (entity-get engine-action-cache name)))
     (if cached cached nil)))
 
 (define (engine-action-pressed? name)
-  (ia-any-pressed? (engine-action-bindings name)))
+  (if (not (eq? engine-action-cache-source engine-keybindings))
+      (engine-action-cache-sync)
+      #t)
+  (let ((descriptors (entity-get engine-action-cache name)))
+    (if descriptors
+        (ia-any-pressed? descriptors)
+        #f)))
 
 (define (engine-action-held? name)
-  (ia-any-held? (engine-action-bindings name)))
+  (if (not (eq? engine-action-cache-source engine-keybindings))
+      (engine-action-cache-sync)
+      #t)
+  (let ((descriptors (entity-get engine-action-cache name)))
+    (if descriptors
+        (ia-any-held? descriptors)
+        #f)))
 
 (define (engine-action-released? name)
-  (ia-any-released? (engine-action-bindings name)))
+  (if (not (eq? engine-action-cache-source engine-keybindings))
+      (engine-action-cache-sync)
+      #t)
+  (let ((descriptors (entity-get engine-action-cache name)))
+    (if descriptors
+        (ia-any-released? descriptors)
+        #f)))
 
 ; Strongest active source in [0, 1] (or 0 when inactive). Useful for analog
 ; movement from a stick, key or D-pad bound to the same action.

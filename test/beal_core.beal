@@ -2,6 +2,11 @@
 (load-file "beal/core.beal")
 (load-file "beal/prelude.beal")
 
+(define inline-test-threshold 10)
+(define (inline-test-leaf x) (+ x 1))
+(define (inline-test-mid x) (* (inline-test-leaf x) 2))
+(define (inline-test-global x) (if (> x inline-test-threshold) 1 0))
+
 (define (update dt)
   (assert-equal (when #t (+ 1 2)) 3)
   (assert-equal (unless #t 3) nil)
@@ -17,6 +22,11 @@
   ; Lisp writes itself: define a new macro at runtime and use it.
   (load-string "(defmacro (twice x) `(+ ,x ,x))")
   (assert-equal (eval '(twice 21)) 42)
+  ; Pure helper calls see globals, not caller locals, and follow redefinition.
+  (assert-equal (inline-test-mid 5) 12)
+  (assert-equal (inline-test-global 5) 0)
+  (let ((inline-test-threshold 0))
+    (assert-equal (inline-test-global 5) 0))
   (print "BEAL core tests passed"))
 
 (define (render) nil)

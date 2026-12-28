@@ -93,7 +93,7 @@
                             (error "Engine command: project not found"))))))))))
 
 ; Called before project update. #t means the overlay owns this frame's input.
-(define (engine-command-update)
+(define (engine-command-update-body)
   (if (options-menu-open? engine-options-menu)
       (begin
         (options-menu-update engine-options-menu)
@@ -128,6 +128,12 @@
                     (engine-command-choose
                       (ui-menu-clamp (entity-get engine-command-state "selected") count))))
             #t))))
+
+(define (engine-command-update)
+  (ia-refresh-gamepad-state)
+  (let ((result (engine-command-update-body)))
+    (ia-clear-gamepad-state)
+    result))
 
 (define (engine-command-render)
   ; Engine menus use the startup/default font even if the running project
