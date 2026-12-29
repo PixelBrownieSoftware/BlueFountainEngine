@@ -7,7 +7,7 @@
 ((modules renderer renderer3d sound)
  (window (title "BlueFountain") (width 1280) (height 720)
           (fullscreen #f) (vsync #t) (frame-cap 60))
- (rendering (api "opengl") (debug-overlay #t))
+ (rendering (api "opengl") (debug-overlay #f))
  (input (deadzone-stick 0.15) (deadzone-trigger 0.1)
         (bindings ((move-forward "w") (move-backward "s") (move-left "a")
                     (move-right "d") (jump "space") (sprint "lshift")

@@ -1,0 +1,236 @@
+; Headless tests for the BEAL visual profiler:
+; rolling stage timing, top-load detection, overlay rendering and disabled
+; no-op behavior with deterministic fake clocks/renderer.
+
+(load-file "beal/runtime/visual_profiler.beal")
+
+(define vp-test-state (entity-create "visual-profiler-test"))
+
+(define (vp-test-number key)
+  (let ((value (entity-get vp-test-state key)))
+    (if (number? value) value 0)))
+
+(define (vp-test-set key value)
+  (entity-set vp-test-state key value))
+
+(define (vp-test-add key delta)
+  (vp-test-set key (+ (vp-test-number key) delta))
+  (vp-test-number key))
+
+(define (vp-test-advance us)
+  (vp-test-add "clock" us)
+  (vp-test-number "clock"))
+
+(define (host-now-us) (vp-test-number "clock"))
+(define (host-runtime-heap-allocated) (vp-test-number "allocated"))
+(define (host-runtime-heap-live) 2500000)
+(define (host-runtime-heap-used) 1200000)
+(define (host-runtime-gc-count) (vp-test-number "gc-count"))
+
+(define (renderer-available?) #t)
+(define (renderer-size) (list 1280 720))
+
+(define (renderer-draw-rect x y w h red green blue alpha filled)
+  (vp-test-add "draws" 1)
+  #t)
+
+(define (renderer-draw-text text x y red green blue alpha scale)
+  (vp-test-add "draws" 1)
+  (vp-test-set "texts" (cons text (entity-get vp-test-state "texts")))
+  #t)
+
+(define (renderer-push-default-font)
+  (vp-test-add "push" 1)
+  #t)
+
+(define (renderer-pop-font)
+  (vp-test-add "pop" 1)
+  #t)
+
+(define (vp-test-present? needle texts)
+  (if (null? texts)
+      #f
+      (if (equal? (car texts) needle)
+          #t
+          (vp-test-present? needle (cdr texts)))))
+
+(define (vp-test-has-prefix? prefix texts)
+  (if (null? texts)
+      #f
+      (let ((text (car texts))
+            (n (string-byte-length prefix)))
+        (if (and (string? text)
+                 (>= (string-byte-length text) n)
+                 (equal? (string-byte-take text n) prefix))
+            #t
+            (vp-test-has-prefix? prefix (cdr texts))))))
+
+(define (vp-test-assert value message)
+  (if value #t (error message)))
+
+(define (vp-test-near? actual expected tolerance)
+  (let ((diff (- actual expected)))
+    (if (< diff 0) (set! diff (- 0 diff)) nil)
+    (<= diff tolerance)))
+
+(define (vp-test-reset-frame)
+  (vp-test-set "clock" 0)
+  (vp-test-set "gc-count" 0)
+  (vp-test-set "allocated" 0)
+  (vp-test-set "draws" 0)
+  (vp-test-set "texts" nil)
+  (vp-test-set "push" 0)
+  (vp-test-set "pop" 0))
+
+(define (vp-test-frame frame-us gc-us input-us update-us
+                      render-begin-us project-us ui-us modules-us overlay-us
+                      present-us update-alloc render-alloc)
+  (let* ((frame-start (vp-test-number "clock")))
+    (visual-profiler-begin-frame frame-start)
+    (vp-test-advance gc-us)
+    (vp-test-add "gc-count" 1)
+    (visual-profiler-record-gc gc-us)
+    (visual-profiler-record-wait 0)
+    (vp-test-advance input-us)
+    (visual-profiler-record-input input-us)
+    (let ((u0 (vp-test-number "clock"))
+          (a0 (vp-test-number "allocated")))
+      (vp-test-advance update-us)
+      (vp-test-add "allocated" update-alloc)
+      (visual-profiler-record-update (list u0 a0)))
+    (visual-profiler-render-mark 0)
+    (vp-test-advance render-begin-us)
+    (visual-profiler-render-mark 1)
+    (vp-test-advance project-us)
+    (visual-profiler-render-mark 2)
+    (vp-test-advance ui-us)
+    (visual-profiler-render-mark 3)
+    (vp-test-advance modules-us)
+    (visual-profiler-render-mark 4)
+    (vp-test-advance overlay-us)
+    (visual-profiler-render-mark 5)
+    (vp-test-advance present-us)
+    (visual-profiler-render-mark 6)
+    (vp-test-add "allocated" render-alloc)
+    (visual-profiler-record-render-finish
+      (+ render-begin-us project-us ui-us modules-us overlay-us present-us)
+      render-alloc)
+    (vp-test-set "clock" (+ frame-start frame-us))
+    (visual-profiler-finish-frame (+ frame-start frame-us))
+    #t))
+
+(define (vp-test-run-frames count update-us frame-us)
+  (if (<= count 0)
+      #t
+      (begin
+        (vp-test-frame frame-us 1000 500 update-us
+                       100 3000 1000 500 400 600 100 50)
+        (vp-test-run-frames (- count 1) update-us frame-us))))
+
+(define (update dt)
+  ; Default engine config should leave the profiler disabled.
+  (vp-test-assert (equal? (vp-config-enabled) #f) "debug-overlay should default off")
+  (visual-profiler-set-enabled #f)
+  (vp-test-assert (equal? (visual-profiler-enabled?) #f) "visual profiler should be disableable")
+
+  ; Disabled hooks must stay no-ops.
+  (vp-test-reset-frame)
+  (visual-profiler-begin-frame 0)
+  (visual-profiler-record-gc 5000)
+  (visual-profiler-record-render-finish 9000 123)
+  (visual-profiler-finish-frame 90000)
+  (visual-profiler-render)
+  (vp-test-assert (equal? (vp-test-number "draws") 0) "disabled visual profiler should not draw")
+  (vp-test-assert (equal? vp-win-frames 0) "disabled visual profiler should not accumulate frames")
+
+  ; Toggle API.
+  (vp-test-assert (equal? (visual-profiler-toggle) #t) "visual-profiler-toggle should enable")
+  (vp-test-assert (equal? (visual-profiler-enabled?) #t) "visual-profiler-enabled? should report enabled")
+  (vp-test-assert (equal? (visual-profiler-toggle) #f) "visual-profiler-toggle should disable")
+
+  ; Rolling window: 30 frames at 17 ms with Render BEAL dominant.
+  (vp-test-reset-frame)
+  (visual-profiler-set-enabled #t)
+  (vp-test-run-frames 30 2000 17000)
+  (vp-test-assert (equal? vp-show-frames 30) "profiler should snapshot after the rolling window")
+  (vp-test-assert (equal? vp-win-frames 0) "profiler should reset the window after a snapshot")
+  (vp-test-assert (equal? vp-show-top-name "Render BEAL") "largest render stage should be detected")
+  (vp-test-assert (vp-test-near? vp-show-top-us 3000 1)
+          "top stage time should be reported in microseconds")
+  (vp-test-assert (vp-test-near? vp-show-frame-avg-us 17000 1)
+          "average frame time should match the fake clock")
+  (vp-test-assert (vp-test-near? vp-show-work-avg-us 9100 1)
+          "work should include input, GC, update and render")
+  (vp-test-assert (vp-test-near? vp-show-idle-avg-us 7900 1)
+          "idle should be frame time minus work")
+  (vp-test-assert (equal? vp-show-ge16 30) "17 ms frames should count as missed >=16.7 ms")
+  (vp-test-assert (equal? vp-show-ge50 0) "17 ms frames should not count as >=50 ms")
+  (vp-test-assert (equal? vp-show-gc-count 30) "GC collections should be counted per snapshot")
+  (vp-test-assert (vp-test-near? vp-show-gc-avg-us 1000 1)
+          "GC average should match recorded GC time")
+  (vp-test-assert (vp-test-near? vp-show-gc-max-us 1000 1)
+          "GC max should match recorded GC time")
+  (vp-test-assert (vp-test-near? vp-show-rp-avg-us 3000 1)
+          "render BEAL stage should be measured")
+  (vp-test-assert (vp-test-near? vp-show-re-avg-us 1000 1)
+          "render UI stage should be measured")
+  (vp-test-assert (vp-test-near? vp-show-rm-avg-us 500 1)
+          "render modules stage should be measured")
+  (vp-test-assert (vp-test-near? vp-show-ro-avg-us 400 1)
+          "profiler overlay stage should be measured")
+  (vp-test-assert (vp-test-near? vp-show-rpr-avg-us 700 1)
+          "render present stage should include frame begin and present")
+  (vp-test-assert (vp-test-near? vp-show-render-avg-us 5600 1)
+          "render total should be measured")
+  (vp-test-assert (vp-test-near? vp-show-update-avg-us 2000 1)
+          "update average should be measured")
+  (vp-test-assert (vp-test-near? vp-show-update-alloc-avg 100 1)
+          "update allocations should be measured")
+  (vp-test-assert (vp-test-near? vp-show-render-alloc-avg 50 1)
+          "render allocations should be measured")
+  (vp-test-assert (equal? vp-show-heap-live 2500000) "heap live should be sampled from the runtime")
+  (vp-test-assert (equal? vp-show-heap-used 1200000) "heap used should be sampled from the runtime")
+
+  ; Overlay draws the summary and per-stage bars with balanced font push/pop.
+  (vp-test-set "draws" 0)
+  (vp-test-set "texts" nil)
+  (vp-test-set "push" 0)
+  (vp-test-set "pop" 0)
+  (visual-profiler-render)
+  (vp-test-assert (> (vp-test-number "draws") 20)
+          "enabled profiler should draw the panel and stage bars")
+  (vp-test-assert (equal? (vp-test-number "push") 1) "overlay should push the default font")
+  (vp-test-assert (equal? (vp-test-number "pop") 1) "overlay should pop the default font")
+  (vp-test-assert (vp-test-has-prefix? "VISUAL PROFILER"
+            (entity-get vp-test-state "texts"))
+          "overlay should identify itself")
+  (vp-test-assert (vp-test-present? "FPS 58.8  frame 17.000ms  max 17.000ms  slow >=16.7:30  >=50:0"
+            (entity-get vp-test-state "texts"))
+          "overlay should show FPS, frame time and missed-frame counts")
+  (vp-test-assert (vp-test-has-prefix? "TOP LOAD: Render BEAL 3.000ms"
+            (entity-get vp-test-state "texts"))
+          "overlay should call out the top load")
+  (vp-test-assert (vp-test-present? "Work 9.100ms  Idle 7.900ms  GC 1.000ms  max 1.000ms  collections 30"
+            (entity-get vp-test-state "texts"))
+          "overlay should show work, idle, GC averages and collections")
+  (vp-test-assert (vp-test-has-prefix? "Heap live 2.4MB  used 1.1MB  alloc/frame update 100  render 50"
+            (entity-get vp-test-state "texts"))
+          "overlay should show heap and per-frame allocations")
+
+  ; A second window should detect a different dominant stage and >=50 ms frames.
+  (vp-test-set "clock" 0)
+  (vp-test-set "gc-count" 0)
+  (visual-profiler-set-enabled #t)
+  (vp-test-run-frames 30 12000 55000)
+  (vp-test-assert (equal? vp-show-top-name "Update") "profiler should detect update as the new top load")
+  (vp-test-assert (equal? vp-show-ge50 30) "frames over 50 ms should be counted")
+  (vp-test-set "texts" nil)
+  (visual-profiler-render)
+  (vp-test-assert (vp-test-has-prefix? "TOP LOAD: Update 12.000ms"
+            (entity-get vp-test-state "texts"))
+          "overlay should update the top-load callout")
+
+  (visual-profiler-set-enabled #f)
+  (print "Visual profiler tests passed"))
+
+(define (render) nil)

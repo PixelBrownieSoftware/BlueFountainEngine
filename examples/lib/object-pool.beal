@@ -331,6 +331,12 @@
 
 ; Active items are kept on an intrusive doubly-linked list so sparse pools
 ; iterate only live objects instead of scanning the full capacity.
+(define (pool-active-head pool)
+  (entity-get pool "active-head"))
+
+(define (pool-active-next item)
+  (entity-get item "__pool-active-next"))
+
 (define (pool-active-items-loop item acc)
   (if (null? item)
       acc

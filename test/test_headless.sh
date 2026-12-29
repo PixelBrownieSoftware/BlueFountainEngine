@@ -22,6 +22,9 @@ grep -q 'Blue Stone Forge primitive tests passed' "$dir/actual"
 "$game" --headless --ticks 1 test/beal_global_command.beal > "$dir/actual"
 grep -q 'Global BEAL command tests passed' "$dir/actual"
 
+"$game" --headless --ticks 1 test/beal_visual_profiler.beal > "$dir/actual"
+grep -q 'Visual profiler tests passed' "$dir/actual"
+
 "$game" --headless --ticks 1 test/beal_launcher.beal > "$dir/actual"
 grep -q 'Launcher blue theme tests passed' "$dir/actual"
 
@@ -276,4 +279,45 @@ if "$game" --headless "$dir/fail.beal" > "$dir/other" 2> "$dir/error"; then
     exit 1
 fi
 grep -q 'Undefined symbol: inline-c' "$dir/error"
+
+# RXC has no default 1024-global cap; large value-global worlds compile and run.
+awk 'BEGIN {
+  for (i = 0; i < 300; i++) printf "(define g%d %d)\n", i, i;
+  print "(define (update dt) (print (+ g0 g299)))";
+  print "(define (render) nil)";
+}' > "$dir/globals300.beal"
+"$game" --headless --ticks 1 "$dir/globals300.beal" > "$dir/actual"
+grep -q '^299$' "$dir/actual"
+awk 'BEGIN {
+  for (i = 0; i < 1100; i++) printf "(define g%d %d)\n", i, i;
+  print "(define (update dt) (print g1099))";
+  print "(define (render) nil)";
+}' > "$dir/globals1100.beal"
+"$game" --headless --ticks 1 "$dir/globals1100.beal" > "$dir/actual"
+grep -q '^1099$' "$dir/actual"
+
+cat > "$dir/draw_api.beal" <<'BEAL'
+(define (update dt)
+  (renderer-draw-rect-filled 0 0 4 4 255 0 0 255)
+  (renderer-draw-rect-outline 0 0 4 4 255 255 255 255)
+  (renderer-draw-line-fixed 0 0 4 4 255 255 255 255 1)
+  (renderer-draw-texture-fixed 1 0 0 4 4 0 1 1)
+  (renderer-draw-texture-region-fixed 1 0 0 1 1 0 0 4 4 #f #f 0)
+  (renderer-draw-text-outlined "x" 0 0 255 255 255 255 0 0 0 255 1 1)
+  (measure-text-fixed "x" 1)
+  (renderer-batch-begin)
+  (renderer-batch-rect 0 0 4 4 255 0 0 255 #t)
+  (renderer-batch-line 0 0 4 4 255 255 255 255 1)
+  (renderer-batch-text "x" 0 0 255 255 255 255 1)
+  (renderer-batch-texture 1 0 0 4 4 0 1 1)
+  (renderer-batch-texture-region 1 0 0 1 1 0 0 4 4 #f #f 0)
+  (renderer-batch-flush)
+  (renderer-draw-batch (list (list "r" 0 0 4 4 255 0 0 255 1)
+                             (list "l" 0 0 4 4 255 255 255 255 1)
+                             (list "t" "x" 0 0 255 255 255 255 1)))
+  (print "Draw binding tests passed"))
+(define (render) nil)
+BEAL
+"$game" --headless --ticks 1 "$dir/draw_api.beal" > "$dir/actual"
+grep -q 'Draw binding tests passed' "$dir/actual"
 printf '%s\n' "Headless tests passed"

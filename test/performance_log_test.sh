@@ -11,7 +11,7 @@ cat >"$dir/profile_project.beal" <<'PROJ'
 (define (render) nil)
 PROJ
 
-BFE_PROFILE_LOG="$dir/profile.log" "$game" --headless --ticks 2 \
+BFE_PROFILE_FORCE_GC=1 BFE_PROFILE_LOG="$dir/profile.log" "$game" --headless --ticks 2 \
     "$dir/profile_project.beal" >"$dir/stdout" 2>"$dir/stderr"
 awk '
   /phase=startup / { startup++ }
@@ -34,15 +34,12 @@ awk '
       split($i, field, "=")
       data[field[1]] = field[2]
     }
-    census = data["live_bool"] + data["live_number"] + data["live_string"]
-    census += data["live_symbol"] + data["live_cons"] + data["live_function"]
-    census += data["live_builtin"] + data["live_entity_value"] + data["live_env"]
-    census += data["live_entity"] + data["live_other"]
     histogram = data["gc_lt_1ms"] + data["gc_1_5ms"] + data["gc_5_20ms"] + data["gc_ge_20ms"]
-    if (census != data["live_objects"] || histogram != data["gc_scans"] ||
+    if (data["live_census"] != "unavailable" || data["heap_live"] < 1 ||
+        data["live_objects"] != "" || histogram != data["gc_scans"] ||
         data["gc_empty"] > data["gc_scans"]) exit 1
-    if (seen && data["live_objects"] - previous != data["allocated"] - data["freed"]) exit 1
-    previous = data["live_objects"]
+    if (seen && data["heap_live"] - previous != data["allocated"] - data["freed"]) exit 1
+    previous = data["heap_live"]
     seen = 1
     samples++
   }
@@ -59,19 +56,48 @@ awk '
     shutdown++
     for (i = 1; i <= NF; i++) {
       split($i, field, "=")
-      if (field[1] == "live_objects") live = field[2]
+      if (field[1] == "heap_live") live = field[2]
+      if (field[1] == "force_gc") force_gc = field[2]
+      if (field[1] == "forced_gc_scans") forced_scans = field[2]
     }
   }
   END {
     if (startup != 1 || session != 1 || project != 1 || shutdown != 1 || updates != 2 || scans < 1 ||
         sample_overhead != samples || project_overhead != project ||
-        live < 1 || update_gc <= 0 || update_gc > gc_time + 0.001) exit 1
+        live < 1 || update_gc <= 0 || update_gc > gc_time + 0.001 ||
+        force_gc != 1 || forced_scans < 1) exit 1
   }
 ' "$dir/profile.log"
 if grep -q 'profile_project\|hé' "$dir/profile.log"; then
     echo "Performance log contains project names or input text" >&2
     exit 1
 fi
+
+# Forced GC is an explicit diagnostic opt-in; the default must not distort ticks.
+cat >"$dir/gc_default_project.beal" <<'PROJ'
+(define sink nil)
+(define (alloc-loop n acc)
+  (if (<= n 0) acc (alloc-loop (- n 1) (cons (list n n) acc))))
+(define (update dt) (set! sink (alloc-loop 40 nil)) nil)
+(define (render) nil)
+PROJ
+BFE_PROFILE_LOG="$dir/default_gc.log" "$game" --headless --ticks 10 --step-us 16667 \
+    "$dir/gc_default_project.beal" >"$dir/stdout" 2>"$dir/stderr"
+awk '
+  /phase=shutdown / {
+    for (i = 1; i <= NF; i++) {
+      split($i, field, "=")
+      data[field[1]] = field[2]
+    }
+    if (data["force_gc"] != 0 || data["update_gc_ms"] != "0.000" ||
+        data["forced_gc_scans"] != 0 || data["real_gc_scans"] < 1 ||
+        data["gc_scans"] != data["real_gc_scans"] ||
+        data["live_census"] != "unavailable" || data["live_objects"] != "" ||
+        data["heap_live"] < 1) exit 1
+    found = 1
+  }
+  END { if (!found) exit 1 }
+' "$dir/default_gc.log"
 
 cat >"$dir/switch_project.beal" <<PROJ
 (define (update dt) (engine-launch-project "$dir/profile_project.beal"))

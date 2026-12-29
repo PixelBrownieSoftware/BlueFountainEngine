@@ -1,8 +1,10 @@
 ; BFE-owned runtime bootstrap entry for the native BEAL runtime.
 (load-file "beal/runtime/profile.beal")
+(load-file "beal/runtime/visual_profiler.beal")
 (load-file "blue_fountain_pull.beal")
 (load-file "beal/runtime/runtime_host.beal")
 
 (define (runtime-bootstrap)
   (profile-init)
+  (visual-profiler-init)
   (engine-start))

@@ -272,9 +272,13 @@ cmake --build build/android-arm64-v8a --target bfe-android-apk --parallel
   (`/system/fonts/Roboto-Regular.ttf`, `RobotoStatic-Regular.ttf`,
   `DroidSans.ttf`, `NotoSans-Regular.ttf`). Do not rely on the 8x8 bitmap
   fallback for Android UI.
-- Default engine config is windowed; on phones status/navigation bars can
-  overlay edge-to-edge content. Place test/UI content clear of them or use the
-  usable-rect/fullscreen APIs.
+- **Mind the Android screen borders and cutouts — they can clip rendered
+  content.** Status/navigation bars, rounded display corners and camera
+  cutouts can overlap edge-to-edge content, and the unsafe area changes when
+  rotating landscape/portrait. Keep UI, text, HUD elements and touch controls
+  inside the usable/safe rect (use the usable-rect/fullscreen APIs) with
+  comfortable margin rather than drawing flush to the screen edges; verify
+  both landscape orientations on the device/emulator.
 - Automated Android checks:
   - `test/android_smoke_test.sh [apk]` checks boot, render, tap/swipe touch
     logging, and screenshot pixels.

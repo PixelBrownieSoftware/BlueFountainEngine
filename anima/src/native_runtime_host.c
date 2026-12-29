@@ -121,6 +121,10 @@ enum {
     NH_OP_SOUND_SET_MASTER_VOLUME = 141, NH_OP_SOUND_MASTER_VOLUME = 142,
     NH_OP_SOUND_SET_CHANNEL_VOLUME = 143, NH_OP_SOUND_CHANNEL_VOLUME = 144,
     NH_OP_SOUND_SET_HANDLE_CHANNEL = 145, NH_OP_SOUND_GET_HANDLE_CHANNEL = 146,
+    NH_OP_DRAW_TEXT_OUTLINED = 220,
+    NH_OP_BATCH_BEGIN = 222, NH_OP_BATCH_RECT = 223, NH_OP_BATCH_LINE = 224,
+    NH_OP_BATCH_TEXT = 225, NH_OP_BATCH_TEXTURE = 226,
+    NH_OP_BATCH_TEXTURE_REGION = 227, NH_OP_BATCH_FLUSH = 228,
     NH_OP_RENDERER_INIT = 147, NH_OP_RENDERER_SHUTDOWN = 148,
     NH_OP_RENDERER_BEGIN_FRAME = 149, NH_OP_RENDERER_END_FRAME = 150,
     NH_OP_RENDERER_PRESENT = 151, NH_OP_RENDERER_SET_FONT = 152,
@@ -147,6 +151,13 @@ enum {
     NH_OP_R3D_SET_IGNORE_UNLIT = 195, NH_OP_R3D_SET_CLEAR = 196,
     NH_OP_R3D_SET_MODEL_ANIMATION_INDEX = 197, NH_OP_R3D_END = 198,
     NH_OP_R3D_SET_CUSTOM_SHADER = 199,
+    NH_OP_R3D_SET_OCCLUSION_CULLING = 200,
+    NH_OP_R3D_SET_OCCLUSION_CHUNK_SIZE = 201,
+    NH_OP_R3D_SET_OCCLUSION_QUERY_CAP = 202,
+    NH_OP_R3D_BATCH_CACHE_CREATE = 206,
+    NH_OP_R3D_BATCH_CACHE_UPDATE = 207,
+    NH_OP_R3D_BATCH_CACHE_DRAW = 208,
+    NH_OP_R3D_BATCH_CACHE_FREE = 209,
     NH_OP_R3D_SET_BUILTIN_SHADER_SOURCE = 249,
     NH_OP_TOUCH_COUNT = 250, NH_OP_TOUCH_ACTIVE = 251,
     NH_OP_TOUCH_X = 252, NH_OP_TOUCH_Y = 253,
@@ -165,7 +176,9 @@ enum {
     NH_OP_EXPORT_BUNDLE_ADD_DATA = 244, NH_OP_EXPORT_BUNDLE_WRITE = 245,
     NH_OP_EXPORT_BUILD_RUNTIME = 246, NH_OP_EXPORT_BUNDLE_COUNT = 247,
     NH_OP_EXPORT_WINDOWED_SELF = 248,
-    NH_OP_NOW_US = 203, NH_OP_STDERR = 204, NH_OP_STDOUT = 205
+    NH_OP_NOW_US = 203, NH_OP_STDERR = 204, NH_OP_STDOUT = 205,
+    NH_OP_MOUSE_DELTA_X = 257, NH_OP_MOUSE_DELTA_Y = 258,
+    NH_OP_MOUSE_CLEAR_DELTA = 259, NH_OP_MOUSE_CAPTURE = 260
 };
 
 #define NH_OP_EXIT_OK 100
@@ -591,6 +604,81 @@ static uint64_t nh_dispatch(uint64_t op, const uint64_t *args, uint64_t argc) {
                     (uint8_t)nh_arg_int(args, argc, 5), (uint8_t)nh_arg_int(args, argc, 6),
                     (float)nh_arg_double(args, argc, 7))) ? 1 : 0;
         }
+        case NH_OP_DRAW_TEXT_OUTLINED: {
+            if (!h->renderer) return 0;
+            Renderer2DTexture font = renderer_2d_font_texture(h->renderer);
+            return (font != RENDERER2D_TEXTURE_INVALID &&
+                renderer_2d_draw_text_outlined(h->renderer, font,
+                    nh_arg_string(args, argc, 0),
+                    (float)nh_arg_double(args, argc, 1),
+                    (float)nh_arg_double(args, argc, 2),
+                    (uint8_t)nh_arg_int(args, argc, 3),
+                    (uint8_t)nh_arg_int(args, argc, 4),
+                    (uint8_t)nh_arg_int(args, argc, 5),
+                    (uint8_t)nh_arg_int(args, argc, 6),
+                    (uint8_t)nh_arg_int(args, argc, 7),
+                    (uint8_t)nh_arg_int(args, argc, 8),
+                    (uint8_t)nh_arg_int(args, argc, 9),
+                    (uint8_t)nh_arg_int(args, argc, 10),
+                    (float)nh_arg_double(args, argc, 11),
+                    (float)nh_arg_double(args, argc, 12))) ? 1 : 0;
+        }
+        case NH_OP_BATCH_BEGIN:
+            return (h->renderer && renderer_2d_batch_begin(h->renderer)) ? 1 : 0;
+        case NH_OP_BATCH_RECT:
+            return (h->renderer && renderer_2d_batch_rect(h->renderer,
+                (float)nh_arg_double(args, argc, 0), (float)nh_arg_double(args, argc, 1),
+                (float)nh_arg_double(args, argc, 2), (float)nh_arg_double(args, argc, 3),
+                (uint8_t)nh_arg_int(args, argc, 4), (uint8_t)nh_arg_int(args, argc, 5),
+                (uint8_t)nh_arg_int(args, argc, 6), (uint8_t)nh_arg_int(args, argc, 7),
+                nh_arg_bool(args, argc, 8))) ? 1 : 0;
+        case NH_OP_BATCH_LINE:
+            return (h->renderer && renderer_2d_batch_line(h->renderer,
+                (float)nh_arg_double(args, argc, 0), (float)nh_arg_double(args, argc, 1),
+                (float)nh_arg_double(args, argc, 2), (float)nh_arg_double(args, argc, 3),
+                (uint8_t)nh_arg_int(args, argc, 4), (uint8_t)nh_arg_int(args, argc, 5),
+                (uint8_t)nh_arg_int(args, argc, 6), (uint8_t)nh_arg_int(args, argc, 7),
+                (float)nh_arg_double(args, argc, 8))) ? 1 : 0;
+        case NH_OP_BATCH_TEXT: {
+            if (!h->renderer) return 0;
+            Renderer2DTexture font = renderer_2d_font_texture(h->renderer);
+            return (font != RENDERER2D_TEXTURE_INVALID &&
+                renderer_2d_batch_text(h->renderer, font,
+                    nh_arg_string(args, argc, 0),
+                    (float)nh_arg_double(args, argc, 1),
+                    (float)nh_arg_double(args, argc, 2),
+                    (uint8_t)nh_arg_int(args, argc, 3),
+                    (uint8_t)nh_arg_int(args, argc, 4),
+                    (uint8_t)nh_arg_int(args, argc, 5),
+                    (uint8_t)nh_arg_int(args, argc, 6),
+                    (float)nh_arg_double(args, argc, 7))) ? 1 : 0;
+        }
+        case NH_OP_BATCH_TEXTURE:
+            return (h->renderer && renderer_2d_batch_texture(h->renderer,
+                (Renderer2DTexture)nh_arg_int(args, argc, 0),
+                (float)nh_arg_double(args, argc, 1),
+                (float)nh_arg_double(args, argc, 2),
+                (float)nh_arg_double(args, argc, 3),
+                (float)nh_arg_double(args, argc, 4),
+                (float)nh_arg_double(args, argc, 5),
+                (float)nh_arg_double(args, argc, 6),
+                (float)nh_arg_double(args, argc, 7))) ? 1 : 0;
+        case NH_OP_BATCH_TEXTURE_REGION:
+            return (h->renderer && renderer_2d_batch_texture_region(h->renderer,
+                (Renderer2DTexture)nh_arg_int(args, argc, 0),
+                (float)nh_arg_double(args, argc, 1),
+                (float)nh_arg_double(args, argc, 2),
+                (float)nh_arg_double(args, argc, 3),
+                (float)nh_arg_double(args, argc, 4),
+                (float)nh_arg_double(args, argc, 5),
+                (float)nh_arg_double(args, argc, 6),
+                (float)nh_arg_double(args, argc, 7),
+                (float)nh_arg_double(args, argc, 8),
+                nh_arg_bool(args, argc, 9),
+                nh_arg_bool(args, argc, 10),
+                (float)nh_arg_double(args, argc, 11))) ? 1 : 0;
+        case NH_OP_BATCH_FLUSH:
+            return (h->renderer && renderer_2d_batch_flush(h->renderer)) ? 1 : 0;
         case NH_OP_MEASURE_WIDTH:
         case NH_OP_MEASURE_HEIGHT: {
             float w = 0, h0 = 0;
@@ -606,6 +694,14 @@ static uint64_t nh_dispatch(uint64_t op, const uint64_t *args, uint64_t argc) {
         }
         case NH_OP_MOUSE_X: return (uint64_t)(int64_t)input_mouse_x(&ctx->input);
         case NH_OP_MOUSE_Y: return (uint64_t)(int64_t)input_mouse_y(&ctx->input);
+        case NH_OP_MOUSE_DELTA_X: return (uint64_t)(int64_t)input_mouse_delta_x(&ctx->input);
+        case NH_OP_MOUSE_DELTA_Y: return (uint64_t)(int64_t)input_mouse_delta_y(&ctx->input);
+        case NH_OP_MOUSE_CLEAR_DELTA:
+            input_mouse_clear_delta(&ctx->input);
+            return 1;
+        case NH_OP_MOUSE_CAPTURE:
+            return (h->renderer && renderer_2d_set_mouse_capture(h->renderer,
+                       nh_arg_int(args, argc, 0) != 0)) ? 1 : 0;
         case NH_OP_MOUSE_WHEEL_Y: return (uint64_t)(int64_t)ctx->input.mouse.wheel_y;
         case NH_OP_KEY_HELD: return input_key_held(&ctx->input, (KeyCode)nh_arg_int(args, argc, 0)) ? 1 : 0;
         case NH_OP_KEY_PRESSED: return input_key_pressed(&ctx->input, (KeyCode)nh_arg_int(args, argc, 0)) ? 1 : 0;
@@ -1074,6 +1170,56 @@ static uint64_t nh_dispatch(uint64_t op, const uint64_t *args, uint64_t argc) {
                     h->stage, records, offset, force_triplanar)) return 0;
             return (uint64_t)records;
         }
+        case NH_OP_R3D_BATCH_CACHE_CREATE: {
+            Renderer3D *r = nh_r3d(h);
+            if (!r || h->stage_count == 0 || (h->stage_count % 13) != 0) {
+                if (r) h->stage_count = 0;
+                return 0;
+            }
+            int records = (int)(h->stage_count / 13);
+            int cache_id = renderer_3d_batch_cache_create(r);
+            if (cache_id <= 0) { h->stage_count = 0; return 0; }
+            float offset[3] = {(float)nh_arg_double(args, argc, 1),
+                               (float)nh_arg_double(args, argc, 2),
+                               (float)nh_arg_double(args, argc, 3)};
+            bool ok = renderer_3d_batch_cache_update(r, cache_id,
+                nh_arg_int(args, argc, 0), h->stage, records, offset);
+            h->stage_count = 0;
+            if (!ok) {
+                renderer_3d_batch_cache_free(r, cache_id);
+                return 0;
+            }
+            return (uint64_t)cache_id;
+        }
+        case NH_OP_R3D_BATCH_CACHE_UPDATE: {
+            Renderer3D *r = nh_r3d(h);
+            if (!r || h->stage_count == 0 || (h->stage_count % 13) != 0) {
+                if (r) h->stage_count = 0;
+                return 0;
+            }
+            int records = (int)(h->stage_count / 13);
+            float offset[3] = {(float)nh_arg_double(args, argc, 2),
+                               (float)nh_arg_double(args, argc, 3),
+                               (float)nh_arg_double(args, argc, 4)};
+            bool ok = renderer_3d_batch_cache_update(r,
+                nh_arg_int(args, argc, 0), nh_arg_int(args, argc, 1),
+                h->stage, records, offset);
+            h->stage_count = 0;
+            return ok ? 1 : 0;
+        }
+        case NH_OP_R3D_BATCH_CACHE_DRAW: {
+            Renderer3D *r = nh_r3d(h);
+            if (!r) return 0;
+            return renderer_3d_batch_cache_draw(r,
+                nh_arg_int(args, argc, 0), nh_arg_int(args, argc, 1),
+                nh_arg_bool(args, argc, 2)) ? 1 : 0;
+        }
+        case NH_OP_R3D_BATCH_CACHE_FREE: {
+            Renderer3D *r = nh_r3d(h);
+            if (!r) return 0;
+            return renderer_3d_batch_cache_free(r,
+                nh_arg_int(args, argc, 0)) ? 1 : 0;
+        }
         case NH_OP_R3D_SET_SHADER_UNIFORM: {
             Renderer3D *r = nh_r3d(h);
             int count = nh_arg_int(args, argc, 2);
@@ -1277,6 +1423,21 @@ static uint64_t nh_dispatch(uint64_t op, const uint64_t *args, uint64_t argc) {
             if (!nh_r3d(h)) return 0;
             renderer_3d_set_ignore_unlit(nh_r3d(h), nh_arg_bool(args, argc, 0));
             return 1;
+        case NH_OP_R3D_SET_OCCLUSION_CULLING:
+            if (!nh_r3d(h)) return 0;
+            renderer_3d_set_occlusion_culling(nh_r3d(h),
+                nh_arg_bool(args, argc, 0));
+            return 1;
+        case NH_OP_R3D_SET_OCCLUSION_CHUNK_SIZE:
+            if (!nh_r3d(h)) return 0;
+            renderer_3d_set_occlusion_chunk_size(nh_r3d(h),
+                (float)nh_arg_double(args, argc, 0));
+            return 1;
+        case NH_OP_R3D_SET_OCCLUSION_QUERY_CAP:
+            if (!nh_r3d(h)) return 0;
+            renderer_3d_set_occlusion_query_cap(nh_r3d(h),
+                nh_arg_int(args, argc, 0));
+            return 1;
         case NH_OP_R3D_SET_CLEAR:
             if (!nh_r3d(h)) return 0;
             renderer_3d_set_clear_color(nh_r3d(h),
@@ -1297,7 +1458,10 @@ static uint64_t nh_dispatch(uint64_t op, const uint64_t *args, uint64_t argc) {
             renderer_3d_end(nh_r3d(h));
             return 1;
         case NH_OP_INPUT_TEXT: return nh_set_string_cstr(ctx->input.text_input);
-        case NH_OP_INPUT_TEXT_MODE: return 1;
+        case NH_OP_INPUT_TEXT_MODE:
+            if (!h->renderer) return 0;
+            return renderer_2d_set_text_input(h->renderer,
+                       nh_arg_int(args, argc, 0) != 0) ? 1 : 0;
         case NH_OP_CLIPBOARD_GET:
 #ifdef BFE_HAVE_SDL3
             { char *text = SDL_GetClipboardText(); if (!text) return 0;
@@ -1638,7 +1802,11 @@ static bool nh_init_platform(NativeRuntimeHost *h, const uint64_t *args, uint64_
         void *backend = ctx->modules[i].backend;
         if (!mod || !mod->init || !backend) continue;
         if (strcmp(mod->name, "renderer") == 0) continue;
-        if (!mod->init(backend, ctx)) return false;
+        if (!mod->init(backend, ctx)) {
+            /* Optional platform modules (e.g. audio with no device) must not
+               abort startup; the old host logged and continued. */
+            fprintf(stderr, "[NATIVE] Module '%s': init() failed\n", mod->name);
+        }
     }
     h->modules_loaded = true;
     return true;

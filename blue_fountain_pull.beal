@@ -110,14 +110,64 @@
 (define (engine-startup-project)
   (engine-current-project))
 
+(define (engine-interactive?)
+  (let ((headless (getenv "BFE_NATIVE_HEADLESS"))
+        (cli (getenv "BFE_NATIVE_CLI")))
+    (not (or (and (string? headless) (equal? headless "1"))
+             (and (string? cli) (equal? cli "1"))))))
+
+; Runtime-host helpers are loaded after this bootstrap, so call them through
+; try-eval. That also keeps compiled headless projects free of unresolved
+; symbols that only exist in the interactive host.
+(define (engine-runtime-error-set message)
+  (try-eval (list 'runtime-host-set-error message)))
+
+(define (engine-runtime-error-clear)
+  (try-eval '(runtime-host-clear-error)))
+
+(define (engine-last-launch-error)
+  (let ((result (try-eval 'runtime-native-last-launch-error)))
+    (if (nth 0 result) (nth 1 result) nil)))
+
+(define (engine-project-error-message path reason)
+  (let ((label (if (string? path) path "project"))
+        (detail (cond
+                  ((string? reason) reason)
+                  ((equal? reason nil) "unknown project load error")
+                  (else (write-to-string reason)))))
+    (string-append "Could not load project " label ": " detail)))
+
 (define (engine-launch-project path)
   ; Reset optional handlers so a previous project's hooks cannot leak across
   ; project switches, then load the new project's event declarations.
   (load-file "examples/lib/events.beal")
-  (launch-project path))
+  (if (engine-interactive?)
+      (let ((result (try-eval (list 'launch-project path))))
+        (if (nth 0 result)
+            (if (nth 1 result)
+                (begin (engine-runtime-error-clear) #t)
+                (begin
+                  (engine-runtime-error-set
+                    (engine-project-error-message path (engine-last-launch-error)))
+                  #f))
+            (begin
+              (engine-runtime-error-set
+                (engine-project-error-message path (nth 1 result)))
+              #f)))
+      (let ((result (launch-project path)))
+        (if result
+            #t
+            (error "project load failed")))))
 
 (define (engine-start)
-  (engine-launch-project (engine-startup-project)))
+  (if (engine-interactive?)
+      (begin
+        ; Keep the interactive host alive after a failed startup so the error
+        ; screen is visible and F1 can open the launcher/commands instead of
+        ; leaving a black window or exiting silently.
+        (engine-launch-project (engine-startup-project))
+        #t)
+      (engine-launch-project (engine-startup-project))))
 
 (define (engine-reload-project)
   (engine-launch-project (engine-startup-project)))

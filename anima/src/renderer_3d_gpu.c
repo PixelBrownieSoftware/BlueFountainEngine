@@ -93,6 +93,10 @@ typedef ptrdiff_t GLintptr;
 #define GL_VERTEX_SHADER 0x8B31
 #define GL_ACTIVE_UNIFORMS 0x8B86
 #define GL_ACTIVE_UNIFORM_MAX_LENGTH 0x8B87
+#define GL_EXTENSIONS 0x1F03
+#define GL_ANY_SAMPLES_PASSED_CONSERVATIVE 0x8D6A
+#define GL_QUERY_RESULT 0x8866
+#define GL_QUERY_RESULT_AVAILABLE 0x8867
 
 typedef const unsigned char *(*PFN_glGetString)(GLenum);
 typedef void (*PFN_glGetIntegerv)(GLenum, GLint *);
@@ -155,6 +159,7 @@ typedef void (*PFN_glGenBuffers)(GLsizei, GLuint *);
 typedef void (*PFN_glDeleteBuffers)(GLsizei, const GLuint *);
 typedef void (*PFN_glBindBuffer)(GLenum, GLuint);
 typedef void (*PFN_glBufferData)(GLenum, GLsizeiptr, const void *, GLenum);
+typedef void (*PFN_glBufferSubData)(GLenum, GLintptr, GLsizeiptr, const void *);
 typedef void (*PFN_glGenVertexArrays)(GLsizei, GLuint *);
 typedef void (*PFN_glDeleteVertexArrays)(GLsizei, const GLuint *);
 typedef void (*PFN_glBindVertexArray)(GLuint);
@@ -165,6 +170,12 @@ typedef void (*PFN_glDrawArrays)(GLenum, GLint, GLsizei);
 typedef void (*PFN_glVertexAttribDivisor)(GLuint, GLuint);
 typedef void (*PFN_glDrawElementsInstanced)(GLenum, GLsizei, GLenum, const void *, GLsizei);
 typedef void (*PFN_glDrawBuffers)(GLsizei, const GLenum *);
+typedef void (*PFN_glColorMask)(GLboolean, GLboolean, GLboolean, GLboolean);
+typedef void (*PFN_glGenQueries)(GLsizei, GLuint *);
+typedef void (*PFN_glDeleteQueries)(GLsizei, const GLuint *);
+typedef void (*PFN_glBeginQuery)(GLenum, GLuint);
+typedef void (*PFN_glEndQuery)(GLenum);
+typedef void (*PFN_glGetQueryObjectuiv)(GLuint, GLenum, GLuint *);
 
 static struct {
     bool ready;
@@ -230,6 +241,7 @@ static struct {
     PFN_glDeleteBuffers DeleteBuffers;
     PFN_glBindBuffer BindBuffer;
     PFN_glBufferData BufferData;
+    PFN_glBufferSubData BufferSubData;
     PFN_glGenVertexArrays GenVertexArrays;
     PFN_glDeleteVertexArrays DeleteVertexArrays;
     PFN_glBindVertexArray BindVertexArray;
@@ -240,21 +252,45 @@ static struct {
     PFN_glVertexAttribDivisor VertexAttribDivisor;
     PFN_glDrawElementsInstanced DrawElementsInstanced;
     PFN_glDrawBuffers DrawBuffers;
+    PFN_glColorMask ColorMask;
+    PFN_glGenQueries GenQueries;
+    PFN_glDeleteQueries DeleteQueries;
+    PFN_glBeginQuery BeginQuery;
+    PFN_glEndQuery EndQuery;
+    PFN_glGetQueryObjectuiv GetQueryObjectuiv;
 
     R3DUniformLocs u;
     R3DUniformLocs *cur_u;
     GLuint cur_program;
+    GLuint cached_program;
+    bool cached_program_valid;
+    int cached_active_texture;
+    GLuint cached_tex[3];
+    int cached_cull;
+    int ucache_instanced, ucache_skinned, ucache_has_texture;
+    int ucache_unlit, ucache_triplanar, ucache_shader_mode;
+    float ucache_invert, ucache_scroll_u, ucache_scroll_v;
+    float ucache_color[4];
+    float ucache_light_dir[3], ucache_light_color[3], ucache_ambient[3];
+    const R3DSkin *joint_owner_skin;
+    unsigned long long frame_serial;
     GLuint sky_program;
     GLuint sky_vao;
     GLint su_right, su_up, su_forward, su_tan, su_aspect;
     GLint su_top, su_horizon, su_ground_horizon, su_ground_bottom;
     GLint su_curve, su_ground_curve, su_energy;
     GLuint shadow_program;
+    GLuint default_instance_vbo;
     GLuint shadow_fbo;
     GLuint shadow_tex;
     GLint sh_light_vp;
     Mat4 shadow_vp;
     int shadow_size;
+    bool occlusion_supported;
+    GLuint query_vao;
+    GLuint query_vbo;
+    GLuint query_ibo;
+    GLuint query_instance_vbo;
 } g;
 
 typedef struct {
@@ -343,6 +379,7 @@ static bool load_procs(void) {
     LOAD_PROC(DeleteBuffers, glDeleteBuffers);
     LOAD_PROC(BindBuffer, glBindBuffer);
     LOAD_PROC(BufferData, glBufferData);
+    LOAD_PROC(BufferSubData, glBufferSubData);
     LOAD_PROC(GenVertexArrays, glGenVertexArrays);
     LOAD_PROC(DeleteVertexArrays, glDeleteVertexArrays);
     LOAD_PROC(BindVertexArray, glBindVertexArray);
@@ -353,7 +390,124 @@ static bool load_procs(void) {
     LOAD_PROC(VertexAttribDivisor, glVertexAttribDivisor);
     LOAD_PROC(DrawElementsInstanced, glDrawElementsInstanced);
     LOAD_PROC(DrawBuffers, glDrawBuffers);
+    LOAD_PROC(ColorMask, glColorMask);
     return true;
+}
+
+static bool load_occlusion_procs(void) {
+    g.GenQueries = (PFN_glGenQueries)SDL_GL_GetProcAddress("glGenQueries");
+    g.DeleteQueries = (PFN_glDeleteQueries)SDL_GL_GetProcAddress("glDeleteQueries");
+    g.BeginQuery = (PFN_glBeginQuery)SDL_GL_GetProcAddress("glBeginQuery");
+    g.EndQuery = (PFN_glEndQuery)SDL_GL_GetProcAddress("glEndQuery");
+    g.GetQueryObjectuiv = (PFN_glGetQueryObjectuiv)SDL_GL_GetProcAddress("glGetQueryObjectuiv");
+    return g.GenQueries && g.DeleteQueries && g.BeginQuery && g.EndQuery &&
+           g.GetQueryObjectuiv;
+}
+
+static void gpu_reset_uniform_cache(void) {
+    const float invalid = -1.0e30f;
+    g.ucache_instanced = -1;
+    g.ucache_skinned = -1;
+    g.ucache_has_texture = -1;
+    g.ucache_unlit = -1;
+    g.ucache_triplanar = -1;
+    g.ucache_shader_mode = -1;
+    g.ucache_invert = invalid;
+    g.ucache_scroll_u = invalid;
+    g.ucache_scroll_v = invalid;
+    for (int i = 0; i < 4; i++) g.ucache_color[i] = invalid;
+    for (int i = 0; i < 3; i++) {
+        g.ucache_light_dir[i] = invalid;
+        g.ucache_light_color[i] = invalid;
+        g.ucache_ambient[i] = invalid;
+    }
+}
+
+static void gpu_cache_invalidate(void) {
+    g.cached_program_valid = false;
+    g.cached_program = 0;
+    g.cached_active_texture = -1;
+    for (int i = 0; i < 3; i++) g.cached_tex[i] = 0xFFFFFFFFu;
+    g.cached_cull = -1;
+    g.joint_owner_skin = NULL;
+    gpu_reset_uniform_cache();
+}
+
+static void gpu_use_program(GLuint program) {
+    if (!g.cached_program_valid || g.cached_program != program) {
+        g.UseProgram(program);
+        g.cached_program_valid = true;
+        g.cached_program = program;
+        gpu_reset_uniform_cache();
+    }
+}
+
+static void gpu_active_texture(GLenum unit) {
+    int value = (int)unit;
+    if (g.cached_active_texture != value) {
+        g.ActiveTexture(unit);
+        g.cached_active_texture = value;
+    }
+}
+
+static void gpu_bind_texture(GLenum unit, GLuint tex) {
+    int index = (int)(unit - GL_TEXTURE0);
+    gpu_active_texture(unit);
+    if (index >= 0 && index < 3) {
+        if (g.cached_tex[index] != tex) {
+            g.BindTexture(GL_TEXTURE_2D, tex);
+            g.cached_tex[index] = tex;
+        }
+    } else {
+        g.BindTexture(GL_TEXTURE_2D, tex);
+    }
+}
+
+static void gpu_set_cull(int enabled) {
+    if (g.cached_cull == enabled) return;
+    if (enabled) g.Enable(GL_CULL_FACE);
+    else g.Disable(GL_CULL_FACE);
+    g.cached_cull = enabled;
+}
+
+static void gpu_uniform1i_cached(int *cache, int loc, int value) {
+    if (*cache == value) return;
+    g.Uniform1i(loc, value);
+    *cache = value;
+}
+
+static void gpu_uniform1f_cached(float *cache, int loc, float value) {
+    if (*cache == value) return;
+    g.Uniform1f(loc, value);
+    *cache = value;
+}
+
+static void gpu_uniform2f_cached(float *cache_a, float *cache_b, int loc,
+                                 float a, float b) {
+    if (*cache_a == a && *cache_b == b) return;
+    g.Uniform2f(loc, a, b);
+    *cache_a = a;
+    *cache_b = b;
+}
+
+static void gpu_uniform3f_cached(float cache[3], int loc, const float value[3]) {
+    if (cache[0] == value[0] && cache[1] == value[1] && cache[2] == value[2])
+        return;
+    g.Uniform3f(loc, value[0], value[1], value[2]);
+    cache[0] = value[0];
+    cache[1] = value[1];
+    cache[2] = value[2];
+}
+
+static void gpu_uniform4f_cached(float cache[4], int loc,
+                                 float a, float b, float c, float d) {
+    if (cache[0] == a && cache[1] == b && cache[2] == c && cache[3] == d)
+        return;
+    g.Uniform4f(loc, a, b, c, d);
+    cache[0] = a;
+    cache[1] = b;
+    cache[2] = c;
+    cache[3] = d;
 }
 
 static void gpu_save(GpuSaved *s) {
@@ -405,6 +559,7 @@ static void gpu_restore(const GpuSaved *s) {
     if (s->depth_test) g.Enable(GL_DEPTH_TEST); else g.Disable(GL_DEPTH_TEST);
     if (s->cull_face) g.Enable(GL_CULL_FACE); else g.Disable(GL_CULL_FACE);
     if (s->scissor) g.Enable(GL_SCISSOR_TEST); else g.Disable(GL_SCISSOR_TEST);
+    gpu_cache_invalidate();
 }
 
 static GLuint compile_shader(GLenum type, const char *source) {
@@ -585,6 +740,7 @@ bool r3d_gpu_compile_shader(R3DShader *shader) {
         }
     }
     for (int i = 0; i < old_count; i++) free(old_names[i]);
+    shader->frame_serial = 0;
     return true;
 }
 
@@ -776,6 +932,7 @@ bool r3d_gpu_init(Renderer3D *r) {
     if (!get_string) return false;
     const char *version = (const char *)get_string(GL_VERSION);
     if (!version || !strstr(version, "OpenGL ES 3")) return false;
+    const char *extensions = (const char *)get_string(GL_EXTENSIONS);
     if (!load_procs()) return false;
     g.cur_u = &g.u;
     g.cur_program = 0;
@@ -786,24 +943,123 @@ bool r3d_gpu_init(Renderer3D *r) {
     GpuSaved saved;
     gpu_save(&saved);
     ensure_joint_texture(r);
+    if (!g.default_instance_vbo) {
+        static const float initial_instance[20] = {
+            1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1, 1,1,1,1
+        };
+        g.GenBuffers(1, &g.default_instance_vbo);
+        g.BindBuffer(GL_ARRAY_BUFFER, g.default_instance_vbo);
+        g.BufferData(GL_ARRAY_BUFFER, sizeof(initial_instance),
+                     initial_instance, GL_STATIC_DRAW);
+    }
+    g.occlusion_supported = false;
+    if (extensions &&
+        (strstr(extensions, "GL_EXT_occlusion_query_boolean") ||
+         strstr(extensions, "GL_ARB_occlusion_query2")) &&
+        load_occlusion_procs()) {
+        static const float cube_vertices[8 * 3] = {
+            -1, -1, -1,  1, -1, -1,  1, 1, -1,  -1, 1, -1,
+            -1, -1,  1,  1, -1,  1,  1, 1,  1,  -1, 1,  1
+        };
+        static const uint32_t cube_indices[36] = {
+            0,1,2, 0,2,3, 4,6,5, 4,7,6,
+            0,4,5, 0,5,1, 3,2,6, 3,6,7,
+            0,3,7, 0,7,4, 1,5,6, 1,6,2
+        };
+        GLuint prev_vao = 0, prev_array = 0, prev_element = 0;
+        g.GetIntegerv(GL_VERTEX_ARRAY_BINDING, (GLint *)&prev_vao);
+        g.GetIntegerv(GL_ARRAY_BUFFER_BINDING, (GLint *)&prev_array);
+        g.GetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, (GLint *)&prev_element);
+        g.GenVertexArrays(1, &g.query_vao);
+        g.BindVertexArray(g.query_vao);
+        g.GenBuffers(1, &g.query_vbo);
+        g.BindBuffer(GL_ARRAY_BUFFER, g.query_vbo);
+        g.BufferData(GL_ARRAY_BUFFER, sizeof(cube_vertices),
+                     cube_vertices, GL_STATIC_DRAW);
+        g.EnableVertexAttribArray(0);
+        g.VertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float),
+                              (const void *)0);
+        g.GenBuffers(1, &g.query_ibo);
+        g.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, g.query_ibo);
+        g.BufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(cube_indices),
+                     cube_indices, GL_STATIC_DRAW);
+        g.GenBuffers(1, &g.query_instance_vbo);
+        g.BindBuffer(GL_ARRAY_BUFFER, g.query_instance_vbo);
+        static const float zero_instance[16] = {0};
+        g.BufferData(GL_ARRAY_BUFFER, sizeof(zero_instance),
+                     zero_instance, GL_DYNAMIC_DRAW);
+        for (int a = 0; a < 4; a++) {
+            g.EnableVertexAttribArray((GLuint)(5 + a));
+            g.VertexAttribPointer((GLuint)(5 + a), 4, GL_FLOAT, GL_FALSE,
+                                  16 * sizeof(float),
+                                  (const void *)((size_t)a * 4 * sizeof(float)));
+            g.VertexAttribDivisor((GLuint)(5 + a), 1);
+        }
+        g.BindVertexArray(prev_vao);
+        g.BindBuffer(GL_ARRAY_BUFFER, prev_array);
+        g.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, prev_element);
+        g.occlusion_supported = true;
+    }
     g.GenVertexArrays(1, &g.sky_vao);
     gpu_restore(&saved);
+    r->gpu_occlusion_supported = g.occlusion_supported;
+    r->gpu_fbo_count = 0;
+    r->gpu_fbo_active = -1;
+    r->gpu_fbo_serial = 0;
+    g.frame_serial = 0;
+    gpu_cache_invalidate();
     r->gpu_program = 0; /* program is kept in global g.program */
     return true;
 }
 
-static void destroy_fbo(Renderer3D *r) {
-    if (r->gpu_fbo) { g.DeleteFramebuffers(1, &r->gpu_fbo); r->gpu_fbo = 0; }
-    if (r->gpu_color_tex) { g.DeleteTextures(1, &r->gpu_color_tex); r->gpu_color_tex = 0; }
-    if (r->gpu_depth_rb) { g.DeleteRenderbuffers(1, &r->gpu_depth_rb); r->gpu_depth_rb = 0; }
-    r->gpu_width = r->gpu_height = 0;
+static void destroy_fbo_entry(R3DFboEntry *entry) {
+    if (!entry) return;
+    if (entry->fbo) { g.DeleteFramebuffers(1, &entry->fbo); entry->fbo = 0; }
+    if (entry->color_tex) { g.DeleteTextures(1, &entry->color_tex); entry->color_tex = 0; }
+    if (entry->depth_rb) { g.DeleteRenderbuffers(1, &entry->depth_rb); entry->depth_rb = 0; }
+    entry->width = entry->height = 0;
+    entry->last_used = 0;
+}
+
+static void destroy_all_fbos(Renderer3D *r) {
+    if (!r) return;
+    for (int i = 0; i < r->gpu_fbo_count; i++)
+        destroy_fbo_entry(&r->gpu_fbos[i]);
+    r->gpu_fbo_count = 0;
+    r->gpu_fbo_active = -1;
+}
+
+static R3DFboEntry *active_fbo(Renderer3D *r) {
+    if (!r || r->gpu_fbo_active < 0 || r->gpu_fbo_active >= r->gpu_fbo_count)
+        return NULL;
+    return &r->gpu_fbos[r->gpu_fbo_active];
 }
 
 void r3d_gpu_shutdown(Renderer3D *r) {
     if (!r || !g.ready) return;
     GpuSaved saved;
     gpu_save(&saved);
-    destroy_fbo(r);
+    destroy_all_fbos(r);
+    if (r->gpu_frame_instance_vbo) {
+        g.DeleteBuffers(1, &r->gpu_frame_instance_vbo);
+        r->gpu_frame_instance_vbo = 0;
+        r->gpu_frame_instance_capacity = 0;
+    }
+    if (r->gpu_shadow_instance_vbo) {
+        g.DeleteBuffers(1, &r->gpu_shadow_instance_vbo);
+        r->gpu_shadow_instance_vbo = 0;
+        r->gpu_shadow_instance_capacity = 0;
+    }
+    if (g.default_instance_vbo) {
+        g.DeleteBuffers(1, &g.default_instance_vbo);
+        g.default_instance_vbo = 0;
+    }
+    if (g.query_vao) { g.DeleteVertexArrays(1, &g.query_vao); g.query_vao = 0; }
+    if (g.query_vbo) { g.DeleteBuffers(1, &g.query_vbo); g.query_vbo = 0; }
+    if (g.query_ibo) { g.DeleteBuffers(1, &g.query_ibo); g.query_ibo = 0; }
+    if (g.query_instance_vbo) { g.DeleteBuffers(1, &g.query_instance_vbo); g.query_instance_vbo = 0; }
+    g.occlusion_supported = false;
+    r->gpu_occlusion_supported = false;
     if (r->gpu_joint_tex) { g.DeleteTextures(1, &r->gpu_joint_tex); r->gpu_joint_tex = 0; }
     if (g.sky_vao) { g.DeleteVertexArrays(1, &g.sky_vao); g.sky_vao = 0; }
     if (g.sky_program) { g.DeleteProgram(g.sky_program); g.sky_program = 0; }
@@ -825,11 +1081,46 @@ void r3d_gpu_shutdown(Renderer3D *r) {
     g.ready = false;
 }
 
-static bool ensure_fbo(Renderer3D *r) {
-    int w = r->width > 0 ? r->width : 1280;
-    int h = r->height > 0 ? r->height : 720;
-    if (r->gpu_fbo && r->gpu_width == w && r->gpu_height == h) return true;
-    destroy_fbo(r);
+bool r3d_gpu_upload_instances(Renderer3D *r, unsigned int *vbo, int *capacity,
+                              const float *data, int float_count) {
+    (void)r;
+    if (!vbo || !capacity || !g.ready || !data || float_count <= 0) return false;
+    if (*vbo == 0) {
+        g.GenBuffers(1, vbo);
+        if (*vbo == 0) return false;
+    }
+    g.BindBuffer(GL_ARRAY_BUFFER, *vbo);
+    if (float_count > *capacity) {
+        int next = *capacity > 0 ? *capacity : 512;
+        while (next < float_count) next *= 2;
+        g.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)next * sizeof(float)),
+                     NULL, GL_DYNAMIC_DRAW);
+        *capacity = next;
+    }
+    g.BufferSubData(GL_ARRAY_BUFFER, (GLintptr)0,
+                    (GLsizeiptr)((size_t)float_count * sizeof(float)), data);
+    return true;
+}
+
+void r3d_gpu_delete_buffer(unsigned int buffer) {
+    if (!g.ready || !buffer) return;
+    GpuSaved saved;
+    gpu_save(&saved);
+    GLuint b = (GLuint)buffer;
+    g.DeleteBuffers(1, &b);
+    gpu_restore(&saved);
+}
+
+void r3d_gpu_delete_query(unsigned int query) {
+    if (!g.ready || !query || !g.occlusion_supported || !g.DeleteQueries)
+        return;
+    GLuint q = (GLuint)query;
+    g.DeleteQueries(1, &q);
+}
+
+static bool create_fbo_entry(R3DFboEntry *entry, int w, int h) {
+    if (!entry) return false;
+    memset(entry, 0, sizeof(*entry));
     GLuint fbo = 0, color = 0, depth = 0;
     g.GenFramebuffers(1, &fbo);
     g.GenTextures(1, &color);
@@ -853,11 +1144,42 @@ static bool ensure_fbo(Renderer3D *r) {
         g.DeleteRenderbuffers(1, &depth);
         return false;
     }
-    r->gpu_fbo = fbo;
-    r->gpu_color_tex = color;
-    r->gpu_depth_rb = depth;
-    r->gpu_width = w;
-    r->gpu_height = h;
+    entry->fbo = fbo;
+    entry->color_tex = color;
+    entry->depth_rb = depth;
+    entry->width = w;
+    entry->height = h;
+    return true;
+}
+
+static bool ensure_fbo(Renderer3D *r) {
+    int w = r->width > 0 ? r->width : 1280;
+    int h = r->height > 0 ? r->height : 720;
+    r->gpu_fbo_serial++;
+    for (int i = 0; i < r->gpu_fbo_count; i++) {
+        R3DFboEntry *entry = &r->gpu_fbos[i];
+        if (entry->fbo && entry->width == w && entry->height == h) {
+            entry->last_used = r->gpu_fbo_serial;
+            r->gpu_fbo_active = i;
+            return true;
+        }
+    }
+    int slot = -1;
+    if (r->gpu_fbo_count < R3D_MAX_FBO_CACHE) {
+        slot = r->gpu_fbo_count;
+        if (!create_fbo_entry(&r->gpu_fbos[slot], w, h)) return false;
+        r->gpu_fbo_count++;
+    } else {
+        slot = 0;
+        for (int i = 1; i < r->gpu_fbo_count; i++) {
+            if (r->gpu_fbos[i].last_used < r->gpu_fbos[slot].last_used)
+                slot = i;
+        }
+        destroy_fbo_entry(&r->gpu_fbos[slot]);
+        if (!create_fbo_entry(&r->gpu_fbos[slot], w, h)) return false;
+    }
+    r->gpu_fbos[slot].last_used = r->gpu_fbo_serial;
+    r->gpu_fbo_active = slot;
     return true;
 }
 
@@ -906,11 +1228,10 @@ bool r3d_gpu_upload_primitive(Renderer3D *r, R3DPrimitive *p) {
         v[14] = p->weights ? p->weights[i*4+2] : 0;
         v[15] = p->weights ? p->weights[i*4+3] : 0;
     }
-    GLuint vao = 0, vbo = 0, ibo = 0, inst_vbo = 0;
+    GLuint vao = 0, vbo = 0, ibo = 0;
     g.GenVertexArrays(1, &vao);
     g.GenBuffers(1, &vbo);
     g.GenBuffers(1, &ibo);
-    g.GenBuffers(1, &inst_vbo);
     g.BindVertexArray(vao);
     g.BindBuffer(GL_ARRAY_BUFFER, vbo);
     g.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(vcount * 16 * sizeof(float)), data, GL_STATIC_DRAW);
@@ -929,12 +1250,10 @@ bool r3d_gpu_upload_primitive(Renderer3D *r, R3DPrimitive *p) {
     g.VertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, stride, (const void *)(8 * sizeof(float)));
     g.EnableVertexAttribArray(4);
     g.VertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, stride, (const void *)(12 * sizeof(float)));
-    static const float initial_instance[20] = {
-        1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1, 1,1,1,1
-    };
-    g.BindBuffer(GL_ARRAY_BUFFER, inst_vbo);
-    g.BufferData(GL_ARRAY_BUFFER, sizeof(initial_instance),
-                 initial_instance, GL_DYNAMIC_DRAW);
+    /* Instanced attributes point at a shared frame/static instance stream.
+     * The default buffer keeps non-instanced draws valid until a command
+     * rebinds the attribute pointers for its slice. */
+    g.BindBuffer(GL_ARRAY_BUFFER, g.default_instance_vbo);
     for (int a = 0; a < 4; a++) {
         g.EnableVertexAttribArray((GLuint)(5 + a));
         g.VertexAttribPointer((GLuint)(5 + a), 4, GL_FLOAT, GL_FALSE,
@@ -949,8 +1268,6 @@ bool r3d_gpu_upload_primitive(Renderer3D *r, R3DPrimitive *p) {
     p->gl_vao = vao;
     p->gl_vbo = vbo;
     p->gl_ibo = ibo;
-    p->gl_instance_vbo = inst_vbo;
-    p->gl_instance_capacity = 1;
     gpu_restore(&saved);
     return true;
 }
@@ -962,11 +1279,8 @@ void r3d_gpu_free_primitive(Renderer3D *r, R3DPrimitive *p) {
     if (p->gl_vao) g.DeleteVertexArrays(1, &p->gl_vao);
     if (p->gl_vbo) g.DeleteBuffers(1, &p->gl_vbo);
     if (p->gl_ibo) g.DeleteBuffers(1, &p->gl_ibo);
-    if (p->gl_instance_vbo) g.DeleteBuffers(1, &p->gl_instance_vbo);
     if (p->gl_texture) g.DeleteTextures(1, &p->gl_texture);
     p->gl_vao = p->gl_vbo = p->gl_ibo = p->gl_texture = 0;
-    p->gl_instance_vbo = 0;
-    p->gl_instance_capacity = 0;
     (void)r;
     gpu_restore(&saved);
 }
@@ -1011,13 +1325,69 @@ static void set_fog_uniforms(const Renderer3D *r) {
     g.Uniform1i(g.cur_u->fog_enabled, r->fog_enabled ? 1 : 0);
 }
 
+static void poll_occlusion_queries(Renderer3D *r) {
+    if (!r || !g.ready || !r->gpu_occlusion_supported ||
+        !g.GetQueryObjectuiv)
+        return;
+    for (int ci = 0; ci < r->batch_cache_count; ci++) {
+        R3DBatchCache *cache = &r->batch_caches[ci];
+        if (!cache->active || cache->chunk_count <= 0) continue;
+        for (int k = 0; k < cache->chunk_count; k++) {
+            R3DBatchChunk *chunk = &cache->chunks[k];
+            if (!chunk->gl_query || !chunk->query_pending) continue;
+            GLuint available = 0;
+            g.GetQueryObjectuiv(chunk->gl_query, GL_QUERY_RESULT_AVAILABLE,
+                                &available);
+            if (!available) continue;
+            GLuint samples = 0;
+            g.GetQueryObjectuiv(chunk->gl_query, GL_QUERY_RESULT, &samples);
+            chunk->occluded = (samples == 0);
+            chunk->result_frame = chunk->query_frame;
+            chunk->query_pending = false;
+        }
+    }
+}
+
 void r3d_gpu_begin(Renderer3D *r) {
     if (!r || !g.ready) return;
+    if (r->gpu_occlusion_supported)
+        poll_occlusion_queries(r);
+    g.frame_serial++;
+    if (r->gpu_occlusion_supported) {
+        if (!r->occlusion_culling || r->occlusion_query_cap <= 0) {
+            for (int ci = 0; ci < r->batch_cache_count; ci++) {
+                R3DBatchCache *cache = &r->batch_caches[ci];
+                if (!cache->active || cache->chunk_count <= 0) continue;
+                for (int k = 0; k < cache->chunk_count; k++)
+                    cache->chunks[k].occluded = false;
+            }
+        } else {
+            for (int ci = 0; ci < r->batch_cache_count; ci++) {
+                R3DBatchCache *cache = &r->batch_caches[ci];
+                if (!cache->active || cache->chunk_count <= 0) continue;
+                for (int k = 0; k < cache->chunk_count; k++) {
+                    R3DBatchChunk *chunk = &cache->chunks[k];
+                    if (chunk->occluded &&
+                        chunk->result_frame < (int)g.frame_serial - 1)
+                        chunk->occluded = false;
+                }
+            }
+        }
+    }
     renderer_2d_flush(r->target);
     gpu_save(&g_saved);
-    if (!ensure_fbo(r)) return;
-    g.BindFramebuffer(GL_FRAMEBUFFER, r->gpu_fbo);
-    g.Viewport(0, 0, r->width, r->height);
+    gpu_cache_invalidate();
+    if (!ensure_fbo(r)) {
+        gpu_restore(&g_saved);
+        return;
+    }
+    R3DFboEntry *fbo = active_fbo(r);
+    if (!fbo) {
+        gpu_restore(&g_saved);
+        return;
+    }
+    g.BindFramebuffer(GL_FRAMEBUFFER, fbo->fbo);
+    g.Viewport(0, 0, fbo->width, fbo->height);
     g.Disable(GL_SCISSOR_TEST);
     g.Disable(GL_CULL_FACE);
     g.Enable(GL_DEPTH_TEST);
@@ -1028,9 +1398,13 @@ void r3d_gpu_begin(Renderer3D *r) {
     g.ClearColor(r->clear_color[0], r->clear_color[1], r->clear_color[2], r->clear_color[3]);
     g.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     r3d_gpu_draw_sky(r);
+    gpu_cache_invalidate();
+    g.cached_cull = 0;
+    g.CullFace(GL_BACK);
+    g.FrontFace(GL_CCW);
     g.cur_u = &g.u;
     g.cur_program = g.program;
-    g.UseProgram(g.program);
+    gpu_use_program(g.program);
     Mat4 vp = mat4_mul(r->proj, r->view);
     g.UniformMatrix4fv(g.cur_u->viewproj, 1, GL_FALSE, vp.m);
     g.Uniform1i(g.cur_u->texture, 0);
@@ -1051,9 +1425,9 @@ void r3d_gpu_begin(Renderer3D *r) {
 
 static void upload_skin_texture(Renderer3D *r, const R3DSkin *skin) {
     if (!skin || skin->joint_count <= 0) return;
+    if (g.joint_owner_skin == skin) return;
     int count = skin->joint_count;
-    g.ActiveTexture(GL_TEXTURE1);
-    g.BindTexture(GL_TEXTURE_2D, r->gpu_joint_tex);
+    gpu_bind_texture(GL_TEXTURE1, r->gpu_joint_tex);
     if (count > r->gpu_joint_capacity) {
         g.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 4, count, 0, GL_RGBA, GL_FLOAT, NULL);
         g.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -1062,8 +1436,15 @@ static void upload_skin_texture(Renderer3D *r, const R3DSkin *skin) {
         g.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         r->gpu_joint_capacity = count;
     }
-    float *buf = malloc((size_t)count * 16 * sizeof(float));
-    if (!buf) return;
+    int needed = count * 16;
+    if (needed > r->gpu_skin_scratch_capacity) {
+        float *grown = realloc(r->gpu_skin_scratch,
+                               (size_t)needed * sizeof(float));
+        if (!grown) return;
+        r->gpu_skin_scratch = grown;
+        r->gpu_skin_scratch_capacity = needed;
+    }
+    float *buf = r->gpu_skin_scratch;
     for (int j = 0; j < count; j++) {
         for (int c = 0; c < 4; c++) {
             for (int row = 0; row < 4; row++) {
@@ -1074,7 +1455,7 @@ static void upload_skin_texture(Renderer3D *r, const R3DSkin *skin) {
     }
     g.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
     g.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, count, GL_RGBA, GL_FLOAT, buf);
-    free(buf);
+    g.joint_owner_skin = skin;
 }
 
 static void set_standard_frame_uniforms(Renderer3D *r, const R3DShader *sh) {
@@ -1126,16 +1507,21 @@ void r3d_gpu_draw_model(Renderer3D *r, const R3DModel *model, const Mat4 *model_
         custom = &r->shaders[r->custom_shader_id - 1];
     if (custom) { g.cur_u = &custom->loc; g.cur_program = custom->gpu_program; }
     else { g.cur_u = &g.u; g.cur_program = g.program; }
-    g.UseProgram(g.cur_program);
-    if (custom) { set_standard_frame_uniforms(r, custom); apply_custom_uniforms(custom); }
+    gpu_use_program(g.cur_program);
+    if (custom && custom->frame_serial != g.frame_serial) {
+        set_standard_frame_uniforms(r, custom);
+        apply_custom_uniforms(custom);
+        custom->frame_serial = g.frame_serial;
+    }
     g.UniformMatrix4fv(g.cur_u->model, 1, GL_FALSE, model_m->m);
-    g.Uniform1i(g.cur_u->instanced, 0);
-    g.Uniform1i(g.cur_u->shader_mode, (int)r->shader_mode);
-    g.Uniform1f(g.cur_u->invert, r->shader_invert);
-    g.Uniform2f(g.cur_u->uv_scroll, r->shader_scroll_u, r->shader_scroll_v);
-    g.Uniform3f(g.cur_u->light_dir, r->light_dir[0], r->light_dir[1], r->light_dir[2]);
-    g.Uniform3f(g.cur_u->light_color, r->light_color[0], r->light_color[1], r->light_color[2]);
-    g.Uniform3f(g.cur_u->ambient, r->ambient[0], r->ambient[1], r->ambient[2]);
+    gpu_uniform1i_cached(&g.ucache_instanced, g.cur_u->instanced, 0);
+    gpu_uniform1i_cached(&g.ucache_shader_mode, g.cur_u->shader_mode, (int)r->shader_mode);
+    gpu_uniform1f_cached(&g.ucache_invert, g.cur_u->invert, r->shader_invert);
+    gpu_uniform2f_cached(&g.ucache_scroll_u, &g.ucache_scroll_v,
+                         g.cur_u->uv_scroll, r->shader_scroll_u, r->shader_scroll_v);
+    gpu_uniform3f_cached(g.ucache_light_dir, g.cur_u->light_dir, r->light_dir);
+    gpu_uniform3f_cached(g.ucache_light_color, g.cur_u->light_color, r->light_color);
+    gpu_uniform3f_cached(g.ucache_ambient, g.cur_u->ambient, r->ambient);
     for (int pi = 0; pi < model->prim_count; pi++) {
         const R3DPrimitive *prim = &model->prims[pi];
         if (!prim->gl_vao) continue;
@@ -1143,40 +1529,41 @@ void r3d_gpu_draw_model(Renderer3D *r, const R3DModel *model, const Mat4 *model_
                       prim->joints && prim->weights &&
                       model->skins[prim->skin_index].joint_count > 0;
         if (skinned) upload_skin_texture(r, &model->skins[prim->skin_index]);
-        g.ActiveTexture(GL_TEXTURE1);
-        g.BindTexture(GL_TEXTURE_2D, r->gpu_joint_tex);
-        g.ActiveTexture(GL_TEXTURE0);
         if (prim->gl_texture) {
-            g.BindTexture(GL_TEXTURE_2D, prim->gl_texture);
-            g.Uniform1i(g.cur_u->has_texture, 1);
+            gpu_bind_texture(GL_TEXTURE0, prim->gl_texture);
+            gpu_uniform1i_cached(&g.ucache_has_texture, g.cur_u->has_texture, 1);
         } else {
-            g.BindTexture(GL_TEXTURE_2D, 0);
-            g.Uniform1i(g.cur_u->has_texture, 0);
+            gpu_bind_texture(GL_TEXTURE0, 0);
+            gpu_uniform1i_cached(&g.ucache_has_texture, g.cur_u->has_texture, 0);
         }
-        g.Uniform1i(g.cur_u->skinned, skinned ? 1 : 0);
-        g.Uniform4f(g.cur_u->color,
-                    prim->color[0] * tint[0], prim->color[1] * tint[1],
-                    prim->color[2] * tint[2], prim->color[3] * tint[3]);
-        g.Uniform1i(g.cur_u->unlit, prim->unlit);
-        g.Uniform1i(g.cur_u->triplanar, prim->triplanar);
-        if (!prim->double_sided) {
-            g.Enable(GL_CULL_FACE);
-            g.CullFace(GL_BACK);
-            g.FrontFace(GL_CCW);
-        } else {
-            g.Disable(GL_CULL_FACE);
-        }
+        gpu_uniform1i_cached(&g.ucache_skinned, g.cur_u->skinned, skinned ? 1 : 0);
+        gpu_uniform4f_cached(g.ucache_color, g.cur_u->color,
+                             prim->color[0] * tint[0], prim->color[1] * tint[1],
+                             prim->color[2] * tint[2], prim->color[3] * tint[3]);
+        gpu_uniform1i_cached(&g.ucache_unlit, g.cur_u->unlit, prim->unlit);
+        gpu_uniform1i_cached(&g.ucache_triplanar, g.cur_u->triplanar, prim->triplanar);
+        gpu_set_cull(prim->double_sided ? 0 : 1);
         g.BindVertexArray(prim->gl_vao);
         g.DrawElements(GL_TRIANGLES, (GLsizei)prim->index_count, GL_UNSIGNED_INT, (const void *)0);
     }
 }
 
+static void bind_instance_attributes(int float_offset) {
+    GLsizei stride = 20 * (GLsizei)sizeof(float);
+    for (int a = 0; a < 4; a++) {
+        g.VertexAttribPointer((GLuint)(5 + a), 4, GL_FLOAT, GL_FALSE, stride,
+            (const void *)(uintptr_t)((size_t)(float_offset + a * 4) * sizeof(float)));
+    }
+    g.VertexAttribPointer(9, 4, GL_FLOAT, GL_FALSE, stride,
+        (const void *)(uintptr_t)((size_t)(float_offset + 16) * sizeof(float)));
+}
+
 void r3d_gpu_draw_model_instanced(Renderer3D *r, const R3DModel *model,
-                                  const float *instance_data, int count,
-                                  unsigned int gl_texture_override,
+                                  unsigned int instance_vbo, int instance_offset,
+                                  int count, unsigned int gl_texture_override,
                                   int force_triplanar) {
     if (!r || !model || !g.ready || !r->gpu_active ||
-        !instance_data || count <= 0)
+        !instance_vbo || count <= 0)
         return;
     R3DShader *custom = NULL;
     if (r->custom_shader_id > 0 && r->custom_shader_id <= r->shader_count &&
@@ -1184,49 +1571,42 @@ void r3d_gpu_draw_model_instanced(Renderer3D *r, const R3DModel *model,
         custom = &r->shaders[r->custom_shader_id - 1];
     if (custom) { g.cur_u = &custom->loc; g.cur_program = custom->gpu_program; }
     else { g.cur_u = &g.u; g.cur_program = g.program; }
-    g.UseProgram(g.cur_program);
-    if (custom) { set_standard_frame_uniforms(r, custom); apply_custom_uniforms(custom); }
-    g.Uniform1i(g.cur_u->instanced, 1);
-    g.Uniform1i(g.cur_u->shader_mode, (int)r->shader_mode);
-    g.Uniform1f(g.cur_u->invert, r->shader_invert);
-    g.Uniform2f(g.cur_u->uv_scroll, r->shader_scroll_u, r->shader_scroll_v);
-    g.Uniform3f(g.cur_u->light_dir, r->light_dir[0], r->light_dir[1], r->light_dir[2]);
-    g.Uniform3f(g.cur_u->light_color, r->light_color[0], r->light_color[1], r->light_color[2]);
-    g.Uniform3f(g.cur_u->ambient, r->ambient[0], r->ambient[1], r->ambient[2]);
+    gpu_use_program(g.cur_program);
+    if (custom && custom->frame_serial != g.frame_serial) {
+        set_standard_frame_uniforms(r, custom);
+        apply_custom_uniforms(custom);
+        custom->frame_serial = g.frame_serial;
+    }
+    gpu_uniform1i_cached(&g.ucache_instanced, g.cur_u->instanced, 1);
+    gpu_uniform1i_cached(&g.ucache_shader_mode, g.cur_u->shader_mode, (int)r->shader_mode);
+    gpu_uniform1f_cached(&g.ucache_invert, g.cur_u->invert, r->shader_invert);
+    gpu_uniform2f_cached(&g.ucache_scroll_u, &g.ucache_scroll_v,
+                         g.cur_u->uv_scroll, r->shader_scroll_u, r->shader_scroll_v);
+    gpu_uniform3f_cached(g.ucache_light_dir, g.cur_u->light_dir, r->light_dir);
+    gpu_uniform3f_cached(g.ucache_light_color, g.cur_u->light_color, r->light_color);
+    gpu_uniform3f_cached(g.ucache_ambient, g.cur_u->ambient, r->ambient);
+    g.BindBuffer(GL_ARRAY_BUFFER, instance_vbo);
     for (int pi = 0; pi < model->prim_count; pi++) {
         const R3DPrimitive *prim = &model->prims[pi];
-        if (!prim->gl_vao || !prim->gl_instance_vbo) continue;
+        if (!prim->gl_vao) continue;
         int skinned = prim->skin_index >= 0 && prim->skin_index < model->skin_count &&
                       prim->joints && prim->weights &&
                       model->skins[prim->skin_index].joint_count > 0;
         if (skinned) upload_skin_texture(r, &model->skins[prim->skin_index]);
-        g.ActiveTexture(GL_TEXTURE1);
-        g.BindTexture(GL_TEXTURE_2D, r->gpu_joint_tex);
-        g.ActiveTexture(GL_TEXTURE0);
         unsigned int bound_tex = gl_texture_override ? gl_texture_override : prim->gl_texture;
-        if (bound_tex) {
-            g.BindTexture(GL_TEXTURE_2D, bound_tex);
-            g.Uniform1i(g.cur_u->has_texture, 1);
-        } else {
-            g.BindTexture(GL_TEXTURE_2D, 0);
-            g.Uniform1i(g.cur_u->has_texture, 0);
-        }
-        g.Uniform1i(g.cur_u->skinned, skinned ? 1 : 0);
-        g.Uniform4f(g.cur_u->color, prim->color[0], prim->color[1],
-                    prim->color[2], prim->color[3]);
-        g.Uniform1i(g.cur_u->unlit, prim->unlit);
-        g.Uniform1i(g.cur_u->triplanar, force_triplanar ? 1 : prim->triplanar);
-        if (!prim->double_sided) {
-            g.Enable(GL_CULL_FACE);
-            g.CullFace(GL_BACK);
-            g.FrontFace(GL_CCW);
-        } else {
-            g.Disable(GL_CULL_FACE);
-        }
+        gpu_bind_texture(GL_TEXTURE0, bound_tex);
+        gpu_uniform1i_cached(&g.ucache_has_texture, g.cur_u->has_texture,
+                             bound_tex ? 1 : 0);
+        gpu_uniform1i_cached(&g.ucache_skinned, g.cur_u->skinned, skinned ? 1 : 0);
+        gpu_uniform4f_cached(g.ucache_color, g.cur_u->color,
+                             prim->color[0], prim->color[1],
+                             prim->color[2], prim->color[3]);
+        gpu_uniform1i_cached(&g.ucache_unlit, g.cur_u->unlit, prim->unlit);
+        gpu_uniform1i_cached(&g.ucache_triplanar, g.cur_u->triplanar,
+                             force_triplanar ? 1 : prim->triplanar);
+        gpu_set_cull(prim->double_sided ? 0 : 1);
         g.BindVertexArray(prim->gl_vao);
-        g.BindBuffer(GL_ARRAY_BUFFER, prim->gl_instance_vbo);
-        g.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)count * 20 * sizeof(float)),
-                     instance_data, GL_DYNAMIC_DRAW);
+        bind_instance_attributes(instance_offset);
         g.DrawElementsInstanced(GL_TRIANGLES, (GLsizei)prim->index_count,
                                 GL_UNSIGNED_INT, (const void *)0, (GLsizei)count);
     }
@@ -1279,27 +1659,27 @@ bool r3d_gpu_shadow_begin(Renderer3D *r, const Mat4 *light_vp, int size) {
     g.Viewport(0, 0, size, size);
     g.Disable(GL_SCISSOR_TEST);
     g.Disable(GL_BLEND);
-    g.Disable(GL_CULL_FACE);
+    gpu_set_cull(0);
     g.Enable(GL_DEPTH_TEST);
     g.DepthFunc(GL_LESS);
     g.DepthMask(GL_TRUE);
     g.Clear(GL_DEPTH_BUFFER_BIT);
-    g.UseProgram(g.shadow_program);
+    gpu_use_program(g.shadow_program);
     g.UniformMatrix4fv(g.sh_light_vp, 1, GL_FALSE, light_vp->m);
     return true;
 }
 
 void r3d_gpu_shadow_draw_model(Renderer3D *r, const R3DModel *model,
-                               const float *instance_data, int count) {
-    if (!r || !model || !g.ready || !g.shadow_program || count <= 0 || !instance_data)
+                               unsigned int instance_vbo, int instance_offset,
+                               int count) {
+    if (!r || !model || !g.ready || !g.shadow_program || count <= 0 || !instance_vbo)
         return;
+    g.BindBuffer(GL_ARRAY_BUFFER, instance_vbo);
     for (int pi = 0; pi < model->prim_count; pi++) {
         const R3DPrimitive *prim = &model->prims[pi];
-        if (!prim->gl_vao || !prim->gl_instance_vbo) continue;
+        if (!prim->gl_vao) continue;
         g.BindVertexArray(prim->gl_vao);
-        g.BindBuffer(GL_ARRAY_BUFFER, prim->gl_instance_vbo);
-        g.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)count * 20 * sizeof(float)),
-                     instance_data, GL_DYNAMIC_DRAW);
+        bind_instance_attributes(instance_offset);
         g.DrawElementsInstanced(GL_TRIANGLES, (GLsizei)prim->index_count,
                                 GL_UNSIGNED_INT, (const void *)0, (GLsizei)count);
     }
@@ -1307,10 +1687,12 @@ void r3d_gpu_shadow_draw_model(Renderer3D *r, const R3DModel *model,
 
 void r3d_gpu_shadow_end(Renderer3D *r) {
     if (!r || !g.ready) return;
-    g.BindFramebuffer(GL_FRAMEBUFFER, r->gpu_fbo);
-    g.Viewport(0, 0, r->width, r->height);
+    R3DFboEntry *fbo = active_fbo(r);
+    if (!fbo) return;
+    g.BindFramebuffer(GL_FRAMEBUFFER, fbo->fbo);
+    g.Viewport(0, 0, fbo->width, fbo->height);
     g.Disable(GL_SCISSOR_TEST);
-    g.Disable(GL_CULL_FACE);
+    gpu_set_cull(0);
     g.Enable(GL_DEPTH_TEST);
     g.DepthFunc(GL_LEQUAL);
     g.DepthMask(GL_TRUE);
@@ -1318,7 +1700,7 @@ void r3d_gpu_shadow_end(Renderer3D *r) {
     g.BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     g.cur_u = &g.u;
     g.cur_program = g.program;
-    g.UseProgram(g.program);
+    gpu_use_program(g.program);
     Mat4 vp = mat4_mul(r->proj, r->view);
     g.UniformMatrix4fv(g.cur_u->viewproj, 1, GL_FALSE, vp.m);
     g.UniformMatrix4fv(g.cur_u->light_vp, 1, GL_FALSE, g.shadow_vp.m);
@@ -1329,18 +1711,100 @@ void r3d_gpu_shadow_end(Renderer3D *r) {
     g.Uniform1i(g.cur_u->texture, 0);
     g.Uniform1i(g.cur_u->joints, 1);
     g.Uniform1i(g.cur_u->shadow_map, 2);
-    g.ActiveTexture(GL_TEXTURE2);
-    g.BindTexture(GL_TEXTURE_2D, g.shadow_tex);
-    g.ActiveTexture(GL_TEXTURE0);
+    gpu_bind_texture(GL_TEXTURE2, g.shadow_tex);
     g.Uniform3f(g.cur_u->light_dir, r->light_dir[0], r->light_dir[1], r->light_dir[2]);
     g.Uniform3f(g.cur_u->light_color, r->light_color[0], r->light_color[1], r->light_color[2]);
     g.Uniform3f(g.cur_u->ambient, r->ambient[0], r->ambient[1], r->ambient[2]);
     set_fog_uniforms(r);
 }
 
+void r3d_gpu_issue_occlusion_queries(Renderer3D *r) {
+    if (!r || !g.ready || !r->gpu_active || !r->occlusion_frame_active ||
+        !r->gpu_occlusion_supported)
+        return;
+    if (!g.query_vao || !g.query_instance_vbo || !g.shadow_program ||
+        !g.GenQueries || !g.BeginQuery || !g.EndQuery)
+        return;
+    int cap = r->occlusion_query_cap;
+    if (cap <= 0) return;
+    int issued = r->occlusion_queries_issued;
+    if (issued >= cap) return;
+    int total = r->occlusion_candidate_count;
+    if (total <= 0) return;
+    gpu_use_program(g.shadow_program);
+    Mat4 vp = mat4_mul(r->proj, r->view);
+    g.UniformMatrix4fv(g.sh_light_vp, 1, GL_FALSE, vp.m);
+    g.Enable(GL_DEPTH_TEST);
+    g.DepthFunc(GL_LEQUAL);
+    g.DepthMask(GL_FALSE);
+    g.ColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    gpu_set_cull(0);
+    g.BindVertexArray(g.query_vao);
+    g.BindBuffer(GL_ARRAY_BUFFER, g.query_instance_vbo);
+    for (int pass = 0; pass < 2 && issued < cap; pass++) {
+        for (int i = 0; i < total && issued < cap; i++) {
+            R3DOcclusionCandidate *candidate = &r->occlusion_candidates[i];
+            if (candidate->cache_index < 0 ||
+                candidate->cache_index >= r->batch_cache_count)
+                continue;
+            R3DBatchCache *cache = &r->batch_caches[candidate->cache_index];
+            if (!cache->active || candidate->chunk_index < 0 ||
+                candidate->chunk_index >= cache->chunk_count)
+                continue;
+            R3DBatchChunk *chunk = &cache->chunks[candidate->chunk_index];
+            if (chunk->query_pending) continue;
+            if ((pass == 0) != (chunk->occluded != 0)) continue;
+            if (!chunk->gl_query) {
+                GLuint query = 0;
+                g.GenQueries(1, &query);
+                if (!query) continue;
+                chunk->gl_query = query;
+            }
+            Mat4 box = mat4_mul(
+                mat4_translation(chunk->center[0], chunk->center[1],
+                                 chunk->center[2]),
+                mat4_scale(chunk->half[0], chunk->half[1], chunk->half[2]));
+            g.BufferData(GL_ARRAY_BUFFER, 16 * sizeof(float), box.m,
+                         GL_DYNAMIC_DRAW);
+            g.BeginQuery(GL_ANY_SAMPLES_PASSED_CONSERVATIVE, chunk->gl_query);
+            g.DrawElementsInstanced(GL_TRIANGLES, 36, GL_UNSIGNED_INT,
+                                    (const void *)0, 1);
+            g.EndQuery(GL_ANY_SAMPLES_PASSED_CONSERVATIVE);
+            chunk->query_pending = true;
+            chunk->query_frame = (int)g.frame_serial;
+            issued++;
+        }
+    }
+    // Never leave an occluded chunk hidden forever when the query budget is
+    // exhausted: fall back to visible until it gets a query slot.
+    for (int i = 0; i < total; i++) {
+        R3DOcclusionCandidate *candidate = &r->occlusion_candidates[i];
+        if (candidate->cache_index < 0 ||
+            candidate->cache_index >= r->batch_cache_count)
+            continue;
+        R3DBatchCache *cache = &r->batch_caches[candidate->cache_index];
+        if (!cache->active || candidate->chunk_index < 0 ||
+            candidate->chunk_index >= cache->chunk_count)
+            continue;
+        R3DBatchChunk *chunk = &cache->chunks[candidate->chunk_index];
+        if (chunk->occluded && !chunk->query_pending)
+            chunk->occluded = false;
+    }
+    g.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    g.DepthMask(GL_TRUE);
+    gpu_cache_invalidate();
+    r->occlusion_queries_issued = issued;
+}
+
 void r3d_gpu_end(Renderer3D *r) {
     if (!r || !g.ready || !r->gpu_active) return;
-    g.BindFramebuffer(GL_READ_FRAMEBUFFER, r->gpu_fbo);
+    R3DFboEntry *fbo = active_fbo(r);
+    if (!fbo) {
+        gpu_restore(&g_saved);
+        r->gpu_active = false;
+        return;
+    }
+    g.BindFramebuffer(GL_READ_FRAMEBUFFER, fbo->fbo);
     g.BindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)g_saved.fbo);
     g.Disable(GL_DEPTH_TEST);
     g.Disable(GL_BLEND);
@@ -1348,7 +1812,7 @@ void r3d_gpu_end(Renderer3D *r) {
     g.Disable(GL_CULL_FACE);
     int dx0 = g_saved.viewport[0] + r->view_x;
     int dy0 = g_saved.viewport[1] + (r->full_height - r->view_y - r->height);
-    g.BlitFramebuffer(0, 0, r->gpu_width, r->gpu_height,
+    g.BlitFramebuffer(0, 0, fbo->width, fbo->height,
                       dx0, dy0, dx0 + r->width, dy0 + r->height,
                       GL_COLOR_BUFFER_BIT, GL_NEAREST);
     gpu_restore(&g_saved);
@@ -1359,6 +1823,13 @@ void r3d_gpu_end(Renderer3D *r) {
 
 bool r3d_gpu_init(Renderer3D *r) { (void)r; return false; }
 void r3d_gpu_shutdown(Renderer3D *r) { (void)r; }
+bool r3d_gpu_upload_instances(Renderer3D *r, unsigned int *vbo, int *capacity,
+                              const float *data, int float_count) {
+    (void)r; (void)vbo; (void)capacity; (void)data; (void)float_count;
+    return false;
+}
+void r3d_gpu_delete_buffer(unsigned int buffer) { (void)buffer; }
+void r3d_gpu_delete_query(unsigned int query) { (void)query; }
 bool r3d_gpu_compile_shader(R3DShader *shader) { (void)shader; return false; }
 void r3d_gpu_free_shader(R3DShader *shader) { (void)shader; }
 bool r3d_gpu_reload_shader(R3DShader *shader) { (void)shader; return false; }
@@ -1376,20 +1847,22 @@ void r3d_gpu_draw_model(Renderer3D *r, const R3DModel *model, const Mat4 *model_
     (void)r; (void)model; (void)model_m; (void)tint;
 }
 void r3d_gpu_draw_model_instanced(Renderer3D *r, const R3DModel *model,
-                                  const float *instance_data, int count,
-                                  unsigned int gl_texture_override,
+                                  unsigned int instance_vbo, int instance_offset,
+                                  int count, unsigned int gl_texture_override,
                                   int force_triplanar) {
-    (void)r; (void)model; (void)instance_data; (void)count;
+    (void)r; (void)model; (void)instance_vbo; (void)instance_offset; (void)count;
     (void)gl_texture_override; (void)force_triplanar;
 }
 bool r3d_gpu_shadow_begin(Renderer3D *r, const Mat4 *light_vp, int size) {
     (void)r; (void)light_vp; (void)size; return false;
 }
 void r3d_gpu_shadow_draw_model(Renderer3D *r, const R3DModel *model,
-                               const float *instance_data, int count) {
-    (void)r; (void)model; (void)instance_data; (void)count;
+                               unsigned int instance_vbo, int instance_offset,
+                               int count) {
+    (void)r; (void)model; (void)instance_vbo; (void)instance_offset; (void)count;
 }
 void r3d_gpu_shadow_end(Renderer3D *r) { (void)r; }
+void r3d_gpu_issue_occlusion_queries(Renderer3D *r) { (void)r; }
 void r3d_gpu_end(Renderer3D *r) { (void)r; }
 
 #endif

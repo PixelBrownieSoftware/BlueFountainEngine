@@ -1,0 +1,117 @@
+; Structured tile authoring layer for welded geometry-mesh worlds.
+; Tiles are sparse placements compiled into ordinary polygon loops so polygon
+; terrain, curves, collision, surfaces and physics stay authoritative.
+
+(define GTILE-EMPTY 0)
+(define GTILE-SOLID 1)
+(define GTILE-SLOPE-UP 2)
+(define GTILE-SLOPE-DOWN 3)
+
+(define (gtile-integer? value)
+  (and (number? value) (= value (floor value))))
+
+(define (gtile-valid-id? id)
+  (and (gtile-integer? id) (>= id 0) (<= id 3)))
+
+(define (gtile-valid-cell-size? cell)
+  (and (gtile-integer? cell) (>= cell 8) (<= cell 256)))
+
+(define (gtile-placement-valid? placement)
+  (and (pair? placement) (= (length placement) 3)
+       (gtile-integer? (nth 0 placement)) (>= (nth 0 placement) 0)
+       (gtile-integer? (nth 1 placement)) (>= (nth 1 placement) 0)
+       (gtile-valid-id? (nth 2 placement))
+       (> (nth 2 placement) 0)))
+
+(define (gtile-placement-list-valid? placements)
+  (if (null? placements)
+      #t
+      (and (gtile-placement-valid? (car placements))
+           (gtile-placement-list-valid? (cdr placements)))))
+
+(define (gtile-layer-valid? layer)
+  (and (pair? layer) (= (length layer) 3)
+       (equal? (nth 0 layer) "tiles")
+       (gtile-valid-cell-size? (nth 1 layer))
+       (gtile-placement-list-valid? (nth 2 layer))))
+
+(define (gtile-layer-new cell-size)
+  (list "tiles" cell-size nil))
+
+(define (gtile-layer-cell layer)
+  (if (gtile-layer-valid? layer)
+      (nth 1 layer)
+      32))
+
+(define (gtile-layer-placements layer)
+  (if (gtile-layer-valid? layer)
+      (nth 2 layer)
+      nil))
+
+(define (gtile-remove-cell placements gx gy)
+  (cond
+    ((null? placements) nil)
+    ((and (= (nth 0 (car placements)) gx)
+          (= (nth 1 (car placements)) gy))
+     (gtile-remove-cell (cdr placements) gx gy))
+    (else
+     (cons (car placements)
+           (gtile-remove-cell (cdr placements) gx gy)))))
+
+(define (gtile-layer-set layer gx gy id)
+  (let* ((base (if (gtile-layer-valid? layer)
+                   layer
+                   (gtile-layer-new 32)))
+         (cell (nth 1 base))
+         (cleaned (gtile-remove-cell (nth 2 base) gx gy))
+         (placed (if (= id 0)
+                     cleaned
+                     (append cleaned (list (list gx gy id))))))
+    (list "tiles" cell placed)))
+
+(define (gtile-layer-find placements gx gy)
+  (cond
+    ((null? placements) 0)
+    ((and (= (nth 0 (car placements)) gx)
+          (= (nth 1 (car placements)) gy))
+     (nth 2 (car placements)))
+    (else (gtile-layer-find (cdr placements) gx gy))))
+
+(define (gtile-layer-get layer gx gy)
+  (gtile-layer-find (gtile-layer-placements layer) gx gy))
+
+(define (gtile-tile-polygon x y size id)
+  (cond
+    ((= id GTILE-SOLID)
+     (list (list x y)
+           (list (+ x size) y)
+           (list (+ x size) (+ y size))
+           (list x (+ y size))))
+    ((= id GTILE-SLOPE-UP)
+     ; Solid lower-right triangle; surface rises left-to-right.
+     (list (list x (+ y size))
+           (list (+ x size) y)
+           (list (+ x size) (+ y size))))
+    ((= id GTILE-SLOPE-DOWN)
+     ; Solid lower-left triangle; surface falls left-to-right.
+     (list (list x y)
+           (list (+ x size) (+ y size))
+           (list x (+ y size))))
+    (else nil)))
+
+(define (gtile-compile-placements placements cell-size acc)
+  (if (null? placements)
+      acc
+      (let* ((p (car placements))
+             (x (* (nth 0 p) cell-size))
+             (y (* (nth 1 p) cell-size))
+             (poly (gtile-tile-polygon x y cell-size (nth 2 p))))
+        (gtile-compile-placements
+          (cdr placements) cell-size
+          (if poly (cons poly acc) acc)))))
+
+(define (gtile-compile-layer layer)
+  (if (gtile-layer-valid? layer)
+      (reverse (gtile-compile-placements
+                 (nth 2 layer) (nth 1 layer) nil))
+      nil))

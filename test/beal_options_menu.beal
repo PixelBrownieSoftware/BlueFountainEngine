@@ -249,7 +249,7 @@
     ; E switches to Controls tab.
     (opt-frame-key! KEY-E)
     (assert-equal (entity-get menu "page") 2)
-    (assert-equal (length (options-controls-actions)) 14)
+    (assert-equal (length (options-controls-actions)) 15)
 
     ; Render all three pages with the headless fakes (must not error).
     (entity-set opt-test "draws" 0)

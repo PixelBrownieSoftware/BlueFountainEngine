@@ -30,6 +30,7 @@
 (define rvm-rt-r14 nil)
 (define rvm-rt-r15 nil)
 (define rvm-rt-mem nil)
+(define rvm-rt-mem-high nil)
 (define rvm-rt-stack nil)
 (define rvm-rt-stack-count 0)
 (define rvm-rt-calls nil)
@@ -92,58 +93,75 @@
     ((= index 0) (car xs))
     (else (rvm-rt-nth-safe (cdr xs) (- index 1)))))
 
-; ---------------------------------------------------------------- tree tools
+; --------------------------------------------------------- memory cell store
+; Global memory is a sparse 16-bit bit trie, so empty cells cost nothing and
+; worlds are not limited to 1024 globals. Indirect accesses above 65535 use
+; 64K chunks in a small assoc table.
 
-(define (rvm-rt-tree-build xs count)
+(define (rvm-rt-mem-low-get node address bit)
+  (if (< bit 0)
+      node
+      (if (null? node)
+          nil
+          (if (= (bit-and (bit-shr address bit) 1) 0)
+              (rvm-rt-mem-low-get (car node) address (- bit 1))
+              (rvm-rt-mem-low-get (cdr node) address (- bit 1))))))
+
+(define (rvm-rt-mem-low-set node address value bit)
+  (if (< bit 0)
+      value
+      (let ((left (if (null? node) nil (car node)))
+            (right (if (null? node) nil (cdr node))))
+        (if (= (bit-and (bit-shr address bit) 1) 0)
+            (let ((next (rvm-rt-mem-low-set left address value (- bit 1))))
+              (if (and (null? next) (null? right))
+                  nil
+                  (cons next right)))
+            (let ((next (rvm-rt-mem-low-set right address value (- bit 1))))
+              (if (and (null? left) (null? next))
+                  nil
+                  (cons left next)))))))
+
+(define (rvm-rt-mem-chunk-find entries chunk)
   (cond
-    ((<= count 0) (list 'leaf nil))
-    ((= count 1) (list 'leaf (car xs)))
-    (else
-      (let* ((left-count (floor (/ count 2)))
-             (right-count (- count left-count))
-             (left (rvm-rt-tree-build xs left-count))
-             (right (rvm-rt-tree-build
-                      (rvm-rt-list-drop xs left-count) right-count)))
-        (list 'node left right left-count)))))
+    ((null? entries) #f)
+    ((= chunk (car (car entries))) (car entries))
+    (else (rvm-rt-mem-chunk-find (cdr entries) chunk))))
 
-(define (rvm-rt-tree-build-nils count)
+(define (rvm-rt-mem-chunk-set entries chunk tree)
   (cond
-    ((<= count 0) (list 'leaf nil))
-    ((= count 1) (list 'leaf nil))
+    ((null? entries) (cons (cons chunk tree) nil))
+    ((= chunk (car (car entries)))
+     (cons (cons chunk tree) (cdr entries)))
     (else
-      (let* ((left-count (floor (/ count 2)))
-             (right-count (- count left-count))
-             (left (rvm-rt-tree-build-nils left-count))
-             (right (rvm-rt-tree-build-nils right-count)))
-        (list 'node left right left-count)))))
+     (cons (car entries) (rvm-rt-mem-chunk-set (cdr entries) chunk tree)))))
 
-(define (rvm-rt-tree-get-loop node index)
-  (if (eq? (car node) 'leaf)
-      (car (cdr node))
-      (let ((rest (cdr node)))
-        (let ((left (car rest)))
-          (let ((rest2 (cdr rest)))
-            (let ((right (car rest2)))
-              (let ((left-count (car (cdr rest2))))
-                (if (< index left-count)
-                    (rvm-rt-tree-get-loop left index)
-                    (rvm-rt-tree-get-loop right (- index left-count))))))))))
+(define (rvm-rt-mem-read address)
+  (if (< address 65536)
+      (rvm-rt-mem-low-get rvm-rt-mem address 15)
+      (let* ((chunk (floor (/ address 65536)))
+             (offset (- address (* chunk 65536)))
+             (entry (rvm-rt-mem-chunk-find rvm-rt-mem-high chunk)))
+        (if entry
+            (rvm-rt-mem-low-get (cdr entry) offset 15)
+            nil))))
 
-(define (rvm-rt-tree-get tree index)
-  (rvm-rt-tree-get-loop tree index))
-
-(define (rvm-rt-tree-set tree index value)
-  (if (eq? (car tree) 'leaf)
-      (list 'leaf value)
-      (let* ((left-count (nth 3 tree))
-             (left (nth 1 tree))
-             (right (nth 2 tree)))
-        (if (< index left-count)
-            (list 'node (rvm-rt-tree-set left index value)
-                  right left-count)
-            (list 'node left
-                  (rvm-rt-tree-set right (- index left-count) value)
-                  left-count)))))
+(define (rvm-rt-mem-write address value)
+  (if (< address 65536)
+      (begin
+        (set! rvm-rt-mem (rvm-rt-mem-low-set rvm-rt-mem address value 15))
+        #t)
+      (let* ((chunk (floor (/ address 65536)))
+             (offset (- address (* chunk 65536)))
+             (entry (rvm-rt-mem-chunk-find rvm-rt-mem-high chunk))
+             (tree (if entry (cdr entry) nil))
+             (next (rvm-rt-mem-low-set tree offset value 15)))
+        (if (and (not entry) (null? next))
+            #t
+            (begin
+              (set! rvm-rt-mem-high
+                    (rvm-rt-mem-chunk-set rvm-rt-mem-high chunk next))
+              #t)))))
 
 ; Fixed 4-level 32-way table for O(1) word/constant lookup without recursive
 ; per-level calls. Built once when a program is loaded.
@@ -596,7 +614,8 @@
   (set! rvm-rt-labels nil)
   (set! rvm-rt-label-cache nil)
   (rvm-rt-regs-clear)
-  (set! rvm-rt-mem (rvm-rt-tree-build-nils 1024))
+  (set! rvm-rt-mem nil)
+  (set! rvm-rt-mem-high nil)
   (set! rvm-rt-stack nil)
   (set! rvm-rt-stack-count 0)
   (set! rvm-rt-calls nil)
@@ -1054,19 +1073,18 @@
 
 (define (rvm-rt-op-sta a b c)
   (let ((address (+ b (* c 256))))
-    (if (or (>= a 16) (>= address 1024))
+    (if (or (>= a 16) (>= address 65536))
         (rvm-rt-fail "rvm: invalid register or memory address")
         (begin
-          (set! rvm-rt-mem
-            (rvm-rt-tree-set rvm-rt-mem address (rvm-rt-reg-get a)))
+          (rvm-rt-mem-write address (rvm-rt-reg-get a))
           #t))))
 
 (define (rvm-rt-op-ldm a b c)
   (let ((address (+ b (* c 256))))
-    (if (or (>= a 16) (>= address 1024))
+    (if (or (>= a 16) (>= address 65536))
         (rvm-rt-fail "rvm: invalid register or memory address")
         (begin
-          (rvm-rt-reg-set a (rvm-rt-tree-get rvm-rt-mem address))
+          (rvm-rt-reg-set a (rvm-rt-mem-read address))
           #t))))
 
 (define (rvm-rt-fetch-target)
@@ -1313,7 +1331,6 @@
 (define (rvm-rt-valid-address? value)
   (and (number? value)
        (>= value 0)
-       (< value 1024)
        (= value (floor value))))
 
 (define (rvm-rt-op-ldr a b)
@@ -1321,9 +1338,9 @@
       (rvm-rt-fail "rvm: invalid register")
       (let ((address (rvm-rt-reg-get b)))
         (if (not (rvm-rt-valid-address? address))
-            (rvm-rt-fail "rvm: indirect address must be 0..1023")
+            (rvm-rt-fail "rvm: indirect address must be a non-negative integer")
             (begin
-              (rvm-rt-reg-set a (rvm-rt-tree-get rvm-rt-mem address))
+              (rvm-rt-reg-set a (rvm-rt-mem-read address))
               #t)))))
 
 (define (rvm-rt-op-str a b)
@@ -1331,10 +1348,9 @@
       (rvm-rt-fail "rvm: invalid register")
       (let ((address (rvm-rt-reg-get b)))
         (if (not (rvm-rt-valid-address? address))
-            (rvm-rt-fail "rvm: indirect address must be 0..1023")
+            (rvm-rt-fail "rvm: indirect address must be a non-negative integer")
             (begin
-              (set! rvm-rt-mem
-                (rvm-rt-tree-set rvm-rt-mem address (rvm-rt-reg-get a)))
+              (rvm-rt-mem-write address (rvm-rt-reg-get a))
               #t)))))
 
 (define (rvm-rt-op-box a b)
@@ -1954,20 +1970,20 @@
   rvm-rt-active)
 
 (define (rvm-world-global-get address)
-  (if (and (pair? rvm-rt-mem)
+  (if (and (> rvm-rt-word-count 0)
            (number? address)
-           (>= address 0)
-           (< address 1024))
-      (rvm-rt-tree-get rvm-rt-mem address)
+           (integer? address)
+           (>= address 0))
+      (rvm-rt-mem-read address)
       nil))
 
 (define (rvm-world-global-set! address value)
-  (if (and (pair? rvm-rt-mem)
+  (if (and (> rvm-rt-word-count 0)
            (number? address)
-           (>= address 0)
-           (< address 1024))
+           (integer? address)
+           (>= address 0))
       (begin
-        (set! rvm-rt-mem (rvm-rt-tree-set rvm-rt-mem address value))
+        (rvm-rt-mem-write address value)
         value)
       value))
 

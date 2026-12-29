@@ -109,8 +109,9 @@ through Lisp macros in `beal/core.beal` and `beal/prelude.beal`.
   extended `examples/lib/camera3d.beal` projection/ray helpers. Renderer3D
   exposes batch draw calls (`renderer3d-draw-primitive-batch`,
   `renderer3d-draw-model-batch`, GPU-instanced model batches and their
-  `-offset` translated variants) for cached static and animated scenes without
-  per-frame BEAL argument/GC churn.
+  `-offset` translated variants) plus dirty-tracked static batch caches with
+  chunked, conservative GPU occlusion culling for cached static and animated
+  scenes without per-frame BEAL argument/GC churn.
 - **Phantom-Camera-style virtual cameras (BEAL):**
   `examples/lib/phantom-camera.beal` provides 3D virtual cameras with
   priorities, follow targets + offsets, damping, limits, shake, and eased
@@ -338,6 +339,10 @@ Single-file and project compilations automatically load the shared BEAL
 bootstrap (`beal/core.beal`, `beal/prelude.beal`) from the engine root when
 present, so macros such as `when`, `case`, `dotimes`, `let-destructure` and
 prelude helpers (`foldl`, `cadr`, ...) compile into standalone programs.
+RXC has no default cap on top-level global/value bindings; embedders can pass
+an explicit numeric limit to `rxc-set-max-globals` (`nil` clears it), and
+exceeding a configured limit reports the current count, the offending binding
+and its source file/location.
 Payload envelopes are integrity-checked
 (`BFEP` header with format version, host ABI range, target triple, capability
 bits, SHA-256 checksums), not signed; `--inspect-payload` reports them and
@@ -383,10 +388,16 @@ or `request-quit`) to write the final `phase=shutdown` sample. Samples include:
   update and render counts and timings, calls >= 16 ms / >= 50 ms,
   `render_beal_ms` (time in the BEAL `render` + `engine-command-render`
   hooks), and `input_to_present_ms`
-- BSF runtime heap/GC metrics (`heap_used`, `heap_live`, `heap_allocated`,
-  `gc_collections`, `symbols`), profiled-GC counters and pause buckets,
-  allocations and frees during updates/renders; legacy `live_*` census fields
-  mirror the live heap total until BSF exposes a per-type census
+- BSF runtime heap/GC metrics (`heap_used`, `heap_live`, `heap_allocated` bytes,
+  `gc_collections`, `gc_collections_interval`, `symbols`), real host-loop GC
+  timing/counts (`real_gc_*`), and allocations and frees during updates/renders.
+  Per-type live-object census fields are not available from the native runtime,
+  so the log reports `live_census=unavailable` and heap bytes rather than fake
+  object counts
+- Forced GC after every update is an explicit diagnostic opt-in:
+  `BFE_PROFILE_FORCE_GC=1`. It is off by default so profile runs do not distort
+  frame cadence; when enabled, `force_gc=1`, `update_gc_ms`, and `forced_gc_*`
+  fields report the added pauses separately from real GC
 - `phase=project` markers for project loads/reloads (anonymous `project=N`,
   load time, live counts before/after)
 - `phase=profiler` overhead records for sample and project-marker collection
@@ -400,6 +411,49 @@ Project paths are written only to a private `performance.log.projects.log`
 map (mode `0600`, owned by the user), never to the main performance log.
 `test/performance_log_test.sh` covers the log format, privacy, invalid paths,
 project switches and interactive dummy-driver sessions.
+
+## Visual profiler
+
+For an in-game overlay, toggle the visual profiler with **F6** (or the gamepad
+right-stick click, action `"visual-profiler"`). It can also start enabled with
+`BFE_VISUAL_PROFILER=1` (`0`/`false`/`off` force it off), or with
+`(rendering (api "opengl") (debug-overlay #t))` in
+`examples/config/engine.beal` (the default is `#f`). BEAL projects can call
+`visual-profiler-toggle`, `visual-profiler-set-enabled` and
+`visual-profiler-enabled?` directly.
+
+The overlay samples a rolling 30-frame window and shows FPS, average/maximum
+frame time, missed-frame counts at the 16.7 ms and 50 ms thresholds, work vs
+idle time, GC average/max time and collection count, heap live/used, update and
+render allocations per frame, and a `TOP LOAD` callout. Per-stage bars break
+down update, project render, engine UI/overlay render, render modules, frame
+end/present, the profiler overlay itself, input/poll and GC. Work is update +
+render + input + GC; wait/pacing sleeps are reported as idle.
+
+The overlay, formatting, windowing and policy live in
+`beal/runtime/visual_profiler.beal` and need no dedicated C code. When
+disabled, the host loop only checks the enabled flag and does not sample
+clocks/heap or draw anything. On Android an intent string extra `bfe_visual_profiler` (for example
+`1` or `0`) is forwarded to `BFE_VISUAL_PROFILER`; see `docs/ANDROID.md`.
+`test/beal_visual_profiler.beal` covers rolling timings, top-load selection,
+overlay output, disabled no-op behavior and missed-frame thresholds.
+
+Hot-path 2D work also has fixed-arity bindings (`renderer-draw-rect-filled`,
+`renderer-draw-rect-outline`, `renderer-draw-line-fixed`,
+`renderer-draw-texture-fixed`, `renderer-draw-texture-region-fixed`,
+`measure-text-fixed`) and a one-call `renderer-draw-text-outlined` primitive.
+The C renderer automatically queues immediate-mode `renderer-draw-*` quads
+(rects, lines, textures, text) and flushes consecutive same-texture runs
+through `SDL_RenderGeometry`, preserving draw order without game-side
+batching; the explicit `renderer-batch-begin/rect/line/text/texture/texture-region/flush`
+command queue (`renderer-draw-batch`) remains compatible. TrueType text uses
+per-font ASCII glyph atlases (including a combined outline+fill atlas) with
+cached advances/kerning, while `renderer-load-texture` and
+`renderer-load-palette-texture` deduplicate loaded images by path, file stat
+and palette with refcounted handles so repeated loads share one GPU texture.
+`examples/lib/bullet-hell.beal` avoids wrapper calls in its bullet update
+loop. `BFE_PROFILE_LOG` forced-GC diagnostics are opt-in via
+`BFE_PROFILE_FORCE_GC=1`.
 
 ## Building
 

@@ -1719,6 +1719,7 @@
                  (tscn-viewer-scroll-group-count scroll-data 8)))))
         (entity-set tscn-viewer-state "controls-line"
           "Drag orbit  wheel zoom  WASD pan  R/F up-down  Home reset  L lighting")
+        (tscn-viewer-batch-cache-begin-scene)
         #t)))
 
 ; Rebuild batches from in-memory scene data while keeping model/texture caches
@@ -1740,6 +1741,7 @@
   (entity-set tscn-viewer-state "loaded" #f)
   (entity-set tscn-viewer-state "actors" nil)
   (entity-set tscn-viewer-state "actor-count" 0)
+  (tscn-viewer-batch-cache-clear)
   #t)
 
 (define (tscn-viewer-reset-camera)
@@ -1834,6 +1836,123 @@
 
 ; ------------------------------------------------------------------- drawing
 
+; Static scene batches use persistent renderer3d batch caches. The scene
+; generation changes on every populate/replace: existing caches are updated
+; once with the new records, newly added groups are created, and stale groups
+; are freed after the first draw. Hit frames do not rebuild or re-upload the
+; batch records. Scroll-block copies stay dynamic because their offset changes.
+
+(define (tscn-viewer-batch-cache-registry)
+  (let ((registry (entity-get tscn-viewer-state "batch-cache-registry")))
+    (if registry
+        registry
+        (let ((created (entity-create "tscn-viewer-batch-cache-registry")))
+          (entity-set tscn-viewer-state "batch-cache-registry" created)
+          created))))
+
+(define (tscn-viewer-batch-cache-keys)
+  (let ((keys (entity-get tscn-viewer-state "batch-cache-keys")))
+    (if (pair? keys) keys nil)))
+
+(define (tscn-viewer-batch-cache-generation)
+  (let ((generation (entity-get tscn-viewer-state "batch-cache-generation")))
+    (if (number? generation) generation 0)))
+
+(define (tscn-viewer-batch-cache-begin-scene)
+  (tscn-viewer-batch-cache-registry)
+  (entity-set tscn-viewer-state "batch-cache-generation"
+    (+ (tscn-viewer-batch-cache-generation) 1))
+  (entity-set tscn-viewer-state "batch-cache-sweep-pending" #t)
+  #t)
+
+(define (tscn-viewer-batch-cache-entry-id entry)
+  (if (and (pair? entry) (number? (nth 0 entry)) (> (nth 0 entry) 0))
+      (nth 0 entry)
+      0))
+
+(define (tscn-viewer-batch-cache-current key)
+  (let* ((entry (entity-get (tscn-viewer-batch-cache-registry) key))
+         (id (tscn-viewer-batch-cache-entry-id entry)))
+    (if (and (> id 0) (= (nth 1 entry) (tscn-viewer-batch-cache-generation)))
+        id
+        0)))
+
+(define (tscn-viewer-batch-cache-previous key)
+  (let* ((entry (entity-get (tscn-viewer-batch-cache-registry) key))
+         (id (tscn-viewer-batch-cache-entry-id entry)))
+    (if (> id 0) id 0)))
+
+(define (tscn-viewer-batch-cache-commit key cache-id)
+  (let ((registry (tscn-viewer-batch-cache-registry)))
+    (if (not (entity-get registry key))
+        (entity-set tscn-viewer-state "batch-cache-keys"
+          (cons key (tscn-viewer-batch-cache-keys)))
+        #t)
+    (entity-set registry key
+      (list cache-id (tscn-viewer-batch-cache-generation)))
+    cache-id))
+
+(define (tscn-viewer-ensure-batch-cache key model-id batch)
+  (if (or (not (number? model-id)) (<= model-id 0) (not (pair? batch)))
+      0
+      (let ((current (tscn-viewer-batch-cache-current key)))
+        (if (> current 0)
+            current
+            (let ((previous (tscn-viewer-batch-cache-previous key)))
+              (if (and (> previous 0)
+                       (renderer3d-update-batch-cache previous model-id batch 0 0 0))
+                  (tscn-viewer-batch-cache-commit key previous)
+                  (begin
+                    (if (> previous 0)
+                        (renderer3d-free-batch-cache previous)
+                        nil)
+                    (let ((created (renderer3d-create-batch-cache model-id batch 0 0 0)))
+                      (if (and (number? created) (> created 0))
+                          (tscn-viewer-batch-cache-commit key created)
+                          0)))))))))
+
+(define (tscn-viewer-batch-cache-sweep)
+  (if (not (entity-get tscn-viewer-state "batch-cache-sweep-pending"))
+      nil
+      (let ((registry (tscn-viewer-batch-cache-registry))
+            (generation (tscn-viewer-batch-cache-generation)))
+        (letrec
+          ((loop
+             (lambda (rest kept)
+               (if (null? rest)
+                   (begin
+                     (entity-set tscn-viewer-state "batch-cache-keys"
+                       (reverse kept))
+                     (entity-set tscn-viewer-state "batch-cache-sweep-pending" #f))
+                   (let* ((key (car rest))
+                          (entry (entity-get registry key))
+                          (id (tscn-viewer-batch-cache-entry-id entry)))
+                     (if (and (> id 0) (= (nth 1 entry) generation))
+                         (loop (cdr rest) (cons key kept))
+                         (begin
+                           (if (> id 0) (renderer3d-free-batch-cache id) nil)
+                           (entity-set registry key nil)
+                           (loop (cdr rest) kept))))))))
+          (loop (tscn-viewer-batch-cache-keys) nil)))))
+
+(define (tscn-viewer-batch-cache-clear)
+  (let ((registry (tscn-viewer-batch-cache-registry)))
+    (letrec
+      ((loop
+         (lambda (keys)
+           (if (null? keys)
+               (begin
+                 (entity-set tscn-viewer-state "batch-cache-keys" nil)
+                 (entity-set tscn-viewer-state "batch-cache-sweep-pending" #f)
+                 #t)
+               (let* ((key (car keys))
+                      (entry (entity-get registry key))
+                      (id (tscn-viewer-batch-cache-entry-id entry)))
+                 (if (> id 0) (renderer3d-free-batch-cache id) nil)
+                 (entity-set registry key nil)
+                 (loop (cdr keys)))))))
+      (loop (tscn-viewer-batch-cache-keys)))))
+
 (define (tscn-viewer-model-id path)
   (let ((cache (entity-get tscn-viewer-state "model-cache")))
     (if (not cache)
@@ -1864,9 +1983,15 @@
       (let* ((group (car groups))
              (path (nth 0 group))
              (batch (nth 1 group))
-             (id (tscn-viewer-model-id path)))
+             (id (tscn-viewer-model-id path))
+             (key (string-append "model:" path))
+             (cache-id (if (and (> id 0) (pair? batch))
+                           (tscn-viewer-ensure-batch-cache key id batch)
+                           0)))
         (if (and (> id 0) (pair? batch))
-            (renderer3d-draw-model-batch id batch)
+            (if (> cache-id 0)
+                (renderer3d-draw-batch-cache cache-id 0 #f)
+                (renderer3d-draw-model-batch id batch))
             nil)
         (tscn-viewer-draw-model-groups (cdr groups)))))
 
@@ -1876,9 +2001,16 @@
       (let* ((group (car groups))
              (path (nth 0 group))
              (batch (nth 1 group))
-             (id (tscn-viewer-texture-id path)))
+             (id (tscn-viewer-texture-id path))
+             (model-id (renderer3d-primitive-model-id kind))
+             (key (string-append "tex:" kind ":" path))
+             (cache-id (if (and model-id (> model-id 0) (> id 0) (pair? batch))
+                           (tscn-viewer-ensure-batch-cache key model-id batch)
+                           0)))
         (if (and (> id 0) (pair? batch))
-            (renderer3d-draw-primitive-textured-batch kind id batch)
+            (if (> cache-id 0)
+                (renderer3d-draw-batch-cache cache-id id #t)
+                (renderer3d-draw-primitive-textured-batch kind id batch))
             nil)
         (tscn-viewer-draw-primitive-texture-groups kind (cdr groups)))))
 
@@ -1936,7 +2068,7 @@
 (define (tscn-viewer-draw-texture-groups groups)
   (tscn-viewer-draw-primitive-texture-groups "cube" groups))
 
-(define (tscn-viewer-draw-polygon-entity e)
+(define (tscn-viewer-draw-polygon-entity e index)
   (let ((mesh-id (entity-get e "mesh-id")))
     (if (not (and (number? mesh-id) (> mesh-id 0)))
         (let ((created (renderer3d-create-mesh
@@ -1946,35 +2078,51 @@
           (entity-set e "mesh-id" mesh-id))
         #t)
     (if (and (number? mesh-id) (> mesh-id 0))
-        (let ((r (entity-get e "record"))
-              (tex-path (entity-get e "texture")))
-          (if (string? tex-path)
-              (let ((tex-id (tscn-viewer-texture-id tex-path)))
-                (if (> tex-id 0)
-                    (renderer3d-draw-model-textured mesh-id tex-id
-                      (nth 0 r) (nth 1 r) (nth 2 r)
-                      (nth 3 r) (nth 4 r) (nth 5 r)
-                      (nth 6 r) (nth 7 r) (nth 8 r)
-                      (nth 9 r) (nth 10 r) (nth 11 r) (nth 12 r))
-                    #f))
-              (renderer3d-draw-model mesh-id
-                (nth 0 r) (nth 1 r) (nth 2 r)
-                (nth 3 r) (nth 4 r) (nth 5 r)
-                (nth 6 r) (nth 7 r) (nth 8 r)
-                (nth 9 r) (nth 10 r) (nth 11 r) (nth 12 r))))
+        (let* ((r (entity-get e "record"))
+               (tex-path (entity-get e "texture"))
+               (textured? (string? tex-path))
+               (tex-id (if textured? (tscn-viewer-texture-id tex-path) 0))
+               (drawable? (or (not textured?) (> tex-id 0)))
+               (key (string-append "polygon:" (write-to-string index)))
+               (cache-id (if drawable?
+                             (tscn-viewer-ensure-batch-cache key mesh-id r)
+                             0)))
+          (if drawable?
+              (if (> cache-id 0)
+                  (renderer3d-draw-batch-cache cache-id tex-id #f)
+                  (if textured?
+                      (renderer3d-draw-model-textured mesh-id tex-id
+                        (nth 0 r) (nth 1 r) (nth 2 r)
+                        (nth 3 r) (nth 4 r) (nth 5 r)
+                        (nth 6 r) (nth 7 r) (nth 8 r)
+                        (nth 9 r) (nth 10 r) (nth 11 r) (nth 12 r))
+                      (renderer3d-draw-model mesh-id
+                        (nth 0 r) (nth 1 r) (nth 2 r)
+                        (nth 3 r) (nth 4 r) (nth 5 r)
+                        (nth 6 r) (nth 7 r) (nth 8 r)
+                        (nth 9 r) (nth 10 r) (nth 11 r) (nth 12 r))))
+              #f))
         #f)))
 
 (define (tscn-viewer-draw-polygons bis)
-  (if (null? bis)
-      nil
-      (begin
-        (tscn-viewer-draw-polygon-entity (car bis))
-        (tscn-viewer-draw-polygons (cdr bis)))))
+  (letrec
+    ((loop (lambda (rest index)
+             (if (null? rest)
+                 nil
+                 (begin
+                   (tscn-viewer-draw-polygon-entity (car rest) index)
+                   (loop (cdr rest) (+ index 1)))))))
+    (loop bis 0)))
 
 (define (tscn-viewer-draw-ground)
   (let ((ground (entity-get tscn-viewer-state "ground-batch")))
-    (if ground
-        (renderer3d-draw-primitive-batch "plane" ground)
+    (if (pair? ground)
+        (let* ((model-id (renderer3d-primitive-model-id "plane"))
+               (cache-id (tscn-viewer-ensure-batch-cache
+                           "prim:plane:ground" model-id ground)))
+          (if (> cache-id 0)
+              (renderer3d-draw-batch-cache cache-id 0 #f)
+              (renderer3d-draw-primitive-batch "plane" ground)))
         nil)))
 
 (define (tscn-viewer-draw-overlay)
@@ -2060,11 +2208,26 @@
         (tscn-viewer-draw-primitive-texture-groups
           "sphere" sphere-textures)
         (tscn-viewer-draw-polygons (entity-get tscn-viewer-state "polygon-meshes"))
-        (if cubes (renderer3d-draw-primitive-batch "cube" cubes) nil)
-        (if spheres (renderer3d-draw-primitive-batch "sphere" spheres) nil)
+        (if (pair? cubes)
+            (let* ((model-id (renderer3d-primitive-model-id "cube"))
+                   (cache-id (tscn-viewer-ensure-batch-cache
+                               "prim:cube" model-id cubes)))
+              (if (> cache-id 0)
+                  (renderer3d-draw-batch-cache cache-id 0 #f)
+                  (renderer3d-draw-primitive-batch "cube" cubes)))
+            nil)
+        (if (pair? spheres)
+            (let* ((model-id (renderer3d-primitive-model-id "sphere"))
+                   (cache-id (tscn-viewer-ensure-batch-cache
+                               "prim:sphere" model-id spheres)))
+              (if (> cache-id 0)
+                  (renderer3d-draw-batch-cache cache-id 0 #f)
+                  (renderer3d-draw-primitive-batch "sphere" spheres)))
+            nil)
         (tscn-viewer-draw-model-groups models)
         (tscn-viewer-draw-scroll-blocks
           (entity-get tscn-viewer-state "scroll-blocks"))
+        (tscn-viewer-batch-cache-sweep)
         (let ((post (tscn-viewer-post-drawer)))
           (if post (post) nil))
         #t)))

@@ -1,9 +1,15 @@
 package @ANDROID_PACKAGE@;
 
+import android.content.pm.ActivityInfo;
 import android.content.res.AssetManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.system.Os;
 import android.util.Log;
+import android.view.View;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -23,6 +29,7 @@ import org.libsdl.app.SDLActivity;
  */
 public class BfeActivity extends SDLActivity {
     private static final String TAG = "BFEAndroid";
+    private static final String BFE_SCREEN_ORIENTATION = "@ANDROID_SCREEN_ORIENTATION@";
     private String[] mArguments = new String[0];
 
     private static void copyAssetFile(AssetManager assets, String assetPath,
@@ -80,6 +87,11 @@ public class BfeActivity extends SDLActivity {
             Os.setenv("BFE_USER_DIR", userDir.getAbsolutePath(), true);
             Os.setenv("HOME", filesDir.getAbsolutePath(), true);
             Os.setenv("TMPDIR", getCacheDir().getAbsolutePath(), true);
+            String visualProfiler = getIntent() != null
+                    ? getIntent().getStringExtra("bfe_visual_profiler") : null;
+            if (visualProfiler != null) {
+                Os.setenv("BFE_VISUAL_PROFILER", visualProfiler, true);
+            }
 
             File logDir = new File(root, "logs");
             if (!logDir.exists()) logDir.mkdirs();
@@ -96,6 +108,66 @@ public class BfeActivity extends SDLActivity {
             mArguments = new String[] { "--project", "@BFE_ANDROID_PROJECT_ARG@" };
         }
         super.onCreate(savedInstanceState);
+        applyImmersiveFullscreen();
+    }
+
+    private void applyImmersiveFullscreen() {
+        Window window = getWindow();
+        if (window == null) return;
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false);
+            WindowInsetsController controller = window.getInsetsController();
+            if (controller != null) {
+                controller.hide(WindowInsets.Type.statusBars()
+                        | WindowInsets.Type.navigationBars());
+                controller.setSystemBarsBehavior(
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            }
+        } else {
+            window.getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) applyImmersiveFullscreen();
+    }
+
+    @Override
+    public void setOrientationBis(int w, int h, boolean resizable, String hint) {
+        // Keep the Activity's configured Android screenOrientation instead of
+        // letting SDL's resizable-window default (full user) override it.
+        int orientation;
+        switch (BFE_SCREEN_ORIENTATION) {
+            case "sensorLandscape":
+                orientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
+                break;
+            case "landscape":
+                orientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE;
+                break;
+            case "portrait":
+                orientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+                break;
+            case "sensorPortrait":
+                orientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT;
+                break;
+            case "fullSensor":
+                orientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR;
+                break;
+            default:
+                orientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+                break;
+        }
+        if (orientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
+            setRequestedOrientation(orientation);
+        }
     }
 
     @Override

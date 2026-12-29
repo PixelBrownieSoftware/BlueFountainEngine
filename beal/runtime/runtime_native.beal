@@ -109,6 +109,10 @@
         'mouse-button-held?
         'mouse-button-pressed?
         'mouse-button-released?
+        'mouse-delta-x
+        'mouse-delta-y
+        'mouse-clear-delta
+        'mouse-capture!
         'mouse-pos
         'mouse-wheel-y
         'mouse-x
@@ -118,6 +122,12 @@
         'project-id
         'read-data-file
         'renderer3d-begin
+        'renderer3d-create-batch-cache
+        'renderer3d-create-primitive-batch-cache
+        'renderer3d-update-batch-cache
+        'renderer3d-update-primitive-batch-cache
+        'renderer3d-draw-batch-cache
+        'renderer3d-free-batch-cache
         'renderer3d-clear-fog
         'renderer3d-clear-sky
         'renderer3d-create-mesh
@@ -143,6 +153,9 @@
         'renderer3d-set-draw-distance
         'renderer3d-set-fog
         'renderer3d-set-ignore-unlit
+        'renderer3d-set-occlusion-chunk-size
+        'renderer3d-set-occlusion-culling
+        'renderer3d-set-occlusion-query-cap
         'renderer3d-set-light
         'renderer3d-set-model-animation
         'renderer3d-set-shader
@@ -161,12 +174,26 @@
         'renderer-center-window
         'renderer-clear
         'renderer-display-usable-rect
+        'renderer-batch-begin
+        'renderer-batch-flush
+        'renderer-batch-line
+        'renderer-batch-rect
+        'renderer-batch-text
+        'renderer-batch-texture
+        'renderer-batch-texture-region
         'renderer-draw-batch
         'renderer-draw-line
+        'renderer-draw-line-fixed
         'renderer-draw-rect
+        'renderer-draw-rect-filled
+        'renderer-draw-rect-outline
         'renderer-draw-text
+        'renderer-draw-text-outlined
         'renderer-draw-texture
+        'renderer-draw-texture-fixed
         'renderer-draw-texture-region
+        'renderer-draw-texture-region-fixed
+        'measure-text-fixed
         'renderer-end-frame
         'renderer-free-texture
         'renderer-gradient-atlas
@@ -317,6 +344,22 @@
         nil)))
 
 (define runtime-native-pinned-used #f)
+(define runtime-native-last-launch-error nil)
+
+(define (runtime-native-format-launch-error message)
+  (let ((text (if (string? message) message (write-to-string message)))
+        (file bsfrg-eval-error-file)
+        (line bsfrg-eval-error-line)
+        (column bsfrg-eval-error-column)
+        (kind bsfrg-eval-error-kind))
+    (if (and (string? file) (> (string-byte-length file) 0))
+        (string-append text " [" (if (string? kind) kind "runtime") " " file
+          (if (> line 0)
+              (string-append ":" (write-to-string line)
+                             ":" (write-to-string column))
+              "")
+          "]")
+        text)))
 
 ; --------------------------------------------------------------- host shims
 
@@ -353,9 +396,7 @@
 (define (runtime-native-project-root path)
   (if (file-directory? path)
       path
-      (if (runtime-native-manifest-suffix? path)
-          (runtime-native-parent-dir path)
-          "")))
+      (runtime-native-parent-dir path)))
 
 (define runtime-native-active-project-id nil)
 (define runtime-native-active-save-schema 1)
@@ -397,6 +438,7 @@
         (list nil 1))))
 
 (define (launch-project path)
+  (set! runtime-native-last-launch-error nil)
   (let* ((pinned-raw (and (not runtime-native-pinned-used)
                           (string? runtime-native-pinned-manifest)
                           runtime-native-pinned-manifest))
@@ -437,8 +479,11 @@
     (if pinned (set! runtime-native-pinned-used #t) #t)
     (if (not (file-exists? manifest))
         (begin
+          (set! runtime-native-last-launch-error "project file not found")
           (if (nh-active) (host-profile-project path #f) #t)
-          (error "project file not found"))
+          (print "RUNTIME-NATIVE-LAUNCH-ERR")
+          (print "project file not found")
+          #f)
         (begin
           (if (nh-active) (native-host-call nh-op-pump-events) #t)
           (if (and runtime-native-compiled-enabled
@@ -459,10 +504,14 @@
                       (if (nh-active) (host-profile-project path #t) #t)
                       #t)
                     (begin
-                      (if (nh-active) (host-profile-project path #f) #t)
-                      (print "RUNTIME-NATIVE-LAUNCH-ERR")
-                      (print (nth 1 result))
-                      #f))))))))
+                      (let ((message
+                              (runtime-native-format-launch-error
+                                (nth 1 result))))
+                        (set! runtime-native-last-launch-error message)
+                        (if (nh-active) (host-profile-project path #f) #t)
+                        (print "RUNTIME-NATIVE-LAUNCH-ERR")
+                        (print message)
+                        #f)))))))))
 
 (define (engine-run-project-test manifest test-path)
   (bsfrg-eval-run-project-test-result manifest test-path))
@@ -802,6 +851,18 @@
 (define nh-op-export-build-runtime 246)
 (define nh-op-export-bundle-count 247)
 (define nh-op-export-windowed-self 248)
+(define nh-op-mouse-delta-x 257)
+(define nh-op-mouse-delta-y 258)
+(define nh-op-mouse-clear-delta 259)
+(define nh-op-mouse-capture 260)
+(define nh-op-draw-text-outlined 220)
+(define nh-op-batch-begin 222)
+(define nh-op-batch-rect 223)
+(define nh-op-batch-line 224)
+(define nh-op-batch-text 225)
+(define nh-op-batch-texture 226)
+(define nh-op-batch-texture-region 227)
+(define nh-op-batch-flush 228)
 (define nh-op-sound-available 120)
 (define nh-op-sound-init 121)
 (define nh-op-sound-shutdown 122)
@@ -861,6 +922,9 @@
 (define nh-op-r3d-free-texture 181)
 (define nh-op-r3d-set-shader-mode 182)
 (define nh-op-r3d-set-custom-shader 199)
+(define nh-op-r3d-set-occlusion-culling 200)
+(define nh-op-r3d-set-occlusion-chunk-size 201)
+(define nh-op-r3d-set-occlusion-query-cap 202)
 (define nh-op-r3d-set-builtin-shader-source 249)
 (define nh-op-touch-count 250)
 (define nh-op-touch-active 251)
@@ -885,6 +949,10 @@
 (define nh-op-r3d-set-clear 196)
 (define nh-op-r3d-set-model-animation-index 197)
 (define nh-op-r3d-end 198)
+(define nh-op-r3d-batch-cache-create 206)
+(define nh-op-r3d-batch-cache-update 207)
+(define nh-op-r3d-batch-cache-draw 208)
+(define nh-op-r3d-batch-cache-free 209)
 (define nh-op-vessel-exists 218)
 (define nh-op-vessel-delete 219)
 (define nh-op-profile-open 230)
@@ -1059,6 +1127,16 @@
   (if (nh-active) (native-host-call nh-op-mouse-x) 0))
 (define (mouse-y)
   (if (nh-active) (native-host-call nh-op-mouse-y) 0))
+(define (mouse-delta-x)
+  (if (nh-active) (native-host-call nh-op-mouse-delta-x) 0))
+(define (mouse-delta-y)
+  (if (nh-active) (native-host-call nh-op-mouse-delta-y) 0))
+(define (mouse-clear-delta)
+  (if (nh-active) (nh-bool (native-host-call nh-op-mouse-clear-delta)) #f))
+(define (mouse-capture! enabled)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-mouse-capture (if enabled 1 0)))
+      #f))
 (define (mouse-pos)
   (if (nh-active)
       (list (native-host-call nh-op-mouse-x) (native-host-call nh-op-mouse-y))
@@ -1448,6 +1526,15 @@
       #f))
 (define (renderer-draw-text text x y red green blue alpha scale)
   (draw-text text x y red green blue alpha scale))
+(define (renderer-draw-text-outlined text x y red green blue alpha
+                                     outline-red outline-green outline-blue
+                                     outline-alpha outline-px scale)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-draw-text-outlined
+                  text x y red green blue alpha
+                  outline-red outline-green outline-blue outline-alpha
+                  outline-px scale))
+      #f))
 (define (draw-push-clip x y width height)
   (if (nh-active)
       (nh-bool (native-host-call nh-op-draw-push-clip x y width height))
@@ -1624,27 +1711,61 @@
 (define (renderer-u8 value)
   (let ((n (floor value)))
     (if (< n 0) 0 (if (> n 255) 255 n))))
-(define (renderer-batch-rect cmd)
-  (draw-rect-impl (nth 1 cmd) (nth 2 cmd) (nth 3 cmd) (nth 4 cmd)
+(define (renderer-batch-begin)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-batch-begin))
+      #f))
+(define (renderer-batch-flush)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-batch-flush))
+      #f))
+(define (renderer-batch-rect x y width height red green blue alpha filled)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-batch-rect
+                  x y width height red green blue alpha filled))
+      #f))
+(define (renderer-batch-line x1 y1 x2 y2 red green blue alpha thickness)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-batch-line
+                  x1 y1 x2 y2 red green blue alpha thickness))
+      #f))
+(define (renderer-batch-text text x y red green blue alpha scale)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-batch-text
+                  text x y red green blue alpha scale))
+      #f))
+(define (renderer-batch-texture texture x y width height rotation scale-x scale-y)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-batch-texture
+                  texture x y width height rotation scale-x scale-y))
+      #f))
+(define (renderer-batch-texture-region texture sx sy sw sh x y width height
+                                       flip-x flip-y rotation)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-batch-texture-region
+                  texture sx sy sw sh x y width height flip-x flip-y rotation))
+      #f))
+(define (renderer-batch-cmd-rect cmd)
+  (renderer-batch-rect (nth 1 cmd) (nth 2 cmd) (nth 3 cmd) (nth 4 cmd)
     (renderer-u8 (nth 5 cmd)) (renderer-u8 (nth 6 cmd))
     (renderer-u8 (nth 7 cmd)) (renderer-u8 (nth 8 cmd))
     (not (= (nth 9 cmd) 0))))
-(define (renderer-batch-line cmd)
+(define (renderer-batch-cmd-line cmd)
   (let ((raw-thickness (nth 9 cmd))
         (thickness 0))
     (set! thickness (if (> raw-thickness 256) 256
                         (if (<= raw-thickness 0) 1 raw-thickness)))
-    (draw-line-impl (nth 1 cmd) (nth 2 cmd) (nth 3 cmd) (nth 4 cmd)
+    (renderer-batch-line (nth 1 cmd) (nth 2 cmd) (nth 3 cmd) (nth 4 cmd)
       (renderer-u8 (nth 5 cmd)) (renderer-u8 (nth 6 cmd))
       (renderer-u8 (nth 7 cmd)) (renderer-u8 (nth 8 cmd))
       thickness)))
-(define (renderer-batch-text cmd)
-  (draw-text (nth 1 cmd) (nth 2 cmd) (nth 3 cmd)
+(define (renderer-batch-cmd-text cmd)
+  (renderer-batch-text (nth 1 cmd) (nth 2 cmd) (nth 3 cmd)
     (renderer-u8 (nth 4 cmd)) (renderer-u8 (nth 5 cmd))
     (renderer-u8 (nth 6 cmd)) (renderer-u8 (nth 7 cmd))
     (nth 8 cmd)))
-(define (renderer-batch-texture cmd)
-  (draw-texture-impl (nth 1 cmd) (nth 2 cmd) (nth 3 cmd)
+(define (renderer-batch-cmd-texture cmd)
+  (renderer-batch-texture (nth 1 cmd) (nth 2 cmd) (nth 3 cmd)
     (nth 4 cmd) (nth 5 cmd) (nth 6 cmd) (nth 7 cmd) (nth 8 cmd)))
 (define (renderer-batch-loop items)
   (if (not (pair? items))
@@ -1652,16 +1773,19 @@
       (let* ((cmd (car items))
              (op (if (pair? cmd) (car cmd) nil)))
         (cond
-          ((equal? op "r") (renderer-batch-rect cmd))
-          ((equal? op "l") (renderer-batch-line cmd))
-          ((equal? op "t") (renderer-batch-text cmd))
-          ((equal? op "x") (renderer-batch-texture cmd))
+          ((equal? op "r") (renderer-batch-cmd-rect cmd))
+          ((equal? op "l") (renderer-batch-cmd-line cmd))
+          ((equal? op "t") (renderer-batch-cmd-text cmd))
+          ((equal? op "x") (renderer-batch-cmd-texture cmd))
           (else (error "renderer-draw-batch: unknown command op (expected r, l, t or x)")))
         (renderer-batch-loop (cdr items)))))
 (define (renderer-draw-batch commands)
   (if (not (list? commands))
       (error "renderer-draw-batch expects one list of commands")
-      (renderer-batch-loop commands)))
+      (begin
+        (renderer-batch-begin)
+        (renderer-batch-loop commands)
+        (renderer-batch-flush))))
 
 (define (project-id)
   (if (string? runtime-native-active-project-id)
@@ -1869,6 +1993,54 @@
               (native-host-call nh-op-r3d-draw-model-textured-batch
                 id tex-id dx dy dz 1))
             0))))
+(define (renderer3d-create-batch-cache model-id records dx dy dz)
+  (if (not (nh-active))
+      nil
+      (begin
+        (host-r3d-stage-reset)
+        (runtime3d-stage-list records)
+        (let ((id (native-host-call nh-op-r3d-batch-cache-create
+                    model-id dx dy dz)))
+          (if (> id 0) id nil)))))
+
+(define (renderer3d-update-batch-cache cache-id model-id records dx dy dz)
+  (if (not (nh-active))
+      #f
+      (begin
+        (host-r3d-stage-reset)
+        (runtime3d-stage-list records)
+        (nh-bool (native-host-call nh-op-r3d-batch-cache-update
+                    cache-id model-id dx dy dz)))))
+
+(define (renderer3d-create-primitive-batch-cache kind records dx dy dz)
+  (if (not (nh-active))
+      nil
+      (let ((id (renderer3d-primitive-model-id kind)))
+        (if id
+            (renderer3d-create-batch-cache id records dx dy dz)
+            nil))))
+
+(define (renderer3d-update-primitive-batch-cache cache-id kind records dx dy dz)
+  (if (not (nh-active))
+      #f
+      (let ((id (renderer3d-primitive-model-id kind)))
+        (if id
+            (renderer3d-update-batch-cache cache-id id records dx dy dz)
+            #f))))
+
+(define (renderer3d-draw-batch-cache cache-id texture-id force-triplanar)
+  (if (not (nh-active))
+      #f
+      (let ((tex (if (and (number? texture-id) (> texture-id 0))
+                     texture-id 0)))
+        (nh-bool (native-host-call nh-op-r3d-batch-cache-draw
+                    cache-id tex (if force-triplanar 1 0))))))
+
+(define (renderer3d-free-batch-cache cache-id)
+  (if (not (nh-active))
+      #f
+      (nh-bool (native-host-call nh-op-r3d-batch-cache-free cache-id))))
+
 (define (renderer3d-set-shader-uniform-impl shader uniform values)
   (if (not (nh-active))
       #f
@@ -2027,6 +2199,20 @@
 (define (renderer3d-set-ignore-unlit enabled)
   (if (nh-active)
       (nh-bool (native-host-call nh-op-r3d-set-ignore-unlit (if enabled 1 0)))
+      #f))
+(define (renderer3d-set-occlusion-culling enabled)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-r3d-set-occlusion-culling (if enabled 1 0)))
+      #f))
+(define (renderer3d-set-occlusion-chunk-size size)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-r3d-set-occlusion-chunk-size
+                  (if (and (number? size) (> size 0)) size 16)))
+      #f))
+(define (renderer3d-set-occlusion-query-cap cap)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-r3d-set-occlusion-query-cap
+                  (if (and (number? cap) (>= cap 0)) (floor cap) 0)))
       #f))
 (define (renderer3d-set-clear r g b a)
   (if (nh-active)

@@ -15,6 +15,8 @@
       (list (ia-key KEY-F1) (ia-gamepad GAMEPAD-START)))
     (list "options-menu"
       (list (ia-key KEY-F2) (ia-gamepad GAMEPAD-BACK)))
+    (list "visual-profiler"
+      (list (ia-key KEY-F6) (ia-gamepad GAMEPAD-RTHUMB)))
     (list "menu-up"
       (list (ia-key KEY-UP) (ia-gamepad GAMEPAD-DPAD-UP)
             (ia-axis GAMEPAD-LY -1 0.6)))

@@ -52,14 +52,31 @@ to the backend compiler).
     for non-double-sided materials.
   - GPU skinning: joint matrices uploaded as a float texture (`RGBA32F`,
     `texelFetch` in the vertex shader), no per-frame CPU vertex transform.
-  - Renders into an FBO then blits into SDL_Renderer's current framebuffer,
-    saving/restoring GL state around the pass so the 2D UI overlay continues
-    to work. Falls back to the CPU triangle path when no GLES3 context is
-    available (stub/dummy SDL drivers).
+    A persistent CPU scratch buffer packs the matrices without per-upload
+    malloc/free, and each skin is uploaded at most once per render pass and
+    reused across its primitives and draw commands.
+  - Renders into an FBO cache (keyed by viewport size, LRU capped) then blits
+    into SDL_Renderer's current framebuffer, saving/restoring GL state around
+    the pass so the 2D UI overlay continues to work. Viewports of different
+    sizes reuse their cached FBOs instead of recreating them every frame.
+    Falls back to the CPU triangle path when no GLES3 context is available
+    (stub/dummy SDL drivers).
   - GPU instancing for `renderer3d-draw-model-batch`: flat 13-number records
-    are uploaded as per-instance matrices/tints and drawn with
+    are converted to per-instance matrices/tints and drawn with
     `glDrawElementsInstanced`, so converted scenes with thousands of building,
     floor and fence instances use a handful of draw calls per model group.
+  - Shared instance stream: all frame commands are packed into one contiguous
+    `frame_instances` array and uploaded once per frame into a persistent
+    streaming VBO with `glBufferSubData` (capacity grows only when needed).
+    Shadow and main passes bind slices of that same buffer through instanced
+    attribute offsets instead of re-uploading per primitive and per pass.
+  - Static batch cache: `renderer3d-create-batch-cache`,
+    `renderer3d-update-batch-cache`, `renderer3d-draw-batch-cache` and
+    `renderer3d-free-batch-cache` (plus primitive wrappers) keep precomputed
+    instance matrices in a persistent GPU VBO and upload only when BEAL calls
+    update after the scene changes. Draw-distance culling is still evaluated
+    per frame; fully visible batches use the cached VBO directly and partially
+    culled batches copy the visible matrices into the dynamic frame stream.
   - Queued GPU draws capture the active shader mode (`default`/`unlit`/
     `hit-fx`/`scroll`) when submitted, so mixed-mode frames keep per-draw
     shading when the queue flushes.
@@ -68,6 +85,55 @@ to the backend compiler).
     shaded with 4-tap PCF shadowing on the direct light term (ambient remains).
     Shadow range auto-fits to camera distance or can be fixed with
     `renderer3d-set-shadow-range`.
+  - GL state and uniform caching: program, unit texture bindings, culling
+    state and the hot per-draw uniform values are only changed when they
+    differ from the cached state; custom shader frame uniforms upload once per
+    program per pass, and caches are invalidated around saved/restored state.
+  - View-frustum culling: normalized planes extracted from the camera
+    view-projection matrix test each single draw, dynamic batch instance and
+    static cache chunk/instance by bounding sphere. Fully off-screen instances
+    are skipped before command submission; partially visible static batches
+    copy only their visible instances into the dynamic stream. Draw-distance
+    culling remains combined with the frustum test.
+  - Independent shadow caster visibility: the shadow pass builds its own
+    caster list from single draws, dynamic batches and static cache chunks
+    tested against the light's orthographic shadow frustum (respecting camera
+    draw distance), ignoring the main camera frustum and main-camera occlusion.
+    Off-screen or occluded objects inside the shadow box still cast shadows;
+    shadow instances are compacted into their own streaming VBO and merged
+    like opaque draws.
+  - Conservative GPU occlusion culling for opaque static batch caches
+    (enabled by default when GLES3 occlusion queries are available):
+    - Cache instances are partitioned into spatial XZ chunks (default
+      cell size 16 world units). Batches occupying up to 256 grid cells keep
+      one chunk per cell; larger sparse batches merge Morton-consecutive cells
+      toward ~128 instances per chunk so the query budget covers them. Chunk
+      AABBs bound the instance spheres and are re-derived when BEAL updates
+      the cache or changes the chunk size.
+    - After opaque main-pass depth is rendered, each visible chunk candidate
+      is tested with a `GL_ANY_SAMPLES_PASSED_CONSERVATIVE` query drawing the
+      chunk AABB with the depth-only shadow program. Results are polled
+      asynchronously on the next frame with `GL_QUERY_RESULT_AVAILABLE`;
+      `GL_QUERY_RESULT` is only read once available, never blocking. A query
+      result is used on the following frame and stale results are cleared to
+      visible; previously occluded chunks are retested first, and the
+      per-frame query cap (default 256; 0 disables) clears occluded state for
+      chunks that miss a slot (frustum-only fallback).
+    - Occluded chunks skip only the main color draw. The independent shadow
+      caster list still includes them whenever they intersect the shadow
+      frustum, so shadows do not pop when the visible camera is blocked.
+      Transparent/alpha-tinted caches, custom shaders, interleaved
+      transparent/custom draw frames, and multi-viewport/sub-rect passes fall
+      back to frustum-only main-camera culling.
+    - `renderer3d-set-occlusion-culling`, `renderer3d-set-occlusion-chunk-size`
+      and `renderer3d-set-occlusion-query-cap` tune/disable the stage; BEAL
+      still owns static batch cache policy and dirty tracking.
+  - Draw-call merging/sorting: at GPU flush time, maximal runs of opaque
+    built-in draws are sorted by shader/model/texture/state key and compatible
+    dynamic commands are merged into one instanced draw; dynamic instance data
+    is compacted into one frame stream. Potentially transparent draws (alpha
+    tints, alpha textures, partial material alpha or custom shaders) are kept
+    in original submission order as sorting barriers.
 - **Procedural sky background**: `renderer3d-set-sky` renders a full-screen
   Godot `ProceduralSkyMaterial`-style gradient from camera rays (top/horizon
   and ground-horizon/ground-bottom colors, curve and energy multiplier).
@@ -136,6 +202,21 @@ to the backend compiler).
   `(renderer3d-draw-primitive-textured-batch-offset kind texture-id records dx dy dz)`
   — same batched paths with a per-batch translation offset applied to every
   record (used for animated/infinite-scroll scene blocks).
+- Static/dirty-tracked batch cache:
+  - `(renderer3d-create-batch-cache model-id records dx dy dz)` -> cache id | nil
+  - `(renderer3d-update-batch-cache cache-id model-id records dx dy dz)` -> bool
+  - `(renderer3d-create-primitive-batch-cache kind records dx dy dz)` -> cache id | nil
+  - `(renderer3d-update-primitive-batch-cache cache-id kind records dx dy dz)` -> bool
+  - `(renderer3d-draw-batch-cache cache-id texture-id force-triplanar)` -> bool
+  - `(renderer3d-free-batch-cache cache-id)` -> bool
+  - Use the create/update functions when the scene records change, then draw
+    the cache each frame inside `renderer3d-begin`/`renderer3d-end`. The
+    cache owns the transformed instance data and uploads it to the GPU once
+    per update; draw-distance culling still applies per frame.
+  - `examples/lib/tscn-viewer.beal` uses static batch caches for loaded model,
+    texture, primitive and polygon groups; scene populate/replace bumps a
+    generation so existing caches update in place and stale groups are swept.
+    Scroll-block copies remain dynamic because their offset changes per frame.
 - `(renderer3d-load-texture path)` -> texture id | nil (PNG via stb_image,
   cached by path), `(renderer3d-free-texture id)`
 - `(renderer3d-draw-primitive-textured kind texture-id x y z sx sy sz yaw pitch roll r g b a)`
@@ -174,6 +255,15 @@ to the backend compiler).
   map (enabled by default; requires the GLES3 backend).
 - `(renderer3d-set-shadow-range radius)` — fix the orthographic shadow coverage
   radius in world units (`0` restores automatic camera-distance fitting).
+- `(renderer3d-set-occlusion-culling #t|#f)` — enable/disable conservative
+  GPU occlusion culling for opaque static batch caches (enabled by default
+  when supported).
+- `(renderer3d-set-occlusion-chunk-size size)` — XZ grid chunk size in world
+  units for static batch occlusion chunks (default 16, clamped 1..512;
+  existing caches rebuild their chunks).
+- `(renderer3d-set-occlusion-query-cap cap)` — maximum occlusion queries
+  issued per frame (default 256, clamped 0..1024; `0` disables chunk
+  occlusion and uses frustum-only culling).
 - `(renderer3d-set-fog r g b start end)` / `(renderer3d-clear-fog)` — GLSL
   distance fog blended toward color `(r g b)` between `start` and `end` world
   units from the camera.
@@ -219,8 +309,11 @@ to the backend compiler).
    Animation weights/morph targets are not supported yet.
 3. **LOD and texture deduplication** — draw-distance bounds culling and GPU
    instancing are in place; add LOD and texture deduplication.
-4. **No mipmaps/compression** — textures are uploaded RGBA8 with linear
-   filtering; add mip generation and optional compressed formats.
+4. **No mipmaps/compression** — textures are uploaded RGBA8 with nearest
+   filtering for model textures; add mip generation and optional compressed
+   formats. Conservative GPU occlusion culling is implemented for opaque
+   static batch caches; dynamic batches and skinned/animated instances remain
+   frustum-culled only.
 5. **Only `.glb`** — support external `.gltf` and compressed meshes (Draco)
    only if models need it.
 6. **Remaining Godot shaders** listed above are still candidates for the

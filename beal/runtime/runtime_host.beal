@@ -7,6 +7,28 @@
 (define runtime-host-last-us 0)
 (define runtime-host-frame-cap-us 0)
 (define runtime-host-frame-start-us 0)
+(define runtime-host-error-message nil)
+
+(define (runtime-host-error-value-text value)
+  (if (string? value) value (write-to-string value)))
+
+(define (runtime-host-set-error message)
+  (set! runtime-host-error-message message)
+  message)
+
+(define (runtime-host-clear-error)
+  (set! runtime-host-error-message nil)
+  #t)
+
+(define (runtime-host-record-call-error label reason)
+  (print (string-append "[GAME] BEAL " label " failed: "
+                        (write-to-string reason)))
+  (if runtime-host-error-message
+      #f
+      (runtime-host-set-error
+        (string-append "Runtime error in " label ": "
+                       (runtime-host-error-value-text reason))))
+  #f)
 
 (define (runtime-host-config-value entries key fallback)
   (cond
@@ -104,6 +126,34 @@
                                 (write-to-string (nth 1 result))))
           #f))))
 
+(define (runtime-host-draw-error-screen)
+  (let* ((size (renderer-size))
+         (w (nth 0 size))
+         (h (nth 1 size))
+         (margin 40)
+         (panel-w (- w (* 2 margin)))
+         (panel-h (- h (* 2 margin))))
+    (renderer-clear 18 11 14 255)
+    (renderer-draw-rect margin margin panel-w panel-h 34 20 24 255 1)
+    (renderer-draw-rect margin margin panel-w panel-h 214 96 96 255 0)
+    (draw-text-box "Project failed to load"
+                   (+ margin 24) (+ margin 22)
+                   (- panel-w 48) 42 "left" 1.25)
+    (draw-text-box (if (string? runtime-host-error-message)
+                       runtime-host-error-message
+                       "Unknown project error")
+                   (+ margin 24) (+ margin 74)
+                   (- panel-w 48) (- panel-h 150) "left" 0.8)
+    (draw-text-box "Press F1 to open Commands and choose another project or the launcher."
+                   (+ margin 24) (- (+ margin panel-h) 58)
+                   (- panel-w 48) 40 "left" 0.72)))
+
+(define (runtime-host-project-render)
+  (let ((result (try-eval '(if (callable? render) (render) nil))))
+    (if (nth 0 result)
+        #t
+        (runtime-host-record-call-error "render" (nth 1 result)))))
+
 (define (runtime-profile-mark)
   (list (host-now-us) (host-runtime-heap-allocated)))
 
@@ -112,39 +162,58 @@
 
 (define (runtime-host-render)
   (let* ((start (runtime-profile-mark))
-         (beal-start (host-now-us)))
+         (beal-start (host-now-us))
+         (vp-on visual-profiler-enabled))
+    (if vp-on (visual-profiler-render-mark 0) #t)
     (host-render-frame-begin)
-    (if (engine-command-overlay-open?)
-        nil
-        (runtime-host-call-safe "render"
-          '(if (callable? render) (render) nil)))
+    (if vp-on (visual-profiler-render-mark 1) #t)
+    (if runtime-host-error-message
+        (runtime-host-call-safe "error-screen" '(runtime-host-draw-error-screen))
+        (if (engine-command-overlay-open?)
+            nil
+            (if (not (runtime-host-project-render))
+                (runtime-host-call-safe "error-screen" '(runtime-host-draw-error-screen))
+                nil)))
+    (if vp-on (visual-profiler-render-mark 2) #t)
     (runtime-host-call-safe "engine-command-render" '(engine-command-render))
     (let ((beal-end (host-now-us)))
+      (if vp-on (visual-profiler-render-mark 3) #t)
       (host-render-modules)
+      (if vp-on (visual-profiler-render-mark 4) #t)
+      (if vp-on (visual-profiler-render) #t)
+      (if vp-on (visual-profiler-render-mark 5) #t)
       (host-render-frame-end)
       (runtime-host-call-safe "present" '(host-present-frame))
+      (if vp-on (visual-profiler-render-mark 6) #t)
       (let* ((end (host-now-us))
              (elapsed (- end (nth 0 start)))
              (beal-elapsed (- beal-end beal-start))
              (beal-clamped (if (> beal-elapsed elapsed) elapsed beal-elapsed))
              (alloc0 (nth 1 start))
              (alloc (host-runtime-heap-allocated))
+             (alloc-delta (if (> alloc alloc0) (- alloc alloc0) 0))
              (delta (if (> alloc alloc0) (- alloc alloc0) 1)))
+        (if vp-on
+            (visual-profiler-record-render-finish elapsed alloc-delta)
+            #t)
         (profile-finish-render elapsed beal-clamped delta)))))
 
 (define (runtime-host-reload-bootstrap)
   (if (runtime-host-call-safe "shim-reload"
         '(engine-load-file "beal/runtime/runtime_native_shims.beal"))
-      (if (runtime-host-call-safe "bootstrap-reload"
-            '(engine-load-file runtime-host-bootstrap-file))
-          (runtime-host-call-safe "runtime-bootstrap" '(runtime-bootstrap))
+      (if (runtime-host-call-safe "visual-profiler-reload"
+            '(load-file "beal/runtime/visual_profiler.beal"))
+          (if (runtime-host-call-safe "bootstrap-reload"
+                '(engine-load-file runtime-host-bootstrap-file))
+              (runtime-host-call-safe "runtime-bootstrap" '(runtime-bootstrap))
+              #f)
           #f)
       #f))
 
 (define (runtime-host-process-events)
   (let ((events (input-events)))
     (profile-count-events events)
-    (if (engine-command-overlay-open?)
+    (if (or (engine-command-overlay-open?) runtime-host-error-message)
         nil
         (engine-dispatch-input-events events))))
 
@@ -178,42 +247,78 @@
 
 (define (runtime-host-step-once)
   (let* ((profile-start (runtime-profile-mark))
-         (overlay (engine-command-update))
-         (result (if (not overlay)
-                     (if (callable? update)
-                         (update (/ runtime-host-step-us 1000000.0))
-                         nil)
-                     nil)))
+         (overlay-result (try-eval '(engine-command-update)))
+         (update-result nil))
+    (if (not (nth 0 overlay-result))
+        (runtime-host-record-call-error "global commands" (nth 1 overlay-result))
+        (let ((overlay (nth 1 overlay-result)))
+          (if (and (not overlay)
+                   (not runtime-host-error-message)
+                   (callable? update))
+              (let* ((dt (/ runtime-host-step-us 1000000.0))
+                     (result (try-eval '(update dt))))
+                (if (nth 0 result)
+                    (set! update-result (nth 1 result))
+                    (runtime-host-record-call-error "update" (nth 1 result))))
+              nil)))
+    (if visual-profiler-enabled
+        (visual-profiler-record-update profile-start)
+        #t)
     (runtime-profile-finish-update profile-start)
-    result))
+    update-result))
 
 (define (runtime-host-loop-step)
   (if (not (host-running?))
       #f
       (begin
         (set! runtime-host-frame-start-us (host-now-us))
-        (runtime-native-gc-maybe)
-        (if (not (host-poll-events))
-            (host-wait-events runtime-host-wait-ms)
-            #t)
-        (runtime-host-process-events)
-        (let ((changes (host-poll-file-changes)))
-          (if (runtime-host-changes-have-bootstrap? changes)
-              (runtime-host-reload-bootstrap)
-              nil)
-          (if (runtime-host-changes-have-project? changes)
-              (begin
-                (host-pump-events)
-                (engine-reload-project)
-                (host-pump-events)
+        (let ((vp-on visual-profiler-enabled))
+          (if vp-on
+              (visual-profiler-begin-frame runtime-host-frame-start-us)
+              #t)
+          (let ((gc-start (if (or vp-on profile-enabled) (host-now-us) 0)))
+            (runtime-native-gc-maybe)
+            (let ((gc-end (if (or vp-on profile-enabled) (host-now-us) 0)))
+              (if vp-on
+                  (visual-profiler-record-gc (- gc-end gc-start))
+                  #t)
+              (if profile-enabled
+                  (profile-record-real-gc
+                    (let ((elapsed (- gc-end gc-start)))
+                      (if (> elapsed 0) elapsed 1)))
+                  #t)))
+          (let ((input-start (if vp-on (host-now-us) 0)))
+            (if (not (host-poll-events))
+                (if vp-on
+                    (let ((wait-start (host-now-us)))
+                      (host-wait-events runtime-host-wait-ms)
+                      (visual-profiler-record-wait (- (host-now-us) wait-start)))
+                    (host-wait-events runtime-host-wait-ms))
                 #t)
-              nil))
-        (if (host-running?)
-            (let ((now (host-now-us)))
-              (runtime-host-update-steps now)
-              (if (host-running?) (runtime-host-render) #t))
-            #f)
-        (runtime-host-pace-frame)
+            (runtime-host-process-events)
+            (let ((changes (host-poll-file-changes)))
+              (if (runtime-host-changes-have-bootstrap? changes)
+                  (runtime-host-reload-bootstrap)
+                  nil)
+              (if (runtime-host-changes-have-project? changes)
+                  (begin
+                    (host-pump-events)
+                    (engine-reload-project)
+                    (host-pump-events)
+                    #t)
+                  nil))
+            (if vp-on
+                (visual-profiler-record-input (- (host-now-us) input-start))
+                #t))
+          (if (host-running?)
+              (let ((now (host-now-us)))
+                (runtime-host-update-steps now)
+                (if (host-running?) (runtime-host-render) #t))
+              #f)
+          (runtime-host-pace-frame)
+          (if vp-on
+              (visual-profiler-finish-frame (host-now-us))
+              #t))
         (runtime-host-loop-step))))
 
 (define (runtime-host-loop)
@@ -281,7 +386,14 @@
                            #f)))))))))))
 
 (define (runtime-headless-loop tick)
-  (runtime-native-gc-maybe)
+  (let ((gc-start (if profile-enabled (host-now-us) 0))
+        (gc-count0 (if profile-enabled (host-runtime-gc-count) 0)))
+    (runtime-native-gc-maybe)
+    (if (and profile-enabled (> (host-runtime-gc-count) gc-count0))
+        (profile-record-real-gc
+          (let ((elapsed (- (host-now-us) gc-start)))
+            (if (> elapsed 0) elapsed 1)))
+        #t))
   (if (>= tick runtime-headless-ticks)
       #t
       (if (runtime-headless-step tick)

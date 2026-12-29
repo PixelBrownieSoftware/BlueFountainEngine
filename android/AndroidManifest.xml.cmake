@@ -20,6 +20,7 @@
             android:alwaysRetainTaskState="true"
             android:launchMode="singleInstance"
             android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:screenOrientation="@ANDROID_SCREEN_ORIENTATION@"
             android:preferMinimalPostProcessing="true"
             android:exported="true">
             <intent-filter>

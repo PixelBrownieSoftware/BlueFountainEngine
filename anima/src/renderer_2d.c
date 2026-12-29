@@ -9,6 +9,26 @@
 #include <sys/stat.h>
 
 #ifdef BFE_HAVE_SDL3
+#ifdef _WIN32
+typedef struct _stat64 beal_stat_struct;
+#define bfe_image_stat(path, st) _stat64((path), (struct _stat64 *)(st))
+#else
+typedef struct stat beal_stat_struct;
+#define bfe_image_stat(path, st) stat((path), (st))
+#endif
+
+static bool same_image_version(const beal_stat_struct *a,
+                               const beal_stat_struct *b) {
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+           a->st_size == b->st_size &&
+           BEAL_STAT_MTIME(a).tv_sec == BEAL_STAT_MTIME(b).tv_sec &&
+           BEAL_STAT_MTIME(a).tv_nsec == BEAL_STAT_MTIME(b).tv_nsec &&
+           BEAL_STAT_CTIME(a).tv_sec == BEAL_STAT_CTIME(b).tv_sec &&
+           BEAL_STAT_CTIME(a).tv_nsec == BEAL_STAT_CTIME(b).tv_nsec;
+}
+#endif
+
+#ifdef BFE_HAVE_SDL3
 #include <SDL3/SDL.h>
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
@@ -139,25 +159,87 @@ static const unsigned char font_8x8[FONT_CHAR_COUNT][FONT_H] = {
 
 
 #define RENDERER2D_INITIAL_TEXTURES 64
-#define RENDERER2D_TEXT_CACHE_SIZE 128
-#define RENDERER2D_MEASURE_CACHE_SIZE 256
+#define RENDERER2D_TEXT_CACHE_SIZE 256
+#define RENDERER2D_TEXT_CACHE_BUCKETS 256
+#define RENDERER2D_MEASURE_CACHE_SIZE 512
+#define RENDERER2D_MEASURE_CACHE_BUCKETS 512
 
 #ifdef BFE_HAVE_SDL3
 typedef struct {
     char *text;
+    size_t length;
+    uint64_t hash;
     SDL_Texture *texture;
     int width;
     int height;
+    int outline_px;
     uint64_t last_used;
     void *font;
+    uint16_t next;
 } RendererTextCacheEntry;
 typedef struct {
     char *text;
+    size_t length;
+    uint64_t hash;
     int width;
     int height;
     uint64_t last_used;
     void *font;
+    uint16_t next;
 } RendererTextMeasureEntry;
+
+typedef enum {
+    R2D_BATCH_RECT = 0,
+    R2D_BATCH_LINE,
+    R2D_BATCH_TEXT,
+    R2D_BATCH_TEXTURE,
+    R2D_BATCH_TEXTURE_REGION
+} Renderer2DBatchKind;
+
+typedef struct {
+    Renderer2DBatchKind kind;
+    float x, y, w, h;
+    float x2, y2;
+    float sx, sy, sw, sh;
+    float rotation, scale_x, scale_y, thickness;
+    uint8_t r, g, b, a;
+    bool filled;
+    bool flip_x, flip_y;
+    Renderer2DTexture texture_handle;
+    SDL_Texture *texture;
+} Renderer2DBatchCommand;
+
+typedef struct {
+    char *path;
+    beal_stat_struct version;
+    uint64_t palette_hash;
+    unsigned int palette_count;
+    uint32_t refs;
+    bool cacheable;
+} RendererTextureMeta;
+
+#ifdef BFE_HAVE_TTF
+#define RENDERER2D_ASCII_FIRST 32
+#define RENDERER2D_ASCII_LAST 126
+#define RENDERER2D_ASCII_COUNT (RENDERER2D_ASCII_LAST - RENDERER2D_ASCII_FIRST + 1)
+#define RENDERER2D_GLYPH_ATLAS_MAX 4
+typedef struct {
+    int x, y, w, h;
+    int advance;
+    int layout_w;
+} RendererGlyphEntry;
+typedef struct {
+    TTF_Font *render_font;
+    int outline_px;
+    SDL_Texture *texture;
+    int tex_w, tex_h, line_h;
+    RendererGlyphEntry glyphs[RENDERER2D_ASCII_COUNT];
+    RendererGlyphEntry fill_glyphs[RENDERER2D_ASCII_COUNT];
+    int16_t *kerning;
+    bool has_fill;
+    bool ready;
+} RendererGlyphAtlas;
+#endif
 #endif
 
 struct Renderer2D {
@@ -170,9 +252,14 @@ struct Renderer2D {
     SDL_Window *window;
     SDL_Renderer *renderer;
     SDL_Texture **textures;
+    RendererTextureMeta *texture_meta;
     uint32_t texture_count;
     uint32_t texture_capacity;
     Renderer2DTexture font_texture;
+    SDL_Texture *size_cache_tex;
+    float size_cache_w, size_cache_h;
+    SDL_Texture *scale_cache_tex;
+    SDL_ScaleMode scale_cache_mode;
     SDL_Cursor *cursors[RENDERER2D_CURSOR_COUNT];
     int active_cursor;
 #ifdef BFE_HAVE_TTF
@@ -180,13 +267,86 @@ struct Renderer2D {
     TTF_Font *font;
     TTF_Font *font_stack[8];
     int font_stack_depth;
+    TTF_Font *outline_font;
+    TTF_Font *outline_font_source;
+    int outline_font_px;
+    char default_font_path[512];
+    char custom_font_path[512];
     RendererTextCacheEntry text_cache[RENDERER2D_TEXT_CACHE_SIZE];
+    uint16_t text_cache_buckets[RENDERER2D_TEXT_CACHE_BUCKETS];
+    uint16_t text_cache_count;
+    uint16_t text_cache_last;
     uint64_t text_cache_clock;
     RendererTextMeasureEntry measure_cache[RENDERER2D_MEASURE_CACHE_SIZE];
+    uint16_t measure_cache_buckets[RENDERER2D_MEASURE_CACHE_BUCKETS];
+    uint16_t measure_cache_count;
+    uint16_t measure_cache_last;
     uint64_t measure_cache_clock;
+    RendererGlyphAtlas glyph_atlases[RENDERER2D_GLYPH_ATLAS_MAX];
+    int glyph_atlas_count;
 #endif
+    Renderer2DBatchCommand *batch_commands;
+    size_t batch_command_count;
+    size_t batch_command_capacity;
+    bool batch_active;
+    SDL_Vertex *batch_vertices;
+    int batch_vertex_count;
+    int batch_vertex_capacity;
+    int *batch_indices;
+    int batch_index_count;
+    int batch_index_capacity;
+    SDL_Texture *batch_geom_texture;
 #endif
 };
+
+#ifdef BFE_HAVE_SDL3
+static void sdl_auto_flush(Renderer2D *r);
+static bool sdl_batch_flush(Renderer2D *r);
+static bool sdl_batch_flush_geometry(Renderer2D *r);
+static bool sdl_batch_reserve_vertices(Renderer2D *r, int extra_vertices,
+                                       int extra_indices);
+static bool sdl_batch_set_texture(Renderer2D *r, SDL_Texture *texture);
+static bool sdl_batch_emit_quad(Renderer2D *r, SDL_Texture *texture,
+                                float x, float y, float w, float h,
+                                float u0, float v0, float u1, float v1,
+                                uint8_t red, uint8_t green, uint8_t blue,
+                                uint8_t alpha);
+static bool sdl_batch_emit_line_quad(Renderer2D *r, float x1, float y1,
+                                     float x2, float y2, float thickness,
+                                     uint8_t red, uint8_t green, uint8_t blue,
+                                     uint8_t alpha);
+static bool sdl_texture_size_cached(Renderer2D *r, SDL_Texture *tex,
+                                    float *width, float *height);
+static bool sdl_set_scale_mode_cached(Renderer2D *r, SDL_Texture *tex,
+                                      SDL_ScaleMode mode);
+static bool sdl_geom_emit_quad_points(Renderer2D *r, SDL_Texture *texture,
+                                      const SDL_FPoint p[4],
+                                      float u0, float v0, float u1, float v1,
+                                      uint8_t red, uint8_t green, uint8_t blue,
+                                      uint8_t alpha);
+static bool sdl_draw_texture(Renderer2D *r, Renderer2DTexture texture,
+                             float x, float y, float w, float h,
+                             float rotation, float scale_x, float scale_y);
+static bool sdl_draw_texture_region(Renderer2D *r, Renderer2DTexture texture,
+                                    float sx, float sy, float sw, float sh,
+                                    float x, float y, float w, float h,
+                                    bool flip_x, bool flip_y, float rotation);
+#ifdef BFE_HAVE_TTF
+static void sdl_glyph_atlases_clear(Renderer2D *r);
+static TTF_Font *sdl_outline_font(Renderer2D *r, int outline_px);
+static bool sdl_draw_text_atlas(Renderer2D *r, const char *text,
+                                float x, float y, uint8_t red, uint8_t green,
+                                uint8_t blue, uint8_t alpha, float scale);
+static bool sdl_draw_text_outlined_atlas(Renderer2D *r, const char *text,
+                                         float x, float y, uint8_t red,
+                                         uint8_t green, uint8_t blue,
+                                         uint8_t alpha, uint8_t outline_red,
+                                         uint8_t outline_green,
+                                         uint8_t outline_blue,
+                                         uint8_t outline_alpha, int outline_px,
+                                         float scale);
+#endif
+#endif
 
 /* ============================ STUB BACKEND ============================ */
 
@@ -258,6 +418,61 @@ static bool stub_draw_texture(Renderer2D *r, Renderer2DTexture texture,
     return false;
 }
 
+static bool stub_draw_text_outlined(Renderer2D *r, Renderer2DTexture font,
+                                    const char *text, float x, float y,
+                                    uint8_t red, uint8_t green, uint8_t blue,
+                                    uint8_t alpha,
+                                    uint8_t outline_red, uint8_t outline_green,
+                                    uint8_t outline_blue, uint8_t outline_alpha,
+                                    float outline_px, float scale) {
+    (void)r; (void)font; (void)text; (void)x; (void)y;
+    (void)red; (void)green; (void)blue; (void)alpha; (void)outline_px;
+    (void)outline_red; (void)outline_green; (void)outline_blue;
+    (void)outline_alpha; (void)scale;
+    return false;
+}
+
+static bool stub_batch_begin(Renderer2D *r) { (void)r; return false; }
+static bool stub_batch_rect(Renderer2D *r, float x, float y, float w, float h,
+                            uint8_t red, uint8_t green, uint8_t blue,
+                            uint8_t alpha, bool filled) {
+    (void)r; (void)x; (void)y; (void)w; (void)h;
+    (void)red; (void)green; (void)blue; (void)alpha; (void)filled;
+    return false;
+}
+static bool stub_batch_line(Renderer2D *r, float x1, float y1, float x2, float y2,
+                            uint8_t red, uint8_t green, uint8_t blue,
+                            uint8_t alpha, float thickness) {
+    (void)r; (void)x1; (void)y1; (void)x2; (void)y2;
+    (void)red; (void)green; (void)blue; (void)alpha; (void)thickness;
+    return false;
+}
+static bool stub_batch_text(Renderer2D *r, Renderer2DTexture font,
+                            const char *text, float x, float y,
+                            uint8_t red, uint8_t green, uint8_t blue,
+                            uint8_t alpha, float scale) {
+    (void)r; (void)font; (void)text; (void)x; (void)y;
+    (void)red; (void)green; (void)blue; (void)alpha; (void)scale;
+    return false;
+}
+static bool stub_batch_texture(Renderer2D *r, Renderer2DTexture texture,
+                               float x, float y, float w, float h,
+                               float rotation, float scale_x, float scale_y) {
+    (void)r; (void)texture; (void)x; (void)y; (void)w; (void)h;
+    (void)rotation; (void)scale_x; (void)scale_y;
+    return false;
+}
+static bool stub_batch_texture_region(Renderer2D *r, Renderer2DTexture texture,
+                                      float sx, float sy, float sw, float sh,
+                                      float x, float y, float w, float h,
+                                      bool flip_x, bool flip_y, float rotation) {
+    (void)r; (void)texture; (void)sx; (void)sy; (void)sw; (void)sh;
+    (void)x; (void)y; (void)w; (void)h; (void)flip_x; (void)flip_y;
+    (void)rotation;
+    return false;
+}
+static bool stub_batch_flush(Renderer2D *r) { (void)r; return false; }
+
 static bool stub_draw_rect(Renderer2D *r, float x, float y, float w, float h,
                            uint8_t red, uint8_t green, uint8_t blue, uint8_t alpha,
                            bool filled) {
@@ -296,6 +511,11 @@ static Renderer2DWindowMode stub_window_mode(Renderer2D *r) {
 }
 
 static bool stub_set_vsync(Renderer2D *r, bool enabled) {
+    (void)r; (void)enabled;
+    return false;
+}
+
+static bool stub_set_text_input(Renderer2D *r, bool enabled) {
     (void)r; (void)enabled;
     return false;
 }
@@ -371,6 +591,11 @@ static bool stub_set_cursor(Renderer2D *r, Renderer2DCursor cursor) {
     return false;
 }
 
+static bool stub_set_mouse_capture(Renderer2D *r, bool capture) {
+    (void)r; (void)capture;
+    return false;
+}
+
 static Renderer2DTexture stub_gradient_atlas(Renderer2D *r) {
     (void)r;
     return RENDERER2D_TEXTURE_INVALID;
@@ -380,14 +605,6 @@ static Renderer2DTexture stub_gradient_atlas(Renderer2D *r) {
 
 #else /* BFE_HAVE_SDL3 */
 
-static const double renderer_pi = 3.14159265358979323846;
-
-#ifdef _WIN32
-#define bfe_image_stat(path, st) _stat64((path), (struct _stat64 *)(st))
-#else
-#define bfe_image_stat(path, st) stat((path), (st))
-#endif
-
 static struct {
     char *path;
     stbi_uc *pixels;
@@ -395,16 +612,6 @@ static struct {
     int height;
     beal_stat_struct file_version;
 } image_pixel_cache;
-
-static bool same_image_version(const beal_stat_struct *a,
-                               const beal_stat_struct *b) {
-    return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
-           a->st_size == b->st_size &&
-           BEAL_STAT_MTIME(a).tv_sec == BEAL_STAT_MTIME(b).tv_sec &&
-           BEAL_STAT_MTIME(a).tv_nsec == BEAL_STAT_MTIME(b).tv_nsec &&
-           BEAL_STAT_CTIME(a).tv_sec == BEAL_STAT_CTIME(b).tv_sec &&
-           BEAL_STAT_CTIME(a).tv_nsec == BEAL_STAT_CTIME(b).tv_nsec;
-}
 
 static void clear_image_pixel_cache(void) {
     free(image_pixel_cache.path);
@@ -512,7 +719,10 @@ static bool sdl_init(Renderer2D *r, int width, int height, const char *title) {
         const char *selected_font = getenv("BFE_GAME_FONT");
         if (selected_font && *selected_font) {
             r->font = TTF_OpenFont(selected_font, 24);
-            if (!r->font) {
+            if (r->font) {
+                snprintf(r->default_font_path, sizeof(r->default_font_path),
+                         "%s", selected_font);
+            } else {
                 fprintf(stderr, "[RENDERER] Cannot open BFE_GAME_FONT '%s': %s; using a fallback font\n",
                         selected_font, SDL_GetError());
             }
@@ -535,7 +745,11 @@ static bool sdl_init(Renderer2D *r, int width, int height, const char *title) {
         };
         for (size_t i = 0; !r->font && i < sizeof(fonts) / sizeof(fonts[0]); i++) {
             r->font = TTF_OpenFont(fonts[i], 24);
-            if (r->font) break;
+            if (r->font) {
+                snprintf(r->default_font_path, sizeof(r->default_font_path),
+                         "%s", fonts[i]);
+                break;
+            }
         }
         r->default_font = r->font;
         if (r->font)
@@ -556,7 +770,18 @@ static bool sdl_init(Renderer2D *r, int width, int height, const char *title) {
 }
 
 #ifdef BFE_HAVE_TTF
+static void sdl_close_outline_font(Renderer2D *r) {
+    if (r->outline_font) {
+        TTF_CloseFont(r->outline_font);
+        r->outline_font = NULL;
+    }
+    r->outline_font_source = NULL;
+    r->outline_font_px = 0;
+}
+
 static void sdl_clear_text_cache(Renderer2D *r) {
+    sdl_auto_flush(r);
+    sdl_glyph_atlases_clear(r);
     for (size_t i = 0; i < RENDERER2D_TEXT_CACHE_SIZE; i++) {
         if (r->text_cache[i].texture) {
             SDL_DestroyTexture(r->text_cache[i].texture);
@@ -565,12 +790,21 @@ static void sdl_clear_text_cache(Renderer2D *r) {
         free(r->text_cache[i].text);
         r->text_cache[i].text = NULL;
         r->text_cache[i].font = NULL;
+        r->text_cache[i].next = 0;
     }
     for (size_t i = 0; i < RENDERER2D_MEASURE_CACHE_SIZE; i++) {
         free(r->measure_cache[i].text);
         r->measure_cache[i].text = NULL;
         r->measure_cache[i].font = NULL;
+        r->measure_cache[i].next = 0;
     }
+    memset(r->text_cache_buckets, 0, sizeof(r->text_cache_buckets));
+    memset(r->measure_cache_buckets, 0, sizeof(r->measure_cache_buckets));
+    r->text_cache_count = 0;
+    r->text_cache_last = 0;
+    r->measure_cache_count = 0;
+    r->measure_cache_last = 0;
+    sdl_close_outline_font(r);
 }
 
 static bool sdl_set_font(Renderer2D *r, const char *path) {
@@ -584,6 +818,7 @@ static bool sdl_set_font(Renderer2D *r, const char *path) {
     sdl_clear_text_cache(r);
     if (r->font && r->font != r->default_font) TTF_CloseFont(r->font);
     r->font = font;
+    snprintf(r->custom_font_path, sizeof(r->custom_font_path), "%s", path);
     r->font_stack_depth = 0;
     return true;
 }
@@ -619,6 +854,7 @@ static void sdl_shutdown(Renderer2D *r) {
     clear_image_pixel_cache();
 #ifdef BFE_HAVE_TTF
     sdl_clear_text_cache(r);
+    sdl_close_outline_font(r);
     if (r->font && r->font != r->default_font) TTF_CloseFont(r->font);
     if (r->default_font) TTF_CloseFont(r->default_font);
     r->font = NULL;
@@ -632,10 +868,35 @@ static void sdl_shutdown(Renderer2D *r) {
             r->textures[i] = NULL;
         }
     }
+    if (r->texture_meta) {
+        for (uint32_t i = 0; i < r->texture_capacity; i++)
+            free(r->texture_meta[i].path);
+        free(r->texture_meta);
+        r->texture_meta = NULL;
+    }
     free(r->textures);
     r->textures = NULL;
     r->texture_count = 0;
     r->texture_capacity = 0;
+    r->size_cache_tex = NULL;
+    r->size_cache_w = 0;
+    r->size_cache_h = 0;
+    r->scale_cache_tex = NULL;
+    r->scale_cache_mode = SDL_SCALEMODE_INVALID;
+    free(r->batch_commands);
+    r->batch_commands = NULL;
+    r->batch_command_count = 0;
+    r->batch_command_capacity = 0;
+    r->batch_active = false;
+    free(r->batch_vertices);
+    r->batch_vertices = NULL;
+    r->batch_vertex_count = 0;
+    r->batch_vertex_capacity = 0;
+    free(r->batch_indices);
+    r->batch_indices = NULL;
+    r->batch_index_count = 0;
+    r->batch_index_capacity = 0;
+    r->batch_geom_texture = NULL;
     r->font_texture = RENDERER2D_TEXTURE_INVALID;
     for (int i = 0; i < RENDERER2D_CURSOR_COUNT; i++) {
         if (r->cursors[i]) {
@@ -660,21 +921,25 @@ static void sdl_shutdown(Renderer2D *r) {
 
 static bool sdl_begin_frame(Renderer2D *r) {
     if (!r || !r->available || !r->renderer) return false;
+    sdl_auto_flush(r);
     return SDL_RenderClear(r->renderer);
 }
 
 static bool sdl_end_frame(Renderer2D *r) {
-    (void)r;
+    if (!r || !r->available || !r->renderer) return false;
+    sdl_auto_flush(r);
     return true;
 }
 
 static bool sdl_present(Renderer2D *r) {
     if (!r || !r->available || !r->renderer) return false;
+    sdl_auto_flush(r);
     return SDL_RenderPresent(r->renderer);
 }
 
 static bool sdl_clear(Renderer2D *r, uint8_t red, uint8_t green, uint8_t blue, uint8_t alpha) {
     if (!r || !r->available || !r->renderer) return false;
+    sdl_auto_flush(r);
     return SDL_SetRenderDrawColor(r->renderer, red, green, blue, alpha) &&
            SDL_RenderClear(r->renderer);
 }
@@ -691,12 +956,25 @@ static Renderer2DTexture sdl_store_texture(Renderer2D *r, SDL_Texture *texture) 
             SDL_DestroyTexture(texture);
             return RENDERER2D_TEXTURE_INVALID;
         }
+        RendererTextureMeta *meta_resized =
+            realloc(r->texture_meta, (size_t)next * sizeof(*meta_resized));
+        if (!meta_resized) {
+            r->textures = resized;
+            SDL_DestroyTexture(texture);
+            return RENDERER2D_TEXTURE_INVALID;
+        }
         memset(resized + r->texture_capacity, 0,
                (size_t)(next - r->texture_capacity) * sizeof(*resized));
+        memset(meta_resized + r->texture_capacity, 0,
+               (size_t)(next - r->texture_capacity) * sizeof(*meta_resized));
         r->textures = resized;
+        r->texture_meta = meta_resized;
         r->texture_capacity = next;
     }
     r->textures[slot] = texture;
+    r->texture_meta[slot].path = NULL;
+    r->texture_meta[slot].refs = 1;
+    r->texture_meta[slot].cacheable = false;
     if (slot == r->texture_count) r->texture_count++;
     return slot + 1;
 }
@@ -740,12 +1018,44 @@ static Renderer2DTexture sdl_load_rgba_texture(Renderer2D *r, uint8_t *pixels,
     return sdl_store_texture(r, texture);
 }
 
+static uint64_t sdl_palette_hash(const Renderer2DColorSwap *swaps,
+                                 unsigned int count) {
+    uint64_t hash = UINT64_C(1469598103934665603);
+    hash ^= count;
+    hash *= UINT64_C(1099511628211);
+    for (unsigned int i = 0; i < count; i++) {
+        for (int c = 0; c < 3; c++) {
+            hash ^= swaps[i].from[c];
+            hash *= UINT64_C(1099511628211);
+            hash ^= swaps[i].to[c];
+            hash *= UINT64_C(1099511628211);
+        }
+    }
+    return hash;
+}
+
 static Renderer2DTexture sdl_load_palette_texture(Renderer2D *r, const char *path,
                                                   const Renderer2DColorSwap *swaps,
                                                   unsigned int count) {
     if (!r || !r->available || !r->renderer || !path)
         return RENDERER2D_TEXTURE_INVALID;
-
+    if (!swaps) count = 0;
+    beal_stat_struct before;
+    bool have_stat = bfe_image_stat(path, &before) == 0;
+    uint64_t palette_hash = sdl_palette_hash(swaps, count);
+    if (have_stat) {
+        for (uint32_t i = 0; i < r->texture_count; i++) {
+            RendererTextureMeta *meta = &r->texture_meta[i];
+            if (r->textures[i] && meta->cacheable && meta->path &&
+                meta->palette_hash == palette_hash &&
+                meta->palette_count == count &&
+                strcmp(meta->path, path) == 0 &&
+                same_image_version(&meta->version, &before)) {
+                meta->refs++;
+                return i + 1;
+            }
+        }
+    }
     int width = 0, height = 0, channels = 0;
     stbi_uc *pixels = stbi_load(path, &width, &height, &channels, 4);
     if (!pixels) {
@@ -756,17 +1066,47 @@ static Renderer2DTexture sdl_load_palette_texture(Renderer2D *r, const char *pat
     Renderer2DTexture texture = sdl_load_rgba_texture(
         r, pixels, width, height, swaps, count, path);
     stbi_image_free(pixels);
+    if (texture != RENDERER2D_TEXTURE_INVALID && have_stat) {
+        beal_stat_struct after;
+        if (bfe_image_stat(path, &after) == 0 &&
+            same_image_version(&before, &after)) {
+            uint32_t idx = texture - 1;
+            size_t length = strlen(path) + 1;
+            char *copy = malloc(length);
+            if (copy) {
+                memcpy(copy, path, length);
+                RendererTextureMeta *meta = &r->texture_meta[idx];
+                free(meta->path);
+                meta->path = copy;
+                meta->version = after;
+                meta->palette_hash = palette_hash;
+                meta->palette_count = count;
+                meta->refs = 1;
+                meta->cacheable = true;
+            }
+        }
+    }
     return texture;
 }
 
 static void sdl_free_texture(Renderer2D *r, Renderer2DTexture texture) {
     if (!r || texture == RENDERER2D_TEXTURE_INVALID || texture > r->texture_count) return;
     uint32_t idx = texture - 1;
-    if (r->textures[idx]) {
-        SDL_DestroyTexture(r->textures[idx]);
-        r->textures[idx] = NULL;
-        if (r->font_texture == texture) r->font_texture = RENDERER2D_TEXTURE_INVALID;
+    if (!r->textures[idx]) return;
+    RendererTextureMeta *meta = &r->texture_meta[idx];
+    if (meta->cacheable && meta->refs > 1) {
+        meta->refs--;
+        return;
     }
+    SDL_Texture *sdl_tex = r->textures[idx];
+    sdl_auto_flush(r);
+    if (r->size_cache_tex == sdl_tex) r->size_cache_tex = NULL;
+    if (r->scale_cache_tex == sdl_tex) r->scale_cache_tex = NULL;
+    SDL_DestroyTexture(sdl_tex);
+    r->textures[idx] = NULL;
+    free(meta->path);
+    memset(meta, 0, sizeof(*meta));
+    if (r->font_texture == texture) r->font_texture = RENDERER2D_TEXTURE_INVALID;
 }
 
 static Renderer2DTexture sdl_create_texture_rgba(Renderer2D *r, const uint8_t *pixels,
@@ -791,6 +1131,7 @@ static bool sdl_draw_triangles(Renderer2D *r, Renderer2DTexture texture,
     if (!r || !r->available || !r->renderer || !vertices ||
         vertex_count <= 0 || index_count <= 0 || !indices)
         return false;
+    sdl_auto_flush(r);
     SDL_Texture *sdl_tex = NULL;
     if (texture != RENDERER2D_TEXTURE_INVALID) {
         if (texture > r->texture_count || !r->textures[texture - 1]) return false;
@@ -820,23 +1161,20 @@ static bool sdl_draw_texture(Renderer2D *r, Renderer2DTexture texture,
                              float rotation, float scale_x, float scale_y) {
     if (!r || !r->available || !r->renderer) return false;
     if (texture == RENDERER2D_TEXTURE_INVALID || texture > r->texture_count) return false;
-
     SDL_Texture *sdl_tex = r->textures[texture - 1];
     if (!sdl_tex) return false;
-
-    /* Screen-space coordinates: no camera transform here. */
-    float draw_w = w * scale_x;
-    float draw_h = h * scale_y;
-    SDL_FRect dst = {x - draw_w / 2.0f, y - draw_h / 2.0f, draw_w, draw_h};
-
-    SDL_SetTextureColorMod(sdl_tex, 255, 255, 255);
-    SDL_SetTextureAlphaMod(sdl_tex, 255);
-
-    SDL_FPoint center = {draw_w / 2.0f, draw_h / 2.0f};
-    float degrees = rotation * 180.0f / (float)renderer_pi;
-
-    return SDL_RenderTextureRotated(r->renderer, sdl_tex, NULL, &dst,
-                                    degrees, &center, SDL_FLIP_NONE);
+    float hw = w * scale_x * 0.5f;
+    float hh = h * scale_y * 0.5f;
+    float c = cosf(rotation), sn = sinf(rotation);
+    float lx[4] = {-hw, hw, hw, -hw};
+    float ly[4] = {-hh, -hh, hh, hh};
+    SDL_FPoint p[4];
+    for (int i = 0; i < 4; i++) {
+        p[i].x = x + lx[i] * c - ly[i] * sn;
+        p[i].y = y + lx[i] * sn + ly[i] * c;
+    }
+    return sdl_geom_emit_quad_points(r, sdl_tex, p, 0, 0, 1, 1,
+                                     255, 255, 255, 255);
 }
 
 static bool sdl_draw_texture_region(Renderer2D *r, Renderer2DTexture texture,
@@ -849,36 +1187,55 @@ static bool sdl_draw_texture_region(Renderer2D *r, Renderer2DTexture texture,
         !isfinite(rotation))
         return false;
     SDL_Texture *tex = r->textures[texture - 1];
-    float tw, th;
-    if (!SDL_GetTextureSize(tex, &tw, &th) || sx + sw > tw || sy + sh > th)
+    float tw = 0, th = 0;
+    if (!sdl_texture_size_cached(r, tex, &tw, &th) ||
+        sx + sw > tw || sy + sh > th)
         return false;
-    SDL_FRect src = {sx, sy, sw, sh};
-    SDL_FRect dst = {x, y, w, h};
-    if (!SDL_SetTextureColorMod(tex, 255, 255, 255) ||
-        !SDL_SetTextureAlphaMod(tex, 255) ||
-        !SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_NEAREST))
-        return false;
-    if (!flip_x && !flip_y && rotation == 0)
-        return SDL_RenderTexture(r->renderer, tex, &src, &dst);
-    SDL_FlipMode flip = (SDL_FlipMode)((flip_x ? SDL_FLIP_HORIZONTAL : 0) |
-                                       (flip_y ? SDL_FLIP_VERTICAL : 0));
-    double degrees = (double)rotation * 180.0 / renderer_pi;
-    return SDL_RenderTextureRotated(r->renderer, tex, &src, &dst, degrees, NULL, flip);
+    if (!sdl_set_scale_mode_cached(r, tex, SDL_SCALEMODE_NEAREST)) return false;
+    float u0 = sx / tw, v0 = sy / th;
+    float u1 = (sx + sw) / tw, v1 = (sy + sh) / th;
+    if (flip_x) { float t = u0; u0 = u1; u1 = t; }
+    if (flip_y) { float t = v0; v0 = v1; v1 = t; }
+    SDL_FPoint p[4];
+    if (rotation == 0.0f) {
+        p[0] = (SDL_FPoint){x, y};
+        p[1] = (SDL_FPoint){x + w, y};
+        p[2] = (SDL_FPoint){x + w, y + h};
+        p[3] = (SDL_FPoint){x, y + h};
+    } else {
+        float hw = w * 0.5f, hh = h * 0.5f;
+        float cx = x + hw, cy = y + hh;
+        float c = cosf(rotation), sn = sinf(rotation);
+        float lx[4] = {-hw, hw, hw, -hw};
+        float ly[4] = {-hh, -hh, hh, hh};
+        for (int i = 0; i < 4; i++) {
+            p[i].x = cx + lx[i] * c - ly[i] * sn;
+            p[i].y = cy + lx[i] * sn + ly[i] * c;
+        }
+    }
+    return sdl_geom_emit_quad_points(r, tex, p, u0, v0, u1, v1,
+                                     255, 255, 255, 255);
 }
 
 static bool sdl_draw_rect(Renderer2D *r, float x, float y, float w, float h,
                           uint8_t red, uint8_t green, uint8_t blue, uint8_t alpha,
                           bool filled) {
     if (!r || !r->available || !r->renderer) return false;
-
-    SDL_FRect dst = {x, y, w, h};
-
-    SDL_SetRenderDrawColor(r->renderer, red, green, blue, alpha);
     if (filled) {
-        return SDL_RenderFillRect(r->renderer, &dst);
-    } else {
-        return SDL_RenderRect(r->renderer, &dst);
+        return sdl_batch_emit_quad(r, NULL, x, y, w, h, 0, 0, 0, 0,
+                                   red, green, blue, alpha);
     }
+    float t = 1.0f;
+    bool ok = true;
+    if (!sdl_batch_emit_quad(r, NULL, x, y, w, t, 0, 0, 0, 0,
+                             red, green, blue, alpha)) ok = false;
+    if (!sdl_batch_emit_quad(r, NULL, x, y + h - t, w, t, 0, 0, 0, 0,
+                             red, green, blue, alpha)) ok = false;
+    if (!sdl_batch_emit_quad(r, NULL, x, y, t, h, 0, 0, 0, 0,
+                             red, green, blue, alpha)) ok = false;
+    if (!sdl_batch_emit_quad(r, NULL, x + w - t, y, t, h, 0, 0, 0, 0,
+                             red, green, blue, alpha)) ok = false;
+    return ok;
 }
 
 static bool sdl_draw_line(Renderer2D *r, float x1, float y1, float x2, float y2,
@@ -886,38 +1243,10 @@ static bool sdl_draw_line(Renderer2D *r, float x1, float y1, float x2, float y2,
                           uint8_t red, uint8_t green, uint8_t blue, uint8_t alpha) {
     if (!r || !r->available || !r->renderer ||
         !isfinite(x1) || !isfinite(y1) || !isfinite(x2) || !isfinite(y2) ||
-        !isfinite(thickness) || thickness <= 0.0f) {
+        !isfinite(thickness) || thickness <= 0.0f)
         return false;
-    }
-
-    SDL_SetRenderDrawColor(r->renderer, red, green, blue, alpha);
-    float dx = x2 - x1;
-    float dy = y2 - y1;
-    float length = sqrtf(dx * dx + dy * dy);
-    int lines = (int)ceilf(thickness);
-    if (lines < 1) lines = 1;
-
-    if (length <= 0.0001f) {
-        SDL_FRect dst = {
-            x1 - thickness * 0.5f, y1 - thickness * 0.5f,
-            thickness, thickness
-        };
-        return SDL_RenderFillRect(r->renderer, &dst);
-    }
-
-    float nx = -dy / length;
-    float ny = dx / length;
-    float start = -((float)(lines - 1)) * 0.5f;
-    bool ok = true;
-    for (int i = 0; i < lines; i++) {
-        float offset = start + (float)i;
-        if (!SDL_RenderLine(r->renderer,
-                            x1 + nx * offset, y1 + ny * offset,
-                            x2 + nx * offset, y2 + ny * offset)) {
-            ok = false;
-        }
-    }
-    return ok;
+    return sdl_batch_emit_line_quad(r, x1, y1, x2, y2, thickness,
+                                    red, green, blue, alpha);
 }
 
 static void sdl_size(Renderer2D *r, int *width, int *height) {
@@ -1143,43 +1472,516 @@ static Renderer2DTexture sdl_font_texture(Renderer2D *r) {
 }
 
 #ifdef BFE_HAVE_TTF
-static RendererTextCacheEntry *sdl_text_cache_get(Renderer2D *r, const char *text) {
-    RendererTextCacheEntry *slot = NULL;
-    for (size_t i = 0; i < RENDERER2D_TEXT_CACHE_SIZE; i++) {
-        RendererTextCacheEntry *entry = &r->text_cache[i];
-        if (entry->text && entry->font == (void *)r->font &&
-            strcmp(entry->text, text) == 0) {
+static uint64_t sdl_text_hash(const char *text, size_t length, int outline_px) {
+    uint64_t hash = UINT64_C(1469598103934665603);
+    for (size_t i = 0; i < length; i++) {
+        hash ^= (unsigned char)text[i];
+        hash *= UINT64_C(1099511628211);
+    }
+    hash ^= (uint64_t)(unsigned int)outline_px * UINT64_C(0x9e3779b97f4a7c15);
+    return hash;
+}
+
+static TTF_Font *sdl_outline_font(Renderer2D *r, int outline_px) {
+    const char *path = (r->font == r->default_font)
+        ? r->default_font_path : r->custom_font_path;
+    if (!path || !*path) return NULL;
+    if (r->outline_font && r->outline_font_source == r->font &&
+        r->outline_font_px == outline_px) {
+        return r->outline_font;
+    }
+    if (r->outline_font) {
+        sdl_auto_flush(r);
+        sdl_glyph_atlases_clear(r);
+    }
+    sdl_close_outline_font(r);
+    int size = 24;
+    if (r->font) {
+        size = (int)(TTF_GetFontSize(r->font) + 0.5f);
+        if (size <= 0) size = 24;
+    }
+    TTF_Font *font = TTF_OpenFont(path, size);
+    if (!font) return NULL;
+    if (!TTF_SetFontOutline(font, outline_px)) {
+        TTF_CloseFont(font);
+        return NULL;
+    }
+    r->outline_font = font;
+    r->outline_font_source = r->font;
+    r->outline_font_px = outline_px;
+    return font;
+}
+
+
+static bool sdl_text_is_ascii(const char *text) {
+    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
+        if (*p < RENDERER2D_ASCII_FIRST || *p > RENDERER2D_ASCII_LAST)
+            return false;
+    }
+    return true;
+}
+
+static void sdl_glyph_atlas_clear_slot(RendererGlyphAtlas *atlas) {
+    if (!atlas) return;
+    if (atlas->texture) SDL_DestroyTexture(atlas->texture);
+    free(atlas->kerning);
+    memset(atlas, 0, sizeof(*atlas));
+}
+
+static void sdl_glyph_atlases_clear(Renderer2D *r) {
+    if (!r) return;
+    if (r->available && r->renderer) sdl_auto_flush(r);
+    for (int i = 0; i < r->glyph_atlas_count; i++)
+        sdl_glyph_atlas_clear_slot(&r->glyph_atlases[i]);
+    r->glyph_atlas_count = 0;
+}
+
+static SDL_Surface *sdl_render_glyph_surface(TTF_Font *font, Uint32 ch,
+                                              bool *failed) {
+    SDL_Color white = {255, 255, 255, 255};
+    SDL_Surface *surface = TTF_RenderGlyph_Blended(font, ch, white);
+    if (!surface) return NULL;
+    SDL_Surface *converted = SDL_ConvertSurface(surface,
+                                                 SDL_PIXELFORMAT_RGBA32);
+    SDL_DestroySurface(surface);
+    if (!converted) {
+        *failed = true;
+        return NULL;
+    }
+    bool ink = false;
+    for (int y = 0; y < converted->h && !ink; y++) {
+        const Uint8 *row = (const Uint8 *)converted->pixels +
+                           (size_t)y * converted->pitch;
+        for (int x = 0; x < converted->w; x++) {
+            if (row[x * 4 + 3]) { ink = true; break; }
+        }
+    }
+    if (!ink) {
+        SDL_DestroySurface(converted);
+        return NULL;
+    }
+    return converted;
+}
+
+typedef struct {
+    int index;
+    bool fill;
+    int w, h;
+    int x, y;
+} RendererGlyphCell;
+
+static RendererGlyphAtlas *sdl_glyph_atlas_build(Renderer2D *r,
+                                                  TTF_Font *font,
+                                                  int outline_px) {
+    if (!r || !r->available || !r->renderer || !font) return NULL;
+    if (outline_px > 0 && !r->font) return NULL;
+    if (r->glyph_atlas_count >= RENDERER2D_GLYPH_ATLAS_MAX) {
+        /* Keep memory bounded when many fonts/outline sizes are used. */
+        sdl_glyph_atlases_clear(r);
+    }
+    RendererGlyphAtlas *atlas = &r->glyph_atlases[r->glyph_atlas_count];
+    memset(atlas, 0, sizeof(*atlas));
+
+    SDL_Surface *outline_surfaces[RENDERER2D_ASCII_COUNT] = {0};
+    SDL_Surface *fill_surfaces[RENDERER2D_ASCII_COUNT] = {0};
+    int advances[RENDERER2D_ASCII_COUNT] = {0};
+    int layout_widths[RENDERER2D_ASCII_COUNT] = {0};
+    bool failed = false;
+
+    for (int i = 0; i < RENDERER2D_ASCII_COUNT && !failed; i++) {
+        Uint32 ch = (Uint32)(RENDERER2D_ASCII_FIRST + i);
+        int minx = 0, maxx = 0, miny = 0, maxy = 0, advance = 0;
+        if (!TTF_GetGlyphMetrics(font, ch, &minx, &maxx, &miny, &maxy,
+                                 &advance)) {
+            advance = 0;
+        }
+        advances[i] = advance;
+        char tail[4] = {(char)ch, 'W', 'W', 0};
+        int tail_w = 0, tail_h = 0;
+        if (TTF_GetStringSize(font, tail, 3, &tail_w, &tail_h))
+            layout_widths[i] = tail_w;
+        outline_surfaces[i] = sdl_render_glyph_surface(font, ch, &failed);
+        if (failed) break;
+        if (outline_px > 0) {
+            fill_surfaces[i] = sdl_render_glyph_surface(r->font, ch, &failed);
+        }
+    }
+
+    RendererGlyphCell cells[RENDERER2D_ASCII_COUNT * 2];
+    int cell_count = 0;
+    if (!failed) {
+        for (int i = 0; i < RENDERER2D_ASCII_COUNT; i++) {
+            if (outline_surfaces[i]) {
+                cells[cell_count++] = (RendererGlyphCell){
+                    i, false, outline_surfaces[i]->w, outline_surfaces[i]->h, 0, 0
+                };
+            }
+        }
+        if (outline_px > 0) {
+            for (int i = 0; i < RENDERER2D_ASCII_COUNT; i++) {
+                if (fill_surfaces[i]) {
+                    cells[cell_count++] = (RendererGlyphCell){
+                        i, true, fill_surfaces[i]->w, fill_surfaces[i]->h, 0, 0
+                    };
+                }
+            }
+        }
+    }
+
+    int atlas_w = 0, atlas_h = 0;
+    if (!failed) {
+        static const int candidate_widths[] = {256, 512, 1024, 2048};
+        for (size_t wi = 0;
+             wi < sizeof(candidate_widths) / sizeof(candidate_widths[0]); wi++) {
+            int width = candidate_widths[wi];
+            int x = 0, y = 0, row_h = 0;
+            bool fit = true;
+            for (int c = 0; c < cell_count; c++) {
+                int cell_w = cells[c].w + 4;
+                int cell_h = cells[c].h + 4;
+                if (cell_w > width) { fit = false; break; }
+                if (x + cell_w > width) {
+                    y += row_h;
+                    x = 0;
+                    row_h = 0;
+                }
+                if (y + cell_h > 2048) { fit = false; break; }
+                cells[c].x = x;
+                cells[c].y = y;
+                x += cell_w;
+                if (cell_h > row_h) row_h = cell_h;
+            }
+            if (fit) {
+                atlas_w = width;
+                atlas_h = y + row_h;
+                if (atlas_h < 1) atlas_h = 1;
+                break;
+            }
+        }
+        if (!atlas_w) failed = true;
+    }
+
+    uint8_t *pixels = NULL;
+    SDL_Texture *texture = NULL;
+    int16_t *kerning = NULL;
+    if (!failed) {
+        size_t byte_count = (size_t)atlas_w * (size_t)atlas_h * 4;
+        pixels = calloc(1, byte_count);
+        if (!pixels) failed = true;
+    }
+    if (!failed) {
+        for (int c = 0; c < cell_count; c++) {
+            SDL_Surface *surface = cells[c].fill
+                ? fill_surfaces[cells[c].index]
+                : outline_surfaces[cells[c].index];
+            if (!surface) continue;
+            int dst_x = cells[c].x + 2;
+            int dst_y = cells[c].y + 2;
+            for (int row = 0; row < cells[c].h; row++) {
+                const Uint8 *src = (const Uint8 *)surface->pixels +
+                                   (size_t)row * surface->pitch;
+                uint8_t *dst = pixels +
+                    ((size_t)(dst_y + row) * (size_t)atlas_w + (size_t)dst_x) * 4;
+                memcpy(dst, src, (size_t)cells[c].w * 4);
+            }
+        }
+        texture = SDL_CreateTexture(r->renderer, SDL_PIXELFORMAT_RGBA32,
+                                    SDL_TEXTUREACCESS_STATIC,
+                                    atlas_w, atlas_h);
+        if (!texture ||
+            !SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND) ||
+            !SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_LINEAR) ||
+            !SDL_UpdateTexture(texture, NULL, pixels, atlas_w * 4)) {
+            if (texture) SDL_DestroyTexture(texture);
+            texture = NULL;
+            failed = true;
+        }
+    }
+    free(pixels);
+    if (!failed) {
+        kerning = calloc((size_t)RENDERER2D_ASCII_COUNT *
+                         (size_t)RENDERER2D_ASCII_COUNT, sizeof(int16_t));
+        if (!kerning) failed = true;
+    }
+    if (!failed) {
+        for (int i = 0; i < RENDERER2D_ASCII_COUNT *
+                            RENDERER2D_ASCII_COUNT; i++) {
+            kerning[i] = INT16_MIN;
+        }
+        atlas->render_font = font;
+        atlas->outline_px = outline_px;
+        atlas->texture = texture;
+        atlas->tex_w = atlas_w;
+        atlas->tex_h = atlas_h;
+        atlas->line_h = TTF_GetFontHeight(font);
+        for (int i = 0; i < RENDERER2D_ASCII_COUNT; i++) {
+            atlas->glyphs[i].advance = advances[i];
+            atlas->fill_glyphs[i].advance = advances[i];
+            atlas->glyphs[i].layout_w = layout_widths[i];
+            atlas->fill_glyphs[i].layout_w = layout_widths[i];
+        }
+        for (int c = 0; c < cell_count; c++) {
+            RendererGlyphEntry *entry = cells[c].fill
+                ? &atlas->fill_glyphs[cells[c].index]
+                : &atlas->glyphs[cells[c].index];
+            entry->x = cells[c].x + 2;
+            entry->y = cells[c].y + 2;
+            entry->w = cells[c].w;
+            entry->h = cells[c].h;
+        }
+        atlas->kerning = kerning;
+        atlas->has_fill = outline_px > 0;
+        atlas->ready = true;
+        r->glyph_atlas_count++;
+    } else {
+        if (texture) SDL_DestroyTexture(texture);
+        free(kerning);
+        memset(atlas, 0, sizeof(*atlas));
+    }
+    for (int i = 0; i < RENDERER2D_ASCII_COUNT; i++) {
+        if (outline_surfaces[i]) SDL_DestroySurface(outline_surfaces[i]);
+        if (fill_surfaces[i]) SDL_DestroySurface(fill_surfaces[i]);
+    }
+    return failed ? NULL : atlas;
+}
+
+static RendererGlyphAtlas *sdl_glyph_atlas_get(Renderer2D *r,
+                                                TTF_Font *font,
+                                                int outline_px) {
+    if (!r || !font) return NULL;
+    for (int i = 0; i < r->glyph_atlas_count; i++) {
+        RendererGlyphAtlas *atlas = &r->glyph_atlases[i];
+        if (atlas->ready && atlas->render_font == font &&
+            atlas->outline_px == outline_px) {
+            return atlas;
+        }
+    }
+    return sdl_glyph_atlas_build(r, font, outline_px);
+}
+
+static bool sdl_emit_atlas_text(Renderer2D *r, RendererGlyphAtlas *atlas,
+                                const RendererGlyphEntry *glyphs,
+                                const char *text, float x, float y,
+                                uint8_t red, uint8_t green, uint8_t blue,
+                                uint8_t alpha, float scale) {
+    if (!r || !atlas || !atlas->texture || !text) return false;
+    size_t length = strlen(text);
+    if (length > (size_t)(INT32_MAX / 6)) return false;
+    float pen_x = x;
+    int previous = -1;
+    SDL_FColor color = {
+        red / 255.0f, green / 255.0f, blue / 255.0f, alpha / 255.0f
+    };
+    bool prepared = false;
+    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
+        int index = (int)*p - RENDERER2D_ASCII_FIRST;
+        if (index < 0 || index >= RENDERER2D_ASCII_COUNT) return false;
+        if (previous >= 0 && atlas->kerning) {
+            int16_t pair_kern = atlas->kerning[
+                previous * RENDERER2D_ASCII_COUNT + index];
+            if (pair_kern == INT16_MIN) {
+                char pair[5] = {
+                    (char)(RENDERER2D_ASCII_FIRST + previous),
+                    (char)(RENDERER2D_ASCII_FIRST + index), 'W', 'W', 0
+                };
+                int pair_w = 0, pair_h = 0;
+                if (TTF_GetStringSize(atlas->render_font, pair, 4,
+                                      &pair_w, &pair_h)) {
+                    int pen_second = pair_w - glyphs[index].layout_w;
+                    int delta = pen_second - glyphs[previous].advance;
+                    if (delta < -32767) delta = -32767;
+                    if (delta > 32767) delta = 32767;
+                    pair_kern = (int16_t)delta;
+                } else {
+                    pair_kern = 0;
+                }
+                atlas->kerning[
+                    previous * RENDERER2D_ASCII_COUNT + index] = pair_kern;
+            }
+            pen_x += (float)pair_kern * scale;
+        }
+        const RendererGlyphEntry *glyph = &glyphs[index];
+        if (glyph->w > 0 && glyph->h > 0) {
+            if (!prepared) {
+                if (!sdl_batch_set_texture(r, atlas->texture)) return false;
+                if (!sdl_batch_reserve_vertices(r, (int)(length * 4),
+                                                (int)(length * 6))) return false;
+                prepared = true;
+            }
+            int base = r->batch_vertex_count;
+            float x0 = pen_x;
+            float y0 = y;
+            float x1 = pen_x + (float)glyph->w * scale;
+            float y1 = y + (float)glyph->h * scale;
+            float u0 = (float)glyph->x / (float)atlas->tex_w;
+            float v0 = (float)glyph->y / (float)atlas->tex_h;
+            float u1 = (float)(glyph->x + glyph->w) / (float)atlas->tex_w;
+            float v1 = (float)(glyph->y + glyph->h) / (float)atlas->tex_h;
+            SDL_Vertex *v = r->batch_vertices + base;
+            v[0] = (SDL_Vertex){{x0, y0}, color, {u0, v0}};
+            v[1] = (SDL_Vertex){{x1, y0}, color, {u1, v0}};
+            v[2] = (SDL_Vertex){{x1, y1}, color, {u1, v1}};
+            v[3] = (SDL_Vertex){{x0, y1}, color, {u0, v1}};
+            int *idx = r->batch_indices + r->batch_index_count;
+            idx[0] = base; idx[1] = base + 1; idx[2] = base + 2;
+            idx[3] = base; idx[4] = base + 2; idx[5] = base + 3;
+            r->batch_vertex_count += 4;
+            r->batch_index_count += 6;
+        }
+        pen_x += (float)glyph->advance * scale;
+        previous = index;
+    }
+    return true;
+}
+
+static bool sdl_draw_text_atlas(Renderer2D *r, const char *text,
+                                float x, float y, uint8_t red, uint8_t green,
+                                uint8_t blue, uint8_t alpha, float scale) {
+    if (!r || !r->font || !text || !*text) return false;
+    if (!sdl_text_is_ascii(text)) return false;
+    RendererGlyphAtlas *atlas = sdl_glyph_atlas_get(r, r->font, 0);
+    if (!atlas) return false;
+    return sdl_emit_atlas_text(r, atlas, atlas->glyphs, text, x, y,
+                               red, green, blue, alpha, scale);
+}
+
+static bool sdl_draw_text_outlined_atlas(Renderer2D *r, const char *text,
+                                         float x, float y, uint8_t red,
+                                         uint8_t green, uint8_t blue,
+                                         uint8_t alpha, uint8_t outline_red,
+                                         uint8_t outline_green,
+                                         uint8_t outline_blue,
+                                         uint8_t outline_alpha, int outline_px,
+                                         float scale) {
+    if (!r || !r->font || !text || !*text) return false;
+    if (!sdl_text_is_ascii(text)) return false;
+    TTF_Font *outline_font = sdl_outline_font(r, outline_px);
+    if (!outline_font) return false;
+    RendererGlyphAtlas *atlas = sdl_glyph_atlas_get(r, outline_font, outline_px);
+    if (!atlas || !atlas->has_fill) return false;
+    float offset = (float)outline_px * scale;
+    if (!sdl_emit_atlas_text(r, atlas, atlas->glyphs, text,
+                             x - offset, y - offset,
+                             outline_red, outline_green, outline_blue,
+                             outline_alpha, scale)) return false;
+    return sdl_emit_atlas_text(r, atlas, atlas->fill_glyphs, text, x, y,
+                               red, green, blue, alpha, scale);
+}
+
+static void sdl_text_cache_unlink(Renderer2D *r, uint16_t link) {
+    if (!link) return;
+    RendererTextCacheEntry *entry = &r->text_cache[link - 1];
+    unsigned bucket = (unsigned)(entry->hash & (RENDERER2D_TEXT_CACHE_BUCKETS - 1));
+    uint16_t current = r->text_cache_buckets[bucket];
+    uint16_t prev = 0;
+    while (current) {
+        if (current == link) {
+            if (prev) r->text_cache[prev - 1].next = entry->next;
+            else r->text_cache_buckets[bucket] = entry->next;
+            entry->next = 0;
+            return;
+        }
+        prev = current;
+        current = r->text_cache[current - 1].next;
+    }
+}
+
+static RendererTextCacheEntry *sdl_text_cache_find(Renderer2D *r,
+                                                    const char *text,
+                                                    int outline_px) {
+    size_t length = strlen(text);
+    uint64_t hash = sdl_text_hash(text, length, outline_px);
+    void *font_key = (void *)r->font;
+    if (r->text_cache_last) {
+        RendererTextCacheEntry *entry = &r->text_cache[r->text_cache_last - 1];
+        if (entry->text && entry->font == font_key &&
+            entry->outline_px == outline_px && entry->hash == hash &&
+            entry->length == length &&
+            memcmp(entry->text, text, length + 1) == 0) {
             entry->last_used = ++r->text_cache_clock;
             return entry;
         }
-        if (!slot || !entry->text || entry->last_used < slot->last_used)
-            slot = entry;
     }
+    unsigned bucket = (unsigned)(hash & (RENDERER2D_TEXT_CACHE_BUCKETS - 1));
+    for (uint16_t link = r->text_cache_buckets[bucket]; link;
+         link = r->text_cache[link - 1].next) {
+        RendererTextCacheEntry *entry = &r->text_cache[link - 1];
+        if (entry->text && entry->font == font_key &&
+            entry->outline_px == outline_px && entry->hash == hash &&
+            entry->length == length &&
+            memcmp(entry->text, text, length + 1) == 0) {
+            entry->last_used = ++r->text_cache_clock;
+            r->text_cache_last = link;
+            return entry;
+        }
+    }
+    return NULL;
+}
 
+static RendererTextCacheEntry *sdl_text_cache_get(Renderer2D *r, const char *text,
+                                                   int outline_px) {
+    size_t length = strlen(text);
+    uint64_t hash = sdl_text_hash(text, length, outline_px);
+    void *font_key = (void *)r->font;
+    RendererTextCacheEntry *existing = sdl_text_cache_find(r, text, outline_px);
+    if (existing) return existing;
+    unsigned bucket = (unsigned)(hash & (RENDERER2D_TEXT_CACHE_BUCKETS - 1));
+
+    TTF_Font *render_font = r->font;
+    if (outline_px > 0) {
+        render_font = sdl_outline_font(r, outline_px);
+        if (!render_font) return NULL;
+    }
     SDL_Color white = {255, 255, 255, 255};
-    SDL_Surface *surface = TTF_RenderText_Blended(r->font, text, strlen(text), white);
+    SDL_Surface *surface = TTF_RenderText_Blended(render_font, text, length, white);
     if (!surface) return NULL;
     SDL_Texture *texture = SDL_CreateTextureFromSurface(r->renderer, surface);
     int width = surface->w, height = surface->h;
     SDL_DestroySurface(surface);
     if (!texture) return NULL;
-
-    size_t length = strlen(text) + 1;
-    char *copy = malloc(length);
+    char *copy = malloc(length + 1);
     if (!copy) {
         SDL_DestroyTexture(texture);
         return NULL;
     }
-    memcpy(copy, text, length);
+    memcpy(copy, text, length + 1);
 
-    if (slot->texture) SDL_DestroyTexture(slot->texture);
-    free(slot->text);
+    uint16_t link;
+    RendererTextCacheEntry *slot;
+    if (r->text_cache_count < RENDERER2D_TEXT_CACHE_SIZE) {
+        link = ++r->text_cache_count;
+        slot = &r->text_cache[link - 1];
+    } else {
+        uint16_t victim = 1;
+        uint64_t oldest = r->text_cache[0].last_used;
+        for (uint16_t i = 2; i <= RENDERER2D_TEXT_CACHE_SIZE; i++) {
+            if (r->text_cache[i - 1].last_used < oldest) {
+                oldest = r->text_cache[i - 1].last_used;
+                victim = i;
+            }
+        }
+        if (r->text_cache_last == victim) r->text_cache_last = 0;
+        sdl_text_cache_unlink(r, victim);
+        slot = &r->text_cache[victim - 1];
+        if (slot->texture) {
+            sdl_auto_flush(r);
+            SDL_DestroyTexture(slot->texture);
+        }
+        free(slot->text);
+        link = victim;
+    }
     slot->text = copy;
+    slot->length = length;
+    slot->hash = hash;
     slot->texture = texture;
     slot->width = width;
     slot->height = height;
+    slot->outline_px = outline_px;
     slot->last_used = ++r->text_cache_clock;
-    slot->font = (void *)r->font;
+    slot->font = font_key;
+    slot->next = r->text_cache_buckets[bucket];
+    r->text_cache_buckets[bucket] = link;
+    r->text_cache_last = link;
     SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND);
     return slot;
 }
@@ -1194,8 +1996,12 @@ static bool sdl_draw_text(Renderer2D *r, Renderer2DTexture font,
 
 #ifdef BFE_HAVE_TTF
     if (r->font && *text) {
-        RendererTextCacheEntry *entry = sdl_text_cache_get(r, text);
+        if (sdl_draw_text_atlas(r, text, x, y, red, green, blue, alpha, scale))
+            return true;
+        /* Non-ASCII text uses the cached whole-string texture path. */
+        RendererTextCacheEntry *entry = sdl_text_cache_get(r, text, 0);
         if (!entry) return false;
+        sdl_auto_flush(r);
         SDL_SetTextureColorMod(entry->texture, red, green, blue);
         SDL_SetTextureAlphaMod(entry->texture, alpha);
         SDL_FRect dst = {x, y, (float)entry->width * scale,
@@ -1209,64 +2015,179 @@ static bool sdl_draw_text(Renderer2D *r, Renderer2DTexture font,
     SDL_Texture *tex = r->textures[font - 1];
     if (!tex) return false;
 
-    SDL_SetTextureColorMod(tex, red, green, blue);
-    SDL_SetTextureAlphaMod(tex, alpha);
-
     float cx = x;
     float cy = y;
     float sw = FONT_W * scale;
     float sh = FONT_H * scale;
-    SDL_FPoint center = {sw / 2.0f, sh / 2.0f};
-
+    float inv_w = 1.0f / (float)(FONT_W * FONT_CHAR_COUNT);
     for (const char *p = text; *p; p++) {
         unsigned char ch = (unsigned char)*p;
         if (ch < FONT_FIRST_CHAR || ch > FONT_LAST_CHAR) {
             cx += sw * 0.5f;
             continue;
         }
-
         int idx = ch - FONT_FIRST_CHAR;
-        SDL_FRect src = {(float)(idx * FONT_W), 0.0f, (float)FONT_W, (float)FONT_H};
-        SDL_FRect dst = {cx, cy, sw, sh};
-        SDL_RenderTextureRotated(r->renderer, tex, &src, &dst,
-                                 0.0, &center, SDL_FLIP_NONE);
+        float u0 = (float)(idx * FONT_W) * inv_w;
+        float u1 = (float)((idx + 1) * FONT_W) * inv_w;
+        if (!sdl_batch_emit_quad(r, tex, cx, cy, sw, sh,
+                                 u0, 0.0f, u1, 1.0f,
+                                 red, green, blue, alpha)) return false;
         cx += sw;
     }
     return true;
 }
+
+static bool sdl_draw_text_outlined(Renderer2D *r, Renderer2DTexture font,
+                                   const char *text,
+                                   float x, float y,
+                                   uint8_t red, uint8_t green, uint8_t blue,
+                                   uint8_t alpha,
+                                   uint8_t outline_red, uint8_t outline_green,
+                                   uint8_t outline_blue, uint8_t outline_alpha,
+                                   float outline_px, float scale) {
+    if (!r || !r->available || !r->renderer || !text) return false;
+    int px = (int)(outline_px + 0.5f);
+    if (px < 1) return sdl_draw_text(r, font, text, x, y, red, green, blue, alpha, scale);
+    if (px > 16) px = 16;
+#ifdef BFE_HAVE_TTF
+    if (r->font && *text) {
+        if (sdl_draw_text_outlined_atlas(r, text, x, y,
+                red, green, blue, alpha,
+                outline_red, outline_green, outline_blue, outline_alpha,
+                px, scale))
+            return true;
+        /* Non-ASCII text uses the cached whole-string texture path. */
+        RendererTextCacheEntry *fill = sdl_text_cache_get(r, text, 0);
+        if (!fill) return false;
+        RendererTextCacheEntry *outline = sdl_text_cache_get(r, text, px);
+        if (outline) {
+            sdl_auto_flush(r);
+            SDL_SetTextureColorMod(outline->texture,
+                                   outline_red, outline_green, outline_blue);
+            SDL_SetTextureAlphaMod(outline->texture, outline_alpha);
+            SDL_FRect odst = {x - (float)px * scale, y - (float)px * scale,
+                              (float)outline->width * scale,
+                              (float)outline->height * scale};
+            if (!SDL_RenderTexture(r->renderer, outline->texture, NULL, &odst))
+                return false;
+            SDL_SetTextureColorMod(fill->texture, red, green, blue);
+            SDL_SetTextureAlphaMod(fill->texture, alpha);
+            SDL_FRect fdst = {x, y, (float)fill->width * scale,
+                              (float)fill->height * scale};
+            return SDL_RenderTexture(r->renderer, fill->texture, NULL, &fdst);
+        }
+    }
+#endif
+    /* Bitmap-font fallback: draw eight outline offsets plus the fill. */
+    for (int oy = -1; oy <= 1; oy++) {
+        for (int ox = -1; ox <= 1; ox++) {
+            if (ox == 0 && oy == 0) continue;
+            if (!sdl_draw_text(r, font, text,
+                               x + (float)ox * px * scale,
+                               y + (float)oy * px * scale,
+                               outline_red, outline_green, outline_blue,
+                               outline_alpha, scale)) return false;
+        }
+    }
+    return sdl_draw_text(r, font, text, x, y, red, green, blue, alpha, scale);
+}
+
+#ifdef BFE_HAVE_TTF
+static uint64_t sdl_measure_hash(const char *text, size_t length) {
+    uint64_t hash = UINT64_C(1469598103934665603);
+    for (size_t i = 0; i < length; i++) {
+        hash ^= (unsigned char)text[i];
+        hash *= UINT64_C(1099511628211);
+    }
+    return hash;
+}
+#endif
 
 static bool sdl_measure_text(Renderer2D *r, const char *text, float scale,
                              float *width, float *height) {
     if (!r || !r->available || !r->renderer || !text) return false;
 #ifdef BFE_HAVE_TTF
     if (r->font) {
-        RendererTextMeasureEntry *slot = NULL;
-        for (size_t i = 0; i < RENDERER2D_MEASURE_CACHE_SIZE; i++) {
-            RendererTextMeasureEntry *entry = &r->measure_cache[i];
-            if (entry->text && entry->font == (void *)r->font &&
-                strcmp(entry->text, text) == 0) {
+        size_t length = strlen(text);
+        uint64_t hash = sdl_measure_hash(text, length);
+        void *font_key = (void *)r->font;
+        if (r->measure_cache_last) {
+            RendererTextMeasureEntry *entry =
+                &r->measure_cache[r->measure_cache_last - 1];
+            if (entry->text && entry->font == font_key &&
+                entry->hash == hash && entry->length == length &&
+                memcmp(entry->text, text, length + 1) == 0) {
                 entry->last_used = ++r->measure_cache_clock;
                 if (width) *width = (float)entry->width * scale;
                 if (height) *height = (float)entry->height * scale;
                 return true;
             }
-            if (!slot || !entry->text || entry->last_used < slot->last_used)
-                slot = entry;
+        }
+        unsigned bucket = (unsigned)(hash & (RENDERER2D_MEASURE_CACHE_BUCKETS - 1));
+        for (uint16_t link = r->measure_cache_buckets[bucket]; link;
+             link = r->measure_cache[link - 1].next) {
+            RendererTextMeasureEntry *entry = &r->measure_cache[link - 1];
+            if (entry->text && entry->font == font_key &&
+                entry->hash == hash && entry->length == length &&
+                memcmp(entry->text, text, length + 1) == 0) {
+                entry->last_used = ++r->measure_cache_clock;
+                r->measure_cache_last = link;
+                if (width) *width = (float)entry->width * scale;
+                if (height) *height = (float)entry->height * scale;
+                return true;
+            }
         }
         int w = 0, h = 0;
         if (!TTF_GetStringSize(r->font, text, 0, &w, &h)) return false;
-        if (slot) {
-            size_t length = strlen(text) + 1;
-            char *copy = malloc(length);
-            if (copy) {
-                memcpy(copy, text, length);
-                free(slot->text);
-                slot->text = copy;
-                slot->width = w;
-                slot->height = h;
-                slot->last_used = ++r->measure_cache_clock;
-                slot->font = (void *)r->font;
+        uint16_t link;
+        RendererTextMeasureEntry *slot;
+        if (r->measure_cache_count < RENDERER2D_MEASURE_CACHE_SIZE) {
+            link = ++r->measure_cache_count;
+            slot = &r->measure_cache[link - 1];
+        } else {
+            uint16_t victim = 1;
+            uint64_t oldest = r->measure_cache[0].last_used;
+            for (uint16_t i = 2; i <= RENDERER2D_MEASURE_CACHE_SIZE; i++) {
+                if (r->measure_cache[i - 1].last_used < oldest) {
+                    oldest = r->measure_cache[i - 1].last_used;
+                    victim = i;
+                }
             }
+            if (r->measure_cache_last == victim) r->measure_cache_last = 0;
+            /* unlink victim from its bucket */
+            RendererTextMeasureEntry *prev_entry = &r->measure_cache[victim - 1];
+            unsigned old_bucket = (unsigned)(prev_entry->hash &
+                                             (RENDERER2D_MEASURE_CACHE_BUCKETS - 1));
+            uint16_t current = r->measure_cache_buckets[old_bucket];
+            uint16_t prev = 0;
+            while (current) {
+                if (current == victim) {
+                    if (prev) r->measure_cache[prev - 1].next = prev_entry->next;
+                    else r->measure_cache_buckets[old_bucket] = prev_entry->next;
+                    prev_entry->next = 0;
+                    break;
+                }
+                prev = current;
+                current = r->measure_cache[current - 1].next;
+            }
+            slot = prev_entry;
+            free(slot->text);
+            slot->text = NULL;
+            link = victim;
+        }
+        char *copy = malloc(length + 1);
+        if (copy) {
+            memcpy(copy, text, length + 1);
+            slot->text = copy;
+            slot->length = length;
+            slot->hash = hash;
+            slot->width = w;
+            slot->height = h;
+            slot->last_used = ++r->measure_cache_clock;
+            slot->font = font_key;
+            slot->next = r->measure_cache_buckets[bucket];
+            r->measure_cache_buckets[bucket] = link;
+            r->measure_cache_last = link;
         }
         if (width) *width = (float)w * scale;
         if (height) *height = (float)h * scale;
@@ -1277,6 +2198,331 @@ static bool sdl_measure_text(Renderer2D *r, const char *text, float scale,
     if (height) *height = FONT_H * scale;
     return true;
 }
+
+#ifdef BFE_HAVE_SDL3
+static bool sdl_texture_size_cached(Renderer2D *r, SDL_Texture *tex,
+                                    float *width, float *height) {
+    if (!r || !tex) return false;
+    if (r->size_cache_tex == tex) {
+        if (width) *width = r->size_cache_w;
+        if (height) *height = r->size_cache_h;
+        return true;
+    }
+    float w = 0, h = 0;
+    if (!SDL_GetTextureSize(tex, &w, &h)) return false;
+    r->size_cache_tex = tex;
+    r->size_cache_w = w;
+    r->size_cache_h = h;
+    if (width) *width = w;
+    if (height) *height = h;
+    return true;
+}
+
+static bool sdl_set_scale_mode_cached(Renderer2D *r, SDL_Texture *tex,
+                                      SDL_ScaleMode mode) {
+    if (r->scale_cache_tex == tex && r->scale_cache_mode == mode) return true;
+    if (!SDL_SetTextureScaleMode(tex, mode)) return false;
+    r->scale_cache_tex = tex;
+    r->scale_cache_mode = mode;
+    return true;
+}
+
+static bool sdl_batch_reserve_vertices(Renderer2D *r, int extra_vertices,
+                                       int extra_indices) {
+    if (r->batch_vertex_count + extra_vertices > r->batch_vertex_capacity) {
+        int next = r->batch_vertex_capacity ? r->batch_vertex_capacity : 256;
+        while (next < r->batch_vertex_count + extra_vertices) next *= 2;
+        SDL_Vertex *resized = realloc(r->batch_vertices,
+                                      (size_t)next * sizeof(*resized));
+        if (!resized) return false;
+        r->batch_vertices = resized;
+        r->batch_vertex_capacity = next;
+    }
+    if (r->batch_index_count + extra_indices > r->batch_index_capacity) {
+        int next = r->batch_index_capacity ? r->batch_index_capacity : 384;
+        while (next < r->batch_index_count + extra_indices) next *= 2;
+        int *resized = realloc(r->batch_indices, (size_t)next * sizeof(*resized));
+        if (!resized) return false;
+        r->batch_indices = resized;
+        r->batch_index_capacity = next;
+    }
+    return true;
+}
+
+static bool sdl_batch_flush_geometry(Renderer2D *r) {
+    bool ok = true;
+    if (r->batch_vertex_count > 0 && r->batch_index_count > 0) {
+        ok = SDL_RenderGeometry(r->renderer, r->batch_geom_texture,
+                                r->batch_vertices, r->batch_vertex_count,
+                                r->batch_indices, r->batch_index_count);
+    }
+    r->batch_vertex_count = 0;
+    r->batch_index_count = 0;
+    r->batch_geom_texture = NULL;
+    return ok;
+}
+
+static bool sdl_batch_set_texture(Renderer2D *r, SDL_Texture *texture) {
+    if (r->batch_geom_texture == texture) return true;
+    bool ok = sdl_batch_flush_geometry(r);
+    r->batch_geom_texture = texture;
+    if (texture) {
+        if (!SDL_SetTextureColorMod(texture, 255, 255, 255) ||
+            !SDL_SetTextureAlphaMod(texture, 255)) return false;
+    }
+    return ok;
+}
+
+static bool sdl_geom_emit_quad_points(Renderer2D *r, SDL_Texture *texture,
+                                      const SDL_FPoint p[4],
+                                      float u0, float v0, float u1, float v1,
+                                      uint8_t red, uint8_t green, uint8_t blue,
+                                      uint8_t alpha) {
+    if (!sdl_batch_set_texture(r, texture)) return false;
+    if (!sdl_batch_reserve_vertices(r, 4, 6)) return false;
+    int base = r->batch_vertex_count;
+    float cr = red / 255.0f, cg = green / 255.0f, cb = blue / 255.0f,
+          ca = alpha / 255.0f;
+    SDL_Vertex *v = r->batch_vertices + base;
+    v[0] = (SDL_Vertex){p[0], {cr, cg, cb, ca}, {u0, v0}};
+    v[1] = (SDL_Vertex){p[1], {cr, cg, cb, ca}, {u1, v0}};
+    v[2] = (SDL_Vertex){p[2], {cr, cg, cb, ca}, {u1, v1}};
+    v[3] = (SDL_Vertex){p[3], {cr, cg, cb, ca}, {u0, v1}};
+    int *idx = r->batch_indices + r->batch_index_count;
+    idx[0] = base; idx[1] = base + 1; idx[2] = base + 2;
+    idx[3] = base; idx[4] = base + 2; idx[5] = base + 3;
+    r->batch_vertex_count += 4;
+    r->batch_index_count += 6;
+    return true;
+}
+
+static bool sdl_batch_emit_quad(Renderer2D *r, SDL_Texture *texture,
+                                float x, float y, float w, float h,
+                                float u0, float v0, float u1, float v1,
+                                uint8_t red, uint8_t green, uint8_t blue,
+                                uint8_t alpha) {
+    SDL_FPoint p[4] = {{x, y}, {x + w, y}, {x + w, y + h}, {x, y + h}};
+    return sdl_geom_emit_quad_points(r, texture, p, u0, v0, u1, v1,
+                                     red, green, blue, alpha);
+}
+
+static bool sdl_batch_emit_line_quad(Renderer2D *r, float x1, float y1,
+                                     float x2, float y2, float thickness,
+                                     uint8_t red, uint8_t green, uint8_t blue,
+                                     uint8_t alpha) {
+    float dx = x2 - x1, dy = y2 - y1;
+    float length = sqrtf(dx * dx + dy * dy);
+    if (length <= 0.0001f) {
+        return sdl_batch_emit_quad(r, NULL, x1 - thickness * 0.5f,
+                                   y1 - thickness * 0.5f, thickness, thickness,
+                                   0, 0, 0, 0, red, green, blue, alpha);
+    }
+    float nx = -dy / length * thickness * 0.5f;
+    float ny = dx / length * thickness * 0.5f;
+    SDL_FPoint p[4] = {
+        {x1 + nx, y1 + ny}, {x2 + nx, y2 + ny},
+        {x2 - nx, y2 - ny}, {x1 - nx, y1 - ny}
+    };
+    return sdl_geom_emit_quad_points(r, NULL, p, 0, 0, 0, 0,
+                                     red, green, blue, alpha);
+}
+
+static bool sdl_batch_push_command(Renderer2D *r, const Renderer2DBatchCommand *cmd) {
+    if (!r || !r->available || !r->renderer) return false;
+    if (!r->batch_active) r->batch_active = true;
+    if (r->batch_command_count >= r->batch_command_capacity) {
+        size_t next = r->batch_command_capacity ? r->batch_command_capacity * 2 : 256;
+        Renderer2DBatchCommand *resized = realloc(r->batch_commands,
+                                                  next * sizeof(*resized));
+        if (!resized) return false;
+        r->batch_commands = resized;
+        r->batch_command_capacity = next;
+    }
+    r->batch_commands[r->batch_command_count++] = *cmd;
+    return true;
+}
+
+static bool sdl_batch_begin(Renderer2D *r) {
+    if (!r || !r->available || !r->renderer) return false;
+    sdl_auto_flush(r);
+    r->batch_active = true;
+    r->batch_command_count = 0;
+    return true;
+}
+
+static bool sdl_batch_rect(Renderer2D *r, float x, float y, float w, float h,
+                           uint8_t red, uint8_t green, uint8_t blue,
+                           uint8_t alpha, bool filled) {
+    Renderer2DBatchCommand cmd = {0};
+    cmd.kind = R2D_BATCH_RECT;
+    cmd.x = x; cmd.y = y; cmd.w = w; cmd.h = h;
+    cmd.r = red; cmd.g = green; cmd.b = blue; cmd.a = alpha;
+    cmd.filled = filled;
+    return sdl_batch_push_command(r, &cmd);
+}
+
+static bool sdl_batch_line(Renderer2D *r, float x1, float y1, float x2, float y2,
+                           uint8_t red, uint8_t green, uint8_t blue,
+                           uint8_t alpha, float thickness) {
+    Renderer2DBatchCommand cmd = {0};
+    cmd.kind = R2D_BATCH_LINE;
+    cmd.x = x1; cmd.y = y1; cmd.x2 = x2; cmd.y2 = y2;
+    cmd.thickness = thickness;
+    cmd.r = red; cmd.g = green; cmd.b = blue; cmd.a = alpha;
+    return sdl_batch_push_command(r, &cmd);
+}
+
+static bool sdl_batch_flush(Renderer2D *r);
+
+static bool sdl_batch_text(Renderer2D *r, Renderer2DTexture font,
+                           const char *text, float x, float y,
+                           uint8_t red, uint8_t green, uint8_t blue,
+                           uint8_t alpha, float scale) {
+    if (!r || !r->available || !r->renderer || !text) return false;
+#ifdef BFE_HAVE_TTF
+    if (r->font && *text) {
+        RendererTextCacheEntry *entry = sdl_text_cache_find(r, text, 0);
+        if (!entry) {
+            if (r->batch_active) {
+                if (!sdl_batch_flush(r)) return false;
+            }
+            entry = sdl_text_cache_get(r, text, 0);
+        }
+        if (!entry) return false;
+        Renderer2DBatchCommand cmd = {0};
+        cmd.kind = R2D_BATCH_TEXT;
+        cmd.x = x; cmd.y = y;
+        cmd.w = (float)entry->width * scale;
+        cmd.h = (float)entry->height * scale;
+        cmd.r = red; cmd.g = green; cmd.b = blue; cmd.a = alpha;
+        cmd.texture = entry->texture;
+        return sdl_batch_push_command(r, &cmd);
+    }
+#endif
+    (void)font; (void)x; (void)y; (void)red; (void)green; (void)blue;
+    (void)alpha; (void)scale;
+    return false;
+}
+
+static bool sdl_batch_texture(Renderer2D *r, Renderer2DTexture texture,
+                              float x, float y, float w, float h,
+                              float rotation, float scale_x, float scale_y) {
+    if (!r || !r->available || !r->renderer ||
+        texture == RENDERER2D_TEXTURE_INVALID || texture > r->texture_count ||
+        !r->textures[texture - 1]) return false;
+    Renderer2DBatchCommand cmd = {0};
+    cmd.kind = R2D_BATCH_TEXTURE;
+    cmd.texture_handle = texture;
+    cmd.texture = r->textures[texture - 1];
+    cmd.x = x; cmd.y = y; cmd.w = w; cmd.h = h;
+    cmd.rotation = rotation;
+    cmd.scale_x = scale_x; cmd.scale_y = scale_y;
+    return sdl_batch_push_command(r, &cmd);
+}
+
+static bool sdl_batch_texture_region(Renderer2D *r, Renderer2DTexture texture,
+                                     float sx, float sy, float sw, float sh,
+                                     float x, float y, float w, float h,
+                                     bool flip_x, bool flip_y, float rotation) {
+    if (!r || !r->available || !r->renderer || texture == 0 ||
+        texture > r->texture_count || !r->textures[texture - 1])
+        return false;
+    Renderer2DBatchCommand cmd = {0};
+    cmd.kind = R2D_BATCH_TEXTURE_REGION;
+    cmd.texture_handle = texture;
+    cmd.texture = r->textures[texture - 1];
+    cmd.sx = sx; cmd.sy = sy; cmd.sw = sw; cmd.sh = sh;
+    cmd.x = x; cmd.y = y; cmd.w = w; cmd.h = h;
+    cmd.flip_x = flip_x; cmd.flip_y = flip_y; cmd.rotation = rotation;
+    return sdl_batch_push_command(r, &cmd);
+}
+
+static void sdl_auto_flush(Renderer2D *r) {
+    if (!r) return;
+    if (r->batch_active) sdl_batch_flush(r);
+    if (r->available && r->renderer) sdl_batch_flush_geometry(r);
+}
+
+static bool sdl_batch_flush(Renderer2D *r) {
+    if (!r || !r->available || !r->renderer) return false;
+    bool ok = true;
+    for (size_t i = 0; i < r->batch_command_count; i++) {
+        Renderer2DBatchCommand *cmd = &r->batch_commands[i];
+        if (cmd->kind == R2D_BATCH_RECT) {
+            if (cmd->filled) {
+                if (!sdl_batch_emit_quad(r, NULL, cmd->x, cmd->y,
+                                         cmd->w, cmd->h, 0, 0, 0, 0,
+                                         cmd->r, cmd->g, cmd->b, cmd->a))
+                    ok = false;
+            } else {
+                float t = 1.0f;
+                if (!sdl_batch_emit_quad(r, NULL, cmd->x, cmd->y,
+                                         cmd->w, t, 0, 0, 0, 0,
+                                         cmd->r, cmd->g, cmd->b, cmd->a)) ok = false;
+                if (!sdl_batch_emit_quad(r, NULL, cmd->x, cmd->y + cmd->h - t,
+                                         cmd->w, t, 0, 0, 0, 0,
+                                         cmd->r, cmd->g, cmd->b, cmd->a)) ok = false;
+                if (!sdl_batch_emit_quad(r, NULL, cmd->x, cmd->y,
+                                         t, cmd->h, 0, 0, 0, 0,
+                                         cmd->r, cmd->g, cmd->b, cmd->a)) ok = false;
+                if (!sdl_batch_emit_quad(r, NULL, cmd->x + cmd->w - t, cmd->y,
+                                         t, cmd->h, 0, 0, 0, 0,
+                                         cmd->r, cmd->g, cmd->b, cmd->a)) ok = false;
+            }
+        } else if (cmd->kind == R2D_BATCH_LINE) {
+            if (!sdl_batch_emit_line_quad(r, cmd->x, cmd->y, cmd->x2, cmd->y2,
+                                          cmd->thickness, cmd->r, cmd->g,
+                                          cmd->b, cmd->a)) ok = false;
+        } else if (cmd->kind == R2D_BATCH_TEXT) {
+            if (!sdl_batch_emit_quad(r, cmd->texture, cmd->x, cmd->y,
+                                     cmd->w, cmd->h, 0, 0, 1, 1,
+                                     cmd->r, cmd->g, cmd->b, cmd->a)) ok = false;
+        } else if (cmd->kind == R2D_BATCH_TEXTURE) {
+            if (cmd->rotation != 0.0f) {
+                if (!sdl_draw_texture(r, cmd->texture_handle, cmd->x, cmd->y,
+                                      cmd->w, cmd->h, cmd->rotation,
+                                      cmd->scale_x, cmd->scale_y)) ok = false;
+            } else {
+                float dw = cmd->w * cmd->scale_x;
+                float dh = cmd->h * cmd->scale_y;
+                if (!sdl_batch_emit_quad(r, cmd->texture,
+                                         cmd->x - dw * 0.5f, cmd->y - dh * 0.5f,
+                                         dw, dh, 0, 0, 1, 1,
+                                         255, 255, 255, 255)) ok = false;
+            }
+        } else if (cmd->kind == R2D_BATCH_TEXTURE_REGION) {
+            SDL_Texture *tex = cmd->texture;
+            float tw = 0, th = 0;
+            if (!tex || !sdl_texture_size_cached(r, tex, &tw, &th) ||
+                cmd->sx < 0 || cmd->sy < 0 || cmd->sw <= 0 || cmd->sh <= 0 ||
+                cmd->w <= 0 || cmd->h <= 0 || cmd->sx + cmd->sw > tw ||
+                cmd->sy + cmd->sh > th) {
+                ok = false;
+            } else if (cmd->rotation != 0.0f) {
+                if (!sdl_draw_texture_region(r, cmd->texture_handle,
+                                             cmd->sx, cmd->sy, cmd->sw, cmd->sh,
+                                             cmd->x, cmd->y, cmd->w, cmd->h,
+                                             cmd->flip_x, cmd->flip_y,
+                                             cmd->rotation)) ok = false;
+            } else {
+                float u0 = cmd->sx / tw, v0 = cmd->sy / th;
+                float u1 = (cmd->sx + cmd->sw) / tw;
+                float v1 = (cmd->sy + cmd->sh) / th;
+                if (cmd->flip_x) { float t = u0; u0 = u1; u1 = t; }
+                if (cmd->flip_y) { float t = v0; v0 = v1; v1 = t; }
+                if (!sdl_set_scale_mode_cached(r, tex, SDL_SCALEMODE_NEAREST)) ok = false;
+                if (!sdl_batch_emit_quad(r, tex, cmd->x, cmd->y,
+                                         cmd->w, cmd->h, u0, v0, u1, v1,
+                                         255, 255, 255, 255)) ok = false;
+            }
+        }
+    }
+    if (!sdl_batch_flush_geometry(r)) ok = false;
+    r->batch_command_count = 0;
+    r->batch_active = false;
+    return ok;
+}
+#endif
 
 static bool sdl_mouse_pos(Renderer2D *r, int *mx, int *my) {
     if (!mx || !my) return false;
@@ -1543,6 +2789,28 @@ Renderer2DWindowMode renderer_2d_window_mode(Renderer2D *r) {
 #endif
 }
 
+#ifdef BFE_HAVE_SDL3
+static bool sdl_set_text_input(Renderer2D *r, bool enabled) {
+    if (!r || !r->available || !r->window) return false;
+#ifdef __EMSCRIPTEN__
+    (void)enabled;
+    return false;
+#else
+    if (enabled) return SDL_StartTextInput(r->window);
+    SDL_StopTextInput(r->window);
+    return true;
+#endif
+}
+#endif
+
+bool renderer_2d_set_text_input(Renderer2D *r, bool enabled) {
+#ifndef BFE_HAVE_SDL3
+    return stub_set_text_input(r, enabled);
+#else
+    return sdl_set_text_input(r, enabled);
+#endif
+}
+
 bool renderer_2d_set_vsync(Renderer2D *r, bool enabled) {
 #ifndef BFE_HAVE_SDL3
     return stub_set_vsync(r, enabled);
@@ -1655,6 +2923,25 @@ bool renderer_2d_draw_text(Renderer2D *r, Renderer2DTexture font,
 #endif
 }
 
+bool renderer_2d_draw_text_outlined(Renderer2D *r, Renderer2DTexture font,
+                                    const char *text,
+                                    float x, float y,
+                                    uint8_t red, uint8_t green, uint8_t blue,
+                                    uint8_t alpha,
+                                    uint8_t outline_red, uint8_t outline_green,
+                                    uint8_t outline_blue, uint8_t outline_alpha,
+                                    float outline_px, float scale) {
+#ifndef BFE_HAVE_SDL3
+    return stub_draw_text_outlined(r, font, text, x, y, red, green, blue, alpha,
+                                   outline_red, outline_green, outline_blue,
+                                   outline_alpha, outline_px, scale);
+#else
+    return sdl_draw_text_outlined(r, font, text, x, y, red, green, blue, alpha,
+                                  outline_red, outline_green, outline_blue,
+                                  outline_alpha, outline_px, scale);
+#endif
+}
+
 bool renderer_2d_mouse_pos(Renderer2D *r, int *mx, int *my) {
 #ifndef BFE_HAVE_SDL3
     return stub_mouse_pos(r, mx, my);
@@ -1694,6 +2981,44 @@ bool renderer_2d_set_cursor(Renderer2D *r, Renderer2DCursor cursor) {
     return stub_set_cursor(r, cursor);
 #else
     return sdl_set_cursor(r, cursor);
+#endif
+}
+
+static bool sdl_set_mouse_capture(Renderer2D *r, bool capture) {
+    if (!r || !r->available || !r->window) return false;
+    if (capture) {
+        int ww = 0, hh = 0, wx = 0, wy = 0;
+        SDL_GetWindowSize(r->window, &ww, &hh);
+        if (ww < 1) ww = 1;
+        if (hh < 1) hh = 1;
+        SDL_Rect lock_rect;
+        lock_rect.x = ww / 2;
+        lock_rect.y = hh / 2;
+        lock_rect.w = 1;
+        lock_rect.h = 1;
+        if (!SDL_SetWindowRelativeMouseMode(r->window, true)) return false;
+        SDL_SetWindowMouseGrab(r->window, true);
+        /* Confine and park the OS cursor at the window centre; relative mode
+         * still feeds raw motion deltas while the pointer stays centred. */
+        SDL_SetWindowMouseRect(r->window, &lock_rect);
+        SDL_GetWindowPosition(r->window, &wx, &wy);
+        SDL_WarpMouseGlobal((float)wx + (float)ww * 0.5f,
+                            (float)wy + (float)hh * 0.5f);
+        SDL_WarpMouseInWindow(r->window, (float)ww * 0.5f,
+                              (float)hh * 0.5f);
+    } else {
+        SDL_SetWindowMouseRect(r->window, NULL);
+        SDL_SetWindowMouseGrab(r->window, false);
+        if (!SDL_SetWindowRelativeMouseMode(r->window, false)) return false;
+    }
+    return true;
+}
+
+bool renderer_2d_set_mouse_capture(Renderer2D *r, bool capture) {
+#ifndef BFE_HAVE_SDL3
+    return stub_set_mouse_capture(r, capture);
+#else
+    return sdl_set_mouse_capture(r, capture);
 #endif
 }
 
@@ -1737,9 +3062,76 @@ bool renderer_2d_draw_triangles(Renderer2D *r, Renderer2DTexture texture,
 #endif
 }
 
+bool renderer_2d_batch_begin(Renderer2D *r) {
+#ifndef BFE_HAVE_SDL3
+    return stub_batch_begin(r);
+#else
+    return sdl_batch_begin(r);
+#endif
+}
+bool renderer_2d_batch_rect(Renderer2D *r, float x, float y, float w, float h,
+                            uint8_t red, uint8_t green, uint8_t blue,
+                            uint8_t alpha, bool filled) {
+#ifndef BFE_HAVE_SDL3
+    return stub_batch_rect(r, x, y, w, h, red, green, blue, alpha, filled);
+#else
+    return sdl_batch_rect(r, x, y, w, h, red, green, blue, alpha, filled);
+#endif
+}
+bool renderer_2d_batch_line(Renderer2D *r, float x1, float y1, float x2, float y2,
+                            uint8_t red, uint8_t green, uint8_t blue,
+                            uint8_t alpha, float thickness) {
+#ifndef BFE_HAVE_SDL3
+    return stub_batch_line(r, x1, y1, x2, y2, red, green, blue, alpha, thickness);
+#else
+    return sdl_batch_line(r, x1, y1, x2, y2, red, green, blue, alpha, thickness);
+#endif
+}
+bool renderer_2d_batch_text(Renderer2D *r, Renderer2DTexture font,
+                            const char *text, float x, float y,
+                            uint8_t red, uint8_t green, uint8_t blue,
+                            uint8_t alpha, float scale) {
+#ifndef BFE_HAVE_SDL3
+    return stub_batch_text(r, font, text, x, y, red, green, blue, alpha, scale);
+#else
+    return sdl_batch_text(r, font, text, x, y, red, green, blue, alpha, scale);
+#endif
+}
+bool renderer_2d_batch_texture(Renderer2D *r, Renderer2DTexture texture,
+                               float x, float y, float w, float h,
+                               float rotation, float scale_x, float scale_y) {
+#ifndef BFE_HAVE_SDL3
+    return stub_batch_texture(r, texture, x, y, w, h, rotation, scale_x, scale_y);
+#else
+    return sdl_batch_texture(r, texture, x, y, w, h, rotation, scale_x, scale_y);
+#endif
+}
+bool renderer_2d_batch_texture_region(Renderer2D *r, Renderer2DTexture texture,
+                                      float sx, float sy, float sw, float sh,
+                                      float x, float y, float w, float h,
+                                      bool flip_x, bool flip_y, float rotation) {
+#ifndef BFE_HAVE_SDL3
+    return stub_batch_texture_region(r, texture, sx, sy, sw, sh, x, y, w, h,
+                                     flip_x, flip_y, rotation);
+#else
+    return sdl_batch_texture_region(r, texture, sx, sy, sw, sh, x, y, w, h,
+                                    flip_x, flip_y, rotation);
+#endif
+}
+bool renderer_2d_batch_flush(Renderer2D *r) {
+#ifndef BFE_HAVE_SDL3
+    return stub_batch_flush(r);
+#else
+    return sdl_batch_flush(r);
+#endif
+}
+
 void renderer_2d_flush(Renderer2D *r) {
 #ifdef BFE_HAVE_SDL3
-    if (r && r->available && r->renderer) SDL_FlushRenderer(r->renderer);
+    if (r && r->available && r->renderer) {
+        sdl_auto_flush(r);
+        SDL_FlushRenderer(r->renderer);
+    }
 #else
     (void)r;
 #endif

@@ -284,6 +284,26 @@
                 (* (+ (* x s) (* z c)) factor)
                 u v))))))
 
+; Progressive bend around the Z axis, normalized across the mesh's Y span.
+; Positive degrees curve the top toward -X / bottom toward +X. Use rotate ops
+; to bend along another axis or direction.
+(define (mesh-bend mesh degrees)
+  (let* ((vertices (mesh-vertices mesh))
+         (bounds (mesh-bounds vertices))
+         (min-y (nth 1 bounds))
+         (max-y (nth 4 bounds))
+         (span (max 0.0001 (- max-y min-y)))
+         (total (* degrees (/ mesh-pi 180.0))))
+    (mesh-map-vertices mesh
+      (lambda (x y z u v)
+        (let* ((t (/ (- y min-y) span))
+               (angle (* total (- t 0.5)))
+               (c (cos angle))
+               (s (sin angle)))
+          (list (- (* x c) (* y s))
+                (+ (* x s) (* y c))
+                z u v))))))
+
 ; Symmetric sinusoidal displacement (bump/rock) in all axes.
 (define (mesh-displace mesh amount frequency)
   (mesh-map-vertices mesh

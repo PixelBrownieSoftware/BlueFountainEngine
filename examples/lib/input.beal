@@ -70,6 +70,7 @@
 (define KEY-F6 60)
 (define KEY-LGUI 61)
 (define KEY-RGUI 62)
+(define KEY-PERIOD 63)
 
 ; Mouse buttons (matches input_manager.h MouseButton)
 (define MOUSE-LEFT 0)

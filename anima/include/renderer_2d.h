@@ -102,6 +102,17 @@ bool renderer_2d_draw_text(Renderer2D *r, Renderer2DTexture font,
                            uint8_t red, uint8_t green, uint8_t blue, uint8_t alpha,
                            float scale);
 
+/* Draw text with a cached stroked outline in one call (TrueType backend uses
+ * two cached quads: outline+fill; bitmap fallback offsets the fill). */
+bool renderer_2d_draw_text_outlined(Renderer2D *r, Renderer2DTexture font,
+                                    const char *text,
+                                    float x, float y,
+                                    uint8_t red, uint8_t green, uint8_t blue,
+                                    uint8_t alpha,
+                                    uint8_t outline_red, uint8_t outline_green,
+                                    uint8_t outline_blue, uint8_t outline_alpha,
+                                    float outline_px, float scale);
+
 /* Measure the pixel width/height of text at the given scale. */
 bool renderer_2d_measure_text(Renderer2D *r, const char *text, float scale,
                               float *width, float *height);
@@ -123,6 +134,9 @@ typedef enum {
 /* Set the active system cursor. Returns false without a backend. */
 bool renderer_2d_set_cursor(Renderer2D *r, Renderer2DCursor cursor);
 
+/* Enable/disable relative mouse capture (pointer lock) for first-person look. */
+bool renderer_2d_set_mouse_capture(Renderer2D *r, bool capture);
+
 /* Draw a texture at screen-space coordinates.
  * rotation is in radians. scale defaults to 1.0. No tint, no source rect. */
 bool renderer_2d_draw_texture(Renderer2D *r, Renderer2DTexture texture,
@@ -140,6 +154,28 @@ bool renderer_2d_image_size(const char *path, int *width, int *height);
 bool renderer_2d_draw_rect(Renderer2D *r, float x, float y, float w, float h,
                            uint8_t red, uint8_t green, uint8_t blue, uint8_t alpha,
                            bool filled);
+
+/* C-side batched 2D command buffer. Begin queues commands, flush submits
+ * them grouped by texture (colored quads via SDL_RenderGeometry). */
+bool renderer_2d_batch_begin(Renderer2D *r);
+bool renderer_2d_batch_rect(Renderer2D *r, float x, float y, float w, float h,
+                            uint8_t red, uint8_t green, uint8_t blue,
+                            uint8_t alpha, bool filled);
+bool renderer_2d_batch_line(Renderer2D *r, float x1, float y1, float x2, float y2,
+                            uint8_t red, uint8_t green, uint8_t blue,
+                            uint8_t alpha, float thickness);
+bool renderer_2d_batch_text(Renderer2D *r, Renderer2DTexture font,
+                            const char *text, float x, float y,
+                            uint8_t red, uint8_t green, uint8_t blue,
+                            uint8_t alpha, float scale);
+bool renderer_2d_batch_texture(Renderer2D *r, Renderer2DTexture texture,
+                               float x, float y, float w, float h,
+                               float rotation, float scale_x, float scale_y);
+bool renderer_2d_batch_texture_region(Renderer2D *r, Renderer2DTexture texture,
+                                      float sx, float sy, float sw, float sh,
+                                      float x, float y, float w, float h,
+                                      bool flip_x, bool flip_y, float rotation);
+bool renderer_2d_batch_flush(Renderer2D *r);
 
 /* Draw a straight line at screen-space coordinates. Thickness is in pixels. */
 bool renderer_2d_draw_line(Renderer2D *r, float x1, float y1, float x2, float y2,
@@ -165,6 +201,8 @@ bool renderer_2d_set_window_mode(Renderer2D *r, Renderer2DWindowMode mode);
 Renderer2DWindowMode renderer_2d_window_mode(Renderer2D *r);
 bool renderer_2d_set_vsync(Renderer2D *r, bool enabled);
 bool renderer_2d_vsync(Renderer2D *r);
+/* Enable/disable SDL text-input events for the active window. */
+bool renderer_2d_set_text_input(Renderer2D *r, bool enabled);
 /* Usable desktop rectangle (x y w h) of the window's current display. */
 bool renderer_2d_display_usable_bounds(Renderer2D *r, int bounds[4]);
 bool renderer_2d_center_window(Renderer2D *r);

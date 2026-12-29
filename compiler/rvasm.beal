@@ -28,8 +28,8 @@
   (list
     (list 'halt "(halt)" "Stop the program successfully.")
     (list 'lda "(lda Rd value)" "Load a number or constant into register Rd.")
-    (list 'ldm "(ldm Rd addr)" "Load memory cell 0..1023 into register Rd.")
-    (list 'sta "(sta Rs addr)" "Store register Rs into memory cell 0..1023.")
+    (list 'ldm "(ldm Rd addr)" "Load memory cell at address into register Rd.")
+    (list 'sta "(sta Rs addr)" "Store register Rs into memory cell at address.")
     (list 'mov "(mov Rd Rs)" "Copy register Rs into register Rd.")
     (list 'add "(add Rd Ra Rb)" "Rd = Ra + Rb.")
     (list 'sub "(sub Rd Ra Rb)" "Rd = Ra - Rb.")
@@ -143,7 +143,7 @@
 
 (define (rvasm-memory-address value)
   (if (and (number? value) (integer? value)
-           (>= value 0) (<= value 1023))
+           (>= value 0) (<= value 65535))
       value
       (rvasm-error (string-append "invalid memory address: "
                                   (write-to-string value)))))

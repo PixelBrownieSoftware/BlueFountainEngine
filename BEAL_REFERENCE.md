@@ -114,8 +114,10 @@ Windows). Each folder contains `manifest.beal`:
   files (a leading `("tag" ...)` data expression). The workbench actions
   launch the world, run a selected test through `engine-run-project-test`, and
   open passive data in the structural data editor.
-- The manifest and listed files are watched; changes reload the project
-  atomically and failed reloads keep the previous bindings/context.
+- The manifest and listed files are watched; changes reload the project in
+  place. A failed interactive load or reload shows an on-screen error panel
+  (F1 still opens Commands/launcher) instead of a blank frame; headless runs
+  fail the project with a nonzero exit.
 
 Project bindings:
 
@@ -129,6 +131,11 @@ Project bindings:
 | `(engine-user-config-path "name" [create])` | Alias for `(user-data-path "name")` |
 | `(engine-current-project)` | Current game file or manifest path |
 | `(launch-project path)` | Switch to a `.beal` file or project manifest/directory |
+
+Launching a `.beal` entry file directly resolves `(project-file ...)` against
+its containing folder (repo-relative engine paths still resolve from the
+engine root). Interactive load, update and render failures display the error
+panel and pause the failed project until another project is loaded.
 
 ## Godot scene conversion (`.tscn`)
 
@@ -354,9 +361,12 @@ Special forms and core builtins available in BEAL:
   `input-text`, `input-text-mode`
 - Mouse: `mouse-button-held?`, `mouse-button-pressed?`,
   `mouse-button-released?`, `mouse-pos`, `mouse-x`, `mouse-y`,
-  `mouse-wheel-y`. Mouse coordinates and mouse event callback arguments use
-  the same renderer canvas space as `renderer-size` and drawing, including
-  after window resize/fullscreen changes and on HiDPI displays.
+  `mouse-wheel-y`, relative deltas `mouse-delta-x`, `mouse-delta-y`,
+  `mouse-clear-delta`, and `mouse-capture!` (true locks the pointer into
+  SDL relative mouse mode for first-person look; false releases it).
+  Mouse coordinates and mouse event callback arguments use the same renderer
+  canvas space as `renderer-size` and drawing, including after window
+  resize/fullscreen changes and on HiDPI displays.
 - Touch (up to 8 finger slots, `TOUCH-MAX` in `examples/lib/input.beal`):
   `touch-count`, `touch-active?`, `touch-x`, `touch-y`, `touch-pos`,
   `touch-pressure`. Slots are 0..7 and are implicitly allocated on down and
@@ -399,6 +409,25 @@ bindings `(key)`, `(mouse)`, `(gamepad)`, `(axis axis dir threshold)`.
 `renderer-window-mode`,
 `renderer-set-window-mode`, `renderer-set-vsync`, `renderer-vsync?`,
 `renderer-display-usable-rect`, `renderer-center-window`, `measure-text`.
+
+Fixed-arity 2D hot-path bindings avoid optional/rest argument setup:
+`renderer-draw-rect-filled`, `renderer-draw-rect-outline`,
+`renderer-draw-line-fixed`, `renderer-draw-texture-fixed`,
+`renderer-draw-texture-region-fixed`, `measure-text-fixed`. Existing
+`renderer-draw-*`/`measure-text` wrappers remain compatible. All immediate-mode
+`renderer-draw-*` primitives automatically accumulate geometry in the C
+renderer and flush consecutive same-texture runs through
+`SDL_RenderGeometry`, preserving draw order without game-side Begin/End calls.
+`renderer-draw-text-outlined` is a single call; TrueType rendering uses
+per-font ASCII glyph atlases (combined outline+fill for outlined text) and
+falls back to hash-cached whole-string textures for non-ASCII text.
+`renderer-load-texture` / `renderer-load-palette-texture` share a texture by
+path, file version and palette while its refcount is held. The explicit
+`renderer-batch-begin`, `renderer-batch-rect`, `renderer-batch-line`,
+`renderer-batch-text`, `renderer-batch-texture`,
+`renderer-batch-texture-region` and `renderer-batch-flush` command buffer API
+remains available; `renderer-draw-batch` uses it for the existing command list
+format.
 `renderer-set-font` loads a project-local `.ttf`/`.otf` font for project text
 (SDL3_ttf builds; returns false in headless/no-TTF builds). Switching to a
 different project restores the startup/default font automatically, so project
@@ -423,7 +452,9 @@ transforms) through the generic C vector rasterizer primitive.
 `renderer3d-set-sky`, `renderer3d-clear-sky`, `renderer3d-set-fog`,
 `renderer3d-clear-fog`, `renderer3d-set-draw-distance`,
 `renderer3d-set-ignore-unlit`, `renderer3d-set-shadows`,
-`renderer3d-set-shadow-range`, `renderer3d-draw-model`,
+`renderer3d-set-shadow-range`, `renderer3d-set-occlusion-culling`,
+`renderer3d-set-occlusion-chunk-size`, `renderer3d-set-occlusion-query-cap`,
+`renderer3d-draw-model`,
 `renderer3d-draw-model-textured`, `renderer3d-create-mesh`,
 `renderer3d-draw-primitive`, `renderer3d-draw-model-batch`,
 `renderer3d-draw-model-batch-offset`, `renderer3d-draw-primitive-batch`,
@@ -431,6 +462,19 @@ transforms) through the generic C vector rasterizer primitive.
 `renderer3d-free-texture`, `renderer3d-draw-primitive-textured`,
 `renderer3d-draw-primitive-textured-batch`,
 `renderer3d-draw-primitive-textured-batch-offset`.
+Static batch caches upload transformed instance data to the GPU once per
+update: `renderer3d-create-batch-cache`, `renderer3d-update-batch-cache`,
+`renderer3d-create-primitive-batch-cache`,
+`renderer3d-update-primitive-batch-cache`, `renderer3d-draw-batch-cache`,
+`renderer3d-free-batch-cache`. Call update only when the scene records change
+and draw the cache each frame inside `renderer3d-begin`/`renderer3d-end`.
+Opaque static caches are chunked spatially and conservatively occlusion-culled
+on the GPU when supported: `(renderer3d-set-occlusion-culling #t|#f)` toggles
+the stage (default on), `(renderer3d-set-occlusion-chunk-size size)` sets the
+XZ grid size (default 16 world units), and
+`(renderer3d-set-occlusion-query-cap cap)` caps queries per frame (default 256,
+`0` disables). Occluded chunks still cast shadows; transparent/custom-shader
+caches and sub-viewport passes fall back to frustum-only culling.
 
 Custom GLSL shaders: `(renderer3d-load-shader name vert-path frag-path)`
 loads/compiles a GLSL ES 3.00 pair using the standard `a_*` attribute and
@@ -501,7 +545,7 @@ your camera each tick.
 | `examples/lib/tscn-cutscene-export.beal` | Pure BEAL Godot CameraAnimation + `.dialogue` -> `bfe-cutscene-v1` exporter (CLI `tools/tscn_cutscene_export.beal`; optional Python parity reference `tools/tscn_cutscene_export.py`) |
 | `examples/lib/png-write.beal` | Pure BEAL RGBA8 PNG encoder (stored deflate blocks, CRC32/Adler-32) writing via `file-write-bytes` |
 | `examples/lib/texgen.beal` | Procedural texture recipes: gradient/radial/solid, periodic value-noise fbm, cellular noise, colorize, add/multiply/blend/tint/invert, contrast/brightness, saturate, twirl, map-driven distortion, wrapped box blur, `tex-write-png` |
-| `examples/lib/meshgen.beal` | Procedural mesh recipes: box/grid/cylinder/sphere primitives, merge/array, map/translate/scale/rotate, twist/taper, sinusoidal displacement, linear subdivision, smooth normals, GLB serializer with optional embedded PNG texture |
+| `examples/lib/meshgen.beal` | Procedural mesh recipes: box/grid/cylinder/sphere primitives, merge/array, map/translate/scale/rotate, twist/taper, progressive bend, sinusoidal displacement, linear subdivision, smooth normals, GLB serializer with optional embedded PNG texture |
 | `examples/lib/procgen-presets.beal` | Example stone texture and pillar/orb/floor mesh recipes built from `texgen` + `meshgen` |
 | `examples/lib/buildings3d.beal` | Stackable building presets/drawing (`building3d-set-asset-dir`, primitive fallback) |
 | `examples/lib/phantom-camera.beal` | Priority 3D virtual camera manager |
@@ -514,13 +558,22 @@ your camera each tick.
 | `examples/lib/source.beal` | Source-preserving span/tree helpers |
 | `examples/lib/options-menu.beal` | Video/Audio/Controls options menu with persistence and global F2 wiring |
 | `examples/lib/save.beal` | `.besvsl` vessel save wrappers |
+| `beal/runtime/visual_profiler.beal` | Rolling frame/stage/GC/alloc visual profiler overlay (F6 toggle, env/config/BEAL APIs) |
 | `beal/runtime/links.beal`, `zones.beal`, `themes.beal` | Passive-data schema helpers used by the data editor |
 
 `examples/lib/global_command.beal` provides the F1 global command overlay and
-F2 options overlay. While an overlay is open it owns input and the project's
-`update`/`render` callbacks are paused. `examples/config/projects.beal` lists
-built-in examples and discovers external worlds through
+F2 options overlay, and polls the F6 `"visual-profiler"` action to toggle the
+overlay. While a command/options overlay is open it owns input and the
+project's `update`/`render` callbacks are paused. `examples/config/projects.beal`
+lists built-in examples and discovers external worlds through
 `(engine-world-project-entries)`.
+
+The visual profiler APIs (`visual-profiler-toggle`,
+`visual-profiler-set-enabled`, `visual-profiler-enabled?`) live in BEAL. It
+starts disabled unless `BFE_VISUAL_PROFILER` is enabled, `(rendering
+(debug-overlay #t))` is set in `examples/config/engine.beal`, or BEAL enables
+it. The overlay reports top-load callouts and bars for update, render BEAL/UI/modules/present/overlay,
+input/poll and GC, plus FPS, missed-frame counts, heap and per-frame allocations.
 
 ## Engine configuration
 
@@ -530,7 +583,9 @@ startup as `engine-config`:
 - `modules` — platform modules to load (`renderer`, `renderer3d`, `sound`).
 - `window` — `title`, `width`, `height`, `fullscreen`, `vsync`, `frame-cap`.
 - `input` — `deadzone-stick`, `deadzone-trigger`.
-- `rendering`, `assets`, `logging` — configuration data available to BEAL.
+- `rendering` — `api` and `debug-overlay` (default `#f`; `#t` starts the visual
+  profiler enabled).
+- `assets`, `logging` — configuration data available to BEAL.
 
 ## Tests
 

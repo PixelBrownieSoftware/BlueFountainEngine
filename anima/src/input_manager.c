@@ -47,6 +47,7 @@ static KeyCode key_from_sdl(SDL_Keycode key) {
         MAP(SDLK_F3, KEY_F3);             MAP(SDLK_F4, KEY_F4);
         MAP(SDLK_F5, KEY_F5);             MAP(SDLK_F6, KEY_F6);
         MAP(SDLK_LGUI, KEY_LGUI);         MAP(SDLK_RGUI, KEY_RGUI);
+        MAP(SDLK_PERIOD, KEY_PERIOD);     MAP(SDLK_KP_PERIOD, KEY_PERIOD);
 #undef MAP
         default: return KEY_UNKNOWN;
     }
@@ -321,6 +322,8 @@ static void input_apply_event(InputState *input, const SDL_Event *event) {
     } else if (event->type == SDL_EVENT_MOUSE_MOTION) {
         int32_t old_x = input->mouse.x;
         int32_t old_y = input->mouse.y;
+        input->mouse.delta_x += event->motion.xrel;
+        input->mouse.delta_y += event->motion.yrel;
         input_canvas_coords(event->motion.windowID,
                             event->motion.x, event->motion.y,
                             &input->mouse.x, &input->mouse.y);
@@ -392,6 +395,8 @@ static bool input_update_internal(InputState *input, bool wait, uint32_t timeout
     memset(input->mouse.buttons_released, 0, sizeof(input->mouse.buttons_released));
     input->mouse.wheel_x = 0;
     input->mouse.wheel_y = 0;
+    input->mouse.delta_x = 0.0f;
+    input->mouse.delta_y = 0.0f;
     /* Preserve the previous frame's analog axes before polling new values so
      * BEAL can detect threshold crossings for stick/trigger bindings. */
     for (int p = 0; p < 4; p++) {
@@ -504,6 +509,24 @@ int32_t input_mouse_x(InputState* input) {
 
 int32_t input_mouse_y(InputState* input) {
     return input->mouse.y;
+}
+
+int32_t input_mouse_delta_x(InputState* input) {
+    if (!input) return 0;
+    float v = input->mouse.delta_x;
+    return (int32_t)(v >= 0.0f ? v + 0.5f : v - 0.5f);
+}
+
+int32_t input_mouse_delta_y(InputState* input) {
+    if (!input) return 0;
+    float v = input->mouse.delta_y;
+    return (int32_t)(v >= 0.0f ? v + 0.5f : v - 0.5f);
+}
+
+void input_mouse_clear_delta(InputState* input) {
+    if (!input) return;
+    input->mouse.delta_x = 0.0f;
+    input->mouse.delta_y = 0.0f;
 }
 
 bool input_gamepad_connected(InputState* input, uint32_t pad_index) {

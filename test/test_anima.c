@@ -440,6 +440,59 @@ int main(void) {
         printf("  ✓ Load/select/reload/uniform metadata for custom GLSL shaders\n");
     }
 
+    printf("\nTest: 3D static batch cache lifecycle (CPU/headless path)\n");
+    {
+        Renderer2D *r2d = renderer_2d_create();
+        Renderer3D *r3d = renderer_3d_create();
+        assert(r2d != NULL && r3d != NULL);
+        assert(renderer_3d_init(r3d, r2d));
+        float verts[24] = {
+            0, 0, 0, 0, 1, 0, 0, 0,
+            1, 0, 0, 0, 1, 0, 1, 0,
+            0, 1, 0, 0, 1, 0, 0, 1
+        };
+        uint32_t indices[3] = { 0, 1, 2 };
+        int model = renderer_3d_create_mesh(r3d, verts, 3, indices, 3);
+        assert(model > 0);
+        float tinted[26] = {
+            0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1,
+            2, 0, 0, 1, 1, 1, 0, 0, 0, 1, 0, 1, 1
+        };
+        renderer_3d_set_occlusion_culling(r3d, true);
+        renderer_3d_set_occlusion_chunk_size(r3d, 0.0f);
+        renderer_3d_set_occlusion_chunk_size(r3d, 32.0f);
+        renderer_3d_set_occlusion_query_cap(r3d, -4);
+        renderer_3d_set_occlusion_query_cap(r3d, 256);
+        int cache = renderer_3d_batch_cache_create(r3d);
+        assert(cache > 0);
+        float offset[3] = { 1.0f, 2.0f, 3.0f };
+        float zero[3] = { 0.0f, 0.0f, 0.0f };
+        assert(!renderer_3d_batch_cache_update(r3d, 0, model, tinted, 2, offset));
+        assert(!renderer_3d_batch_cache_update(r3d, cache, 0, tinted, 2, offset));
+        assert(renderer_3d_batch_cache_update(r3d, cache, model, tinted, 1, offset));
+        assert(renderer_3d_batch_cache_update(r3d, cache, model, tinted, 2, offset));
+        float eye[3] = { 0, 0, 5 };
+        float target[3] = { 0, 0, 0 };
+        float up[3] = { 0, 1, 0 };
+        renderer_3d_set_occlusion_chunk_size(r3d, 8.0f);
+        renderer_3d_begin(r3d, eye, target, up, 60.0f, 0.1f, 500.0f);
+        assert(renderer_3d_batch_cache_draw(r3d, cache, 0, false));
+        renderer_3d_set_draw_distance(r3d, 0.5f);
+        assert(renderer_3d_batch_cache_draw(r3d, cache, 0, false));
+        renderer_3d_set_draw_distance(r3d, 0.0f);
+        renderer_3d_end(r3d);
+        assert(!renderer_3d_batch_cache_draw(r3d, cache, 0, false));
+        assert(renderer_3d_batch_cache_free(r3d, cache));
+        assert(!renderer_3d_batch_cache_free(r3d, cache));
+        renderer_3d_set_draw_distance(r3d, 0.0f);
+        int cache2 = renderer_3d_batch_cache_create(r3d);
+        assert(cache2 > 0);
+        assert(renderer_3d_batch_cache_update(r3d, cache2, model, tinted, 2, zero));
+        renderer_3d_destroy(&r3d);
+        renderer_2d_destroy(&r2d);
+        printf("  ✓ Create/update/draw/free static batch cache and validation\n");
+    }
+
     printf("\n=== All Tests Passed ===\n");
     return 0;
 }

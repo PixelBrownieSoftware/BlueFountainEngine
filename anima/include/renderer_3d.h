@@ -87,6 +87,14 @@ void renderer_3d_set_ignore_unlit(Renderer3D *r, bool ignore);
 /* Directional shadow map toggles. range <= 0 auto-fits to camera distance. */
 void renderer_3d_set_shadows(Renderer3D *r, bool enabled);
 void renderer_3d_set_shadow_range(Renderer3D *r, float radius);
+/* Conservative GPU occlusion culling for opaque static batch caches. Enabled
+ * by default when GLES3 occlusion queries are available and the pass covers
+ * the full window; falls back to frustum-only culling otherwise. chunk_size is
+ * the XZ grid cell size in world units (default 16, clamped 1..512);
+ * query_cap is the maximum queries issued per frame (default 256, 0 disables). */
+void renderer_3d_set_occlusion_culling(Renderer3D *r, bool enabled);
+void renderer_3d_set_occlusion_chunk_size(Renderer3D *r, float size);
+void renderer_3d_set_occlusion_query_cap(Renderer3D *r, int cap);
 
 /* Skeletal animation backend: BEAL resolves clip names/indices and loop time,
  * then selects the backend clip index (-1 = bind pose) and samples at time. */
@@ -117,6 +125,18 @@ bool renderer_3d_draw_model_textured_batch(Renderer3D *r, int model_id,
                                             const float *records, int count,
                                             const float offset[3],
                                             bool force_triplanar);
+/* Static/dirty-tracked instance batches. BEAL owns the policy: create a cache,
+ * call update only when the scene records change, then draw it each frame.
+ * The backend precomputes the instance matrices and uploads them to the GPU
+ * once per update, reusing them for both the shadow and main passes. */
+int renderer_3d_batch_cache_create(Renderer3D *r);
+bool renderer_3d_batch_cache_update(Renderer3D *r, int cache_id, int model_id,
+                                    const float *records, int count,
+                                    const float offset[3]);
+bool renderer_3d_batch_cache_draw(Renderer3D *r, int cache_id, int texture_id,
+                                  bool force_triplanar);
+bool renderer_3d_batch_cache_free(Renderer3D *r, int cache_id);
+
 /* Runtime PNG texture cache for textured model draws (renderer3d-load-texture). */
 int renderer_3d_load_texture(Renderer3D *r, const char *path);
 void renderer_3d_free_texture(Renderer3D *r, int texture_id);

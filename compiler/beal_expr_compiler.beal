@@ -8,8 +8,7 @@
 ;              let, let*, letrec, set!, lambda, and function calls.
 ; Programs: (define name expr), (define (name args...) body...), (set! name expr),
 ;           (print expr), and expression statements.
-; Top-level variables are globals in VM memory cells 0..1023 (default limit
-; 256, configurable via rxc-set-max-globals) (visible from
+; Top-level variables are globals in VM memory cells (visible from
 ; functions); parameters, local defines and let/let* bindings use stack frame
 ; locals, boxed as mutable cells when captured by closures. Hot slots in
 ; unboxed functions are promoted to callee-saved registers by a global
@@ -49,13 +48,23 @@
         (list 'rxc-source path (car loc) (nth 1 loc) form))))
 
 (define (rxc-location-suffix)
-  (if (null? rxc-current-form)
-      ""
-      (let ((location (value-location rxc-current-form)))
-        (if (null? location)
-            ""
-            (string-append " at line " (write-to-string (car location))
-                           ", column " (write-to-string (nth 1 location)))))))
+  (let ((file (if (string? rxc-current-file) rxc-current-file "")))
+    (if (null? rxc-current-form)
+        (if (> (string-byte-length file) 0)
+            (string-append " in " file)
+            "")
+        (let ((location (value-location rxc-current-form)))
+          (if (null? location)
+              (if (> (string-byte-length file) 0)
+                  (string-append " in " file)
+                  "")
+              (let ((line (car location))
+                    (column (nth 1 location))
+                    (source (if (> (string-byte-length file) 0) file "<input>")))
+                (if (> line 0)
+                    (string-append " at " source ":" (write-to-string line)
+                                   ":" (write-to-string column))
+                    (string-append " in " source))))))))
 
 (define (rxc-error message)
   (error (string-append "RXC: " message (rxc-location-suffix))))
@@ -1596,6 +1605,24 @@
             (list 'stl slot 'r1))
       (list (list 'stl slot 'r0))))
 
+(define (rxc-global-load-code reg address)
+  (if (<= address 65535)
+      (list (list 'ldm reg address))
+      (list (list 'lda reg address)
+            (list 'ldr reg reg))))
+
+(define (rxc-global-store-code reg address)
+  (if (<= address 65535)
+      (list (list 'sta reg address))
+      (let ((temp (if (eq? reg 'r1) 'r2 'r1)))
+        (list (list 'push temp)
+              (list 'push reg)
+              (list 'lda reg address)
+              (list 'mov temp reg)
+              (list 'pop reg)
+              (list 'str reg temp)
+              (list 'pop temp)))))
+
 (define (rxc-simple-to-reg expr reg env functions)
   (cond
     ((number? expr) (list (list 'lda reg expr)))
@@ -1607,7 +1634,7 @@
          (let ((address (rxc-env-find (rxc-hyg-original expr) rxc-globals)))
            (if (null? address)
                nil
-               (list (list 'ldm reg address))))
+               (rxc-global-load-code reg address)))
          (let ((binding (rxc-lookup expr env)))
            (if (null? binding)
                nil
@@ -1616,7 +1643,7 @@
                        (list (list 'ldl reg (nth 1 binding))
                              (list 'unbox reg reg))
                        (list (list 'ldl reg (nth 1 binding))))
-                   (list (list 'ldm reg (nth 1 binding))))))))
+                   (rxc-global-load-code reg (nth 1 binding)))))))
     (else nil)))
 
 (define (rxc-emit-chain mnemonic rest code env functions)
@@ -1987,8 +2014,7 @@
                (list (list 'label end-label)))))))))
 
 (define rxc-globals nil)
-(define rxc-max-globals 256)
-(define rxc-max-globals-limit 1024)
+(define rxc-max-globals nil)
 (define rxc-hosts nil)
 (define rxc-auto-hosts-loaded #f)
 (define rxc-auto-hosts nil)
@@ -2007,13 +2033,13 @@
           (rxc-name-member? name (cdr names)))))
 
 (define (rxc-set-max-globals limit)
-  (if (and (number? limit) (integer? limit)
-           (>= limit 1) (<= limit rxc-max-globals-limit))
+  (if (if (null? limit)
+          #t
+          (and (number? limit) (integer? limit) (>= limit 1)))
       (begin
-        (set! rxc-max-globals limit)
+        (set! rxc-max-globals (if (null? limit) nil limit))
         rxc-max-globals)
-      (rxc-error (string-append "global limit must be an integer 1.."
-                                (write-to-string rxc-max-globals-limit)))))
+      (rxc-error "global limit must be a positive integer or nil")))
 
 (define (rxc-alloc-slot)
   (if (>= rxc-slot-cursor 255)
@@ -2031,20 +2057,38 @@
               (list 'global address)
               nil)))))
 
+(define (rxc-form-location-text form)
+  (if (rxc-source-form? form)
+      (let ((path (rxc-source-path form))
+            (line (nth 2 form))
+            (column (nth 3 form)))
+        (if (> line 0)
+            (string-append " in " path ":" (write-to-string line)
+                           ":" (write-to-string column))
+            (string-append " in " path)))
+      (if (and (string? rxc-current-file)
+               (> (string-byte-length rxc-current-file) 0))
+          (string-append " in " rxc-current-file)
+          "")))
+
 (define (rxc-collect-globals forms functions globals address)
   (if (null? forms)
       globals
-      (let ((form (rxc-source-unwrap (car forms))))
+      (let ((raw-form (car forms))
+            (form (rxc-source-unwrap (car forms))))
         (if (rxc-value-define? form)
             (let ((name (nth 1 form)))
               (if (or (not (null? (rxc-fn-find name functions)))
                       (not (null? (rxc-env-find name globals))))
                   (rxc-collect-globals (cdr forms) functions globals address)
                   (begin
-                    (if (>= address rxc-max-globals)
+                    (if (and rxc-max-globals (>= address rxc-max-globals))
                         (rxc-error
-                          (string-append "too many global variables (max "
-                            (write-to-string rxc-max-globals) ")")))
+                          (string-append "too many global variables: count="
+                            (write-to-string (+ address 1))
+                            " max=" (write-to-string rxc-max-globals)
+                            " offending=" (write-to-string name)
+                            (rxc-form-location-text raw-form))))
                     (rxc-collect-globals (cdr forms) functions
                       (append globals (list (list name address)))
                       (+ address 1)))))
@@ -2070,7 +2114,7 @@
                   (append code (list (list 'ldl 'r1 (nth 1 binding))
                                      (list 'cellset 'r1 'r0)))
                   (append code (list (list 'stl (nth 1 binding) 'r0))))
-              (append code (list (list 'sta 'r0 (nth 1 binding)))))))))
+              (append code (rxc-global-store-code 'r0 (nth 1 binding))))))))
 
 (define (rxc-check-bindings bindings kind)
   (if (null? bindings)
@@ -2485,7 +2529,7 @@
       (rxc-emit-call original args env functions tail?)
       (let ((address (rxc-env-find original rxc-globals)))
         (if (not (null? address))
-            (rxc-emit-indirect-call-code (list (list 'ldm 'r0 address))
+            (rxc-emit-indirect-call-code (rxc-global-load-code 'r0 address)
                                          args env functions tail?)
             (let ((builtin (rxc-emit-builtin original args env functions)))
               (if (not (null? builtin))
@@ -3513,7 +3557,7 @@
          (let* ((original (rxc-hyg-original expr))
                 (address (rxc-env-find original rxc-globals)))
            (if (not (null? address))
-               (list (list 'ldm 'r0 address))
+               (rxc-global-load-code 'r0 address)
                (if (and (not (null? (rxc-fn-find original functions)))
                         (or (not rxc-main-mode)
                             (rxc-name-member? original rxc-top-functions)))
@@ -3527,7 +3571,7 @@
                        (list (list 'ldl 'r0 (nth 1 binding))
                              (list 'unbox 'r0 'r0))
                        (list (list 'ldl 'r0 (nth 1 binding))))
-                   (list (list 'ldm 'r0 (nth 1 binding))))
+                   (rxc-global-load-code 'r0 (nth 1 binding)))
                (if (and (not (null? (rxc-fn-find expr functions)))
                         (or (not rxc-main-mode)
                             (rxc-name-member? expr rxc-top-functions)))
@@ -3770,7 +3814,7 @@
                                                      (write-to-string name)))
                            (let ((code (rxc-emit-expr (nth 2 form) env functions)))
                              (append code
-                               (list (list 'sta 'r0 address))
+                               (rxc-global-store-code 'r0 address)
                                (rxc-emit-hostcall 'rxc-register-global!
                                  (list (rxc-name-string name) address)
                                  env functions)

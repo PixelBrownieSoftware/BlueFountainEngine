@@ -71,7 +71,10 @@ BEAL follows Lisp's "language that writes itself" model:
   arena bounds, lifetime/falling bullets, graze + hit callbacks, empty/cancel/
   loop/stop runners and flat 13-number bullet draw records for the 3D renderer.
   The graze callback fires once per bullet; hit callbacks return true to
-  consume the bullet. Unit-tested in `test/beal_bullet_hell.beal`.
+  consume the bullet. Its update loop walks the pool active list directly and
+  reads bullet/player fields inline in hot paths to avoid per-field wrapper
+  calls; bullet hitboxes support circle or box shapes with offsets.
+  Unit-tested in `test/beal_bullet_hell.beal`.
 - `examples/lib/input-actions.beal` — keyboard/mouse/gamepad action binding
   descriptors (`ia-key`, `ia-mouse`, `ia-gamepad`, `ia-axis`), matching,
   conflict detection, labels and descriptor editing. `examples/config/keybindings.beal`
@@ -80,7 +83,16 @@ BEAL follows Lisp's "language that writes itself" model:
   `engine-bindings-save` / `-load` / `-reset`, `engine-bindings-conflict`),
   adds D-pad/stick bindings, and auto-loads
   `(user-data-path "keybindings.beal")` (`BFE_USER_DIR` override for tests).
-  Default actions include F2 Options and Q/E tab switching.
+  Default actions include F2 Options, F6 Visual profiler and Q/E tab switching.
+- `beal/runtime/visual_profiler.beal` — enableable rolling 30-frame visual
+  profiler overlay (F6 / gamepad right-stick, `BFE_VISUAL_PROFILER=1`,
+  `(rendering (debug-overlay #t))`, or `visual-profiler-set-enabled`). Shows
+  FPS/frame/missed thresholds, work vs idle, GC time/collections, heap and
+  per-frame allocations, a top-load callout and stage bars for update, project
+  render, engine UI, render modules, present, overlay, input/poll and GC. The
+  disabled path is a flag check with no clock/heap sampling or drawing;
+  long-running log profiling can also use `beal/runtime/profile.beal` logging via
+  `BFE_PROFILE_LOG`.
 - `examples/lib/options-menu.beal` — reusable Video/Audio/Controls options
   menu with persisted settings (`(user-data-path "options.beal")`), safe
   platform application, keyboard/mouse/controller navigation, audio sliders
@@ -124,6 +136,12 @@ BEAL follows Lisp's "language that writes itself" model:
   CMake presets and CTest fixtures.
 - Colour picker gradients come from `renderer-gradient-atlas` (procedural C
   texture), not an image asset.
+- The 2D renderer batches immediate-mode quads in C (`SDL_RenderGeometry`),
+  deduplicates loaded textures by path/stat/palette with refcounted handles,
+  and caches TrueType ASCII glyphs in per-font atlases (including combined
+  outline+fill atlases). Game code keeps using `renderer-draw-*`; no manual
+  batch begin/end is required, and draw order is preserved by flushing on
+  texture/state changes.
 - Pure BEAL procedural assets: `examples/lib/png-write.beal` encodes RGBA8 PNGs
   via `file-write-bytes`, `examples/lib/texgen.beal` evaluates texture operator
   recipes (noise, cells, gradients, colorize, blur, twirl, distortion,
@@ -158,7 +176,8 @@ input event callbacks (`on-key-pressed`, `on-mouse-move`,
   `mkdir`, `file-exists?`, `file-mtime`, `file-directory?`, `file-delete`,
   `dir-list`, `getenv`, `read-data-file`, `write-data`
 - input/events: `key-held?`, `key-pressed?`, `key-released?`,
-  `mouse-button-*`, `mouse-pos`, `touch-count`, `touch-active?`, `touch-x`,
+  `mouse-button-*`, `mouse-pos`, `mouse-delta-x`, `mouse-delta-y`,
+  `mouse-clear-delta`, `mouse-capture!`, `touch-count`, `touch-active?`, `touch-x`,
   `touch-y`, `touch-pos`, `touch-pressure`, `input-events`, gamepad queries (including
   D-pad buttons and axis pressed/released edge queries); deadzones, edge
   thresholds and trigger normalization are applied in BEAL from

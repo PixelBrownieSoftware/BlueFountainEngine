@@ -43,6 +43,11 @@
 (define (mouse-button-pressed? button)
   (entity-get mouse-test-state "pressed"))
 
+(define key-test-state (entity-create "key-test"))
+(entity-set key-test-state "pressed" KEY-F6)
+(define (key-pressed? key)
+  (equal? key (entity-get key-test-state "pressed")))
+
 (define (measure-text text scale)
   (list (* 8 (string-char-length text) scale) (* 16 scale)))
 
@@ -107,6 +112,18 @@
   (engine-command-choose 19)
   (expect-equal (entity-get engine-command-state "open") #f
                 "Choosing Close should close the overlay")
+
+  ; F6 visual profiler binding toggles through the global command update hook.
+  (assert-equal (engine-keybinding-find "visual-profiler" engine-keybindings)
+                KEY-F6)
+  (assert-equal (length (engine-action-bindings "visual-profiler")) 2)
+  (assert-equal (nth 1 (nth 1 (engine-action-bindings "visual-profiler")))
+                GAMEPAD-RTHUMB)
+  (try-eval '(visual-profiler-set-enabled #f))
+  (engine-command-update)
+  (assert-equal (nth 1 (try-eval '(visual-profiler-enabled?))) #t)
+  (engine-command-update)
+  (assert-equal (nth 1 (try-eval '(visual-profiler-enabled?))) #f)
 
   (print "Global BEAL command tests passed"))
 

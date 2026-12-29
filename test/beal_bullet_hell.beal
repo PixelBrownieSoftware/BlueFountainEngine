@@ -41,6 +41,10 @@
                                           (list (list "wait" -1))))))
     (assert (not (bh-pattern-valid? (list "bullet-hell-pattern-v1" "id" "n" #f
                                           (list (list "shoot" "orb" 1 0 5 "bogus" 0 0))))))
+    (assert (bh-pattern-valid? (list "bullet-hell-pattern-v1" "id" "n" #f
+                                     (list (list "shoot" "orb" 1 0 0 "facing" 0 0)))))
+    (assert (bh-pattern-valid? (list "bullet-hell-pattern-v1" "id" "n" #f
+                                     (list (list "ring" "orb" 4 0 "facing" 0)))))
     (assert (not (bh-pattern-valid? (list "bullet-hell-pattern-v1" "id" "n" #f
                                           (list (list "repeat" 2 0
                                                       (list (list "bad" 1))))))))
@@ -307,6 +311,19 @@
       (assert-equal (bh-runtime-bullet-count fight "enemy") 0)
       (assert-equal (entity-get state "player-hits") 2)
 
+      ; hitbox shape/size/offset overrides the visual bullet radius
+      (bh-define-bullet fight "boxed" 0.05 3 5.0 1 1 1 1 "box" 0.8 0.4 0.0 0.0)
+      (bh-spawn-bullet fight "enemy" "boxed" 0.7 1.0 0 0 0)
+      (bh-runtime-update fight 0.01)
+      (assert-equal (entity-get state "player-hits") 3)
+      (assert-equal (bh-runtime-bullet-count fight "enemy") 0)
+      (bh-define-bullet fight "tiny" 0.5 3 5.0 1 1 1 1 "circle" 0.1 0.1 0.0 0.0)
+      (bh-spawn-bullet fight "enemy" "tiny" 0.5 1.0 0 0 0)
+      (bh-runtime-update fight 0.01)
+      (assert-equal (entity-get state "player-hits") 3)
+      (assert-equal (bh-runtime-bullet-count fight "enemy") 1)
+      (bh-runtime-clear-bullets fight "enemy")
+
       ; homing bullets steer toward the target without changing speed
       (bh-runtime-clear-bullets fight "enemy")
       (entity-set player "x" 0)
@@ -317,7 +334,7 @@
         (bh-runtime-update fight 0.5)
         (assert (> (bh-num-field homing "vz" 0) 1.0))
         (assert (> (bh-num-field homing "vx" 0) 0.1))
-        (assert-equal (entity-get state "player-hits") 2))
+        (assert-equal (entity-get state "player-hits") 3))
       (entity-set player "x" 0)
       (entity-set player "z" 0)
 

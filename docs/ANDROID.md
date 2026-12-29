@@ -86,10 +86,16 @@ Useful variables:
   demo instead of the default smoke fixture. A directory containing
   `manifest.beal` is copied as project root; a repo-relative `.beal` file keeps
   its path and stages its top-level repo folder so sibling demo assets resolve
-  at the bundle root.
+  at the bundle root. An external `.beal` file stages its containing folder as
+  the project root; if that folder has `manifest.beal`, the manifest project is
+  launched so listed files, local libs and assets resolve like a desktop world.
 - `-DBFE_ANDROID_PACKAGE=org.example.app` changes the Android application id.
 - `-DBFE_ANDROID_OUTPUT_NAME=bfe-android-touch` changes the APK output base name
   under `<build>/android/` (default `bfe-android-smoke`).
+- `-DBFE_ANDROID_SCREEN_ORIENTATION=sensorLandscape` sets the Activity
+  `screenOrientation`; the default `sensorLandscape` permits only landscape
+  rotations (use `landscape`, `portrait`, `fullSensor` or `unspecified` to
+  override).
 - `cmake --build build/android-x86_64 --target bfe-android-install` installs the
   APK on the connected emulator/device (use the matching build directory).
 - `cmake --build build/android-arm64-v8a --target bfe-android-start`
@@ -196,7 +202,11 @@ BFE_ANDROID_SERIAL=<adb-serial> sh test/android_touch_screen_test.sh \
 - `android/java/BfeActivity.java.cmake` extends `org.libsdl.app.SDLActivity`,
   extracts the APK `assets/bfe` tree into app-private storage on launch, sets
   `BFE_NATIVE_RUNTIME`/`BFE_USER_DIR`, and starts the engine with the bundled
-  project.
+  project. An optional string intent extra `bfe_visual_profiler` (for example
+  `1` or `0`) is forwarded to `BFE_VISUAL_PROFILER` to enable/disable the
+  in-game visual profiler overlay. Interactive project load/update/render
+  failures render a visible error panel with the message (and F1 still opens
+  Commands) rather than leaving a blank SDL surface when logcat is unavailable.
 - `android/AndroidManifest.xml.cmake` and `android/res/` provide the minimal
   launchable Activity (using the fullscreen no-title theme so Android does not
   add an ActionBar over the SDL surface).

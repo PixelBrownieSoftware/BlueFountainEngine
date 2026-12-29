@@ -34,6 +34,7 @@ typedef enum {
     KEY_HOME, KEY_END, KEY_DELETE,
     KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F6,
     KEY_LGUI, KEY_RGUI,
+    KEY_PERIOD,
     
     KEY_COUNT
 } KeyCode;
@@ -75,6 +76,7 @@ typedef enum {
 
 typedef struct {
     int32_t x, y;
+    float delta_x, delta_y;
     int32_t wheel_x, wheel_y;
     bool buttons[BUTTON_COUNT];
     bool buttons_previous[BUTTON_COUNT];
@@ -190,6 +192,9 @@ bool input_mouse_button_pressed(InputState* input, MouseButton btn);
 bool input_mouse_button_released(InputState* input, MouseButton btn);
 int32_t input_mouse_x(InputState* input);
 int32_t input_mouse_y(InputState* input);
+int32_t input_mouse_delta_x(InputState* input);
+int32_t input_mouse_delta_y(InputState* input);
+void input_mouse_clear_delta(InputState* input);
 
 /*
  * Gamepad Queries

@@ -14,6 +14,8 @@ set(BFE_ANDROID_PROJECT "" CACHE STRING
     "Optional project directory, manifest.beal, or .beal file to bundle instead of the smoke world")
 set(BFE_ANDROID_OUTPUT_NAME "bfe-android-smoke" CACHE STRING
     "Output APK file base name under the Android build directory")
+set(BFE_ANDROID_SCREEN_ORIENTATION "sensorLandscape" CACHE STRING
+    "Android Activity screenOrientation (sensorLandscape allows only landscape rotations)")
 
 function(_bfe_android_find_sdk_tools)
     if(DEFINED ENV{ANDROID_HOME} AND NOT "$ENV{ANDROID_HOME}" STREQUAL "")
@@ -217,13 +219,25 @@ function(bfe_configure_android_apk)
                 set(_project_depends "${_project_abs}")
             endif()
         else()
+            # External entry file: stage its containing folder so sibling
+            # libraries/assets stay available in the APK bundle. If the folder
+            # is a manifest world, launch the manifest so listed files and the
+            # project-file root match the normal desktop world launch.
             get_filename_component(_project_name "${_project_abs}" NAME)
-            set(_project_arg "project/${_project_name}")
+            get_filename_component(_project_parent "${_project_abs}" DIRECTORY)
+            if(EXISTS "${_project_parent}/manifest.beal")
+                set(_project_arg "project")
+                set(_project_depends "${_project_parent}/manifest.beal")
+            else()
+                set(_project_arg "project/${_project_name}")
+                set(_project_depends "${_project_abs}")
+            endif()
             set(_project_stage_commands
                 COMMAND "${CMAKE_COMMAND}" -E make_directory "${_stage_root}/project"
-                COMMAND "${CMAKE_COMMAND}" -E copy
-                        "${_project_abs}" "${_stage_root}/project/${_project_name}")
-            set(_project_depends "${_project_abs}")
+                COMMAND "${CMAKE_COMMAND}" -E copy_directory
+                        "${_project_parent}" "${_stage_root}/project")
+            file(GLOB_RECURSE _project_tree_depends "${_project_parent}/*")
+            list(APPEND _project_depends ${_project_tree_depends})
         endif()
     endif()
 
@@ -268,6 +282,7 @@ function(bfe_configure_android_apk)
 
     set(_android_build "${CMAKE_BINARY_DIR}/android")
     set(ANDROID_PACKAGE "${BFE_ANDROID_PACKAGE}")
+    set(ANDROID_SCREEN_ORIENTATION "${BFE_ANDROID_SCREEN_ORIENTATION}")
     string(REPLACE "." "/" _package_path "${ANDROID_PACKAGE}")
     set(_manifest "${_android_build}/AndroidManifest.xml")
     set(_manifest_template "${CMAKE_SOURCE_DIR}/android/AndroidManifest.xml.cmake")

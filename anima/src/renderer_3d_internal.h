@@ -183,6 +183,7 @@ typedef struct {
     char *path;
     Renderer2DTexture texture;
     unsigned int gl_texture;
+    int has_alpha;
 } R3DTexture;
 
 typedef struct {
@@ -202,11 +203,10 @@ typedef struct {
     int double_sided;
     int triplanar; /* sample texture in world-space triplanar coordinates */
     unsigned int gl_texture;
+    int texture_has_alpha;
     unsigned int gl_vao;
     unsigned int gl_vbo;
     unsigned int gl_ibo;
-    unsigned int gl_instance_vbo;
-    int gl_instance_capacity;
 } R3DPrimitive;
 
 typedef struct {
@@ -222,6 +222,7 @@ typedef struct {
     int active_animation;
     float animation_time;
     Mat4 *node_world;
+    float cull_radius;
 } R3DModel;
 
 typedef struct {
@@ -236,6 +237,53 @@ typedef struct {
     float depth;
     Renderer2DTexture texture;
 } R3DTri;
+
+#define R3D_MAX_FBO_CACHE 6
+
+typedef struct {
+    unsigned int fbo;
+    unsigned int color_tex;
+    unsigned int depth_rb;
+    int width, height;
+    unsigned long long last_used;
+} R3DFboEntry;
+
+typedef struct {
+    int start;
+    int count;
+    float center[3];
+    float half[3];
+    float radius;
+    unsigned int gl_query;
+    bool query_pending;
+    bool occluded;
+    int query_frame;
+    int result_frame;
+} R3DBatchChunk;
+
+typedef struct {
+    int cache_index;
+    int chunk_index;
+} R3DOcclusionCandidate;
+
+typedef struct {
+    bool active;
+    int model_id; /* 1-based Renderer3D model id */
+    int count;
+    int record_capacity;
+    float *records; /* raw 13-float records for CPU fallback */
+    float *matrices; /* precomputed 20-float instance records for GPU draws */
+    float *cull_radii;
+    float offset[3];
+    unsigned int gl_vbo;
+    int gl_capacity; /* floats */
+    bool gpu_dirty;
+    int tints_opaque;
+    int opaque_geometry;
+    R3DBatchChunk *chunks;
+    int chunk_count;
+    int chunk_capacity;
+} R3DBatchCache;
 
 typedef enum {
     R3D_SHADER_DEFAULT = 0,
@@ -284,14 +332,16 @@ typedef struct {
     R3DUniformLocs loc;
     int uniform_count;
     R3DShaderUniform uniforms[R3D_MAX_SHADER_UNIFORMS];
+    unsigned long long frame_serial;
 } R3DShader;
 
 typedef struct {
     int model_index;
     int texture_id; /* -1 none, else 1-based runtime texture override */
     int force_triplanar;
-    int instance_offset; /* float offset into Renderer3D.frame_instances */
+    int instance_offset; /* float offset into frame instances or static cache */
     int instance_count;
+    int batch_cache; /* 0 = frame_instances, else 1-based static batch cache id */
     /* Per-draw shader state, captured when the draw is queued. The GPU path
      * flushes the whole queue at renderer3d-end, so it must restore each
      * command's mode rather than reading whatever the last set-shader call
@@ -310,6 +360,10 @@ struct Renderer3D {
     bool shadows_enabled;
     float shadow_range;
     int shadow_map_size;
+    Mat4 shadow_light_vp;
+    float shadow_frustum_planes[6][4];
+    bool shadow_setup_dirty;
+    bool shadow_setup_active;
     float cam_eye[3];
     float cam_target[3];
     int width, height;
@@ -318,6 +372,7 @@ struct Renderer3D {
     int viewport_x, viewport_y, viewport_w, viewport_h;
     Mat4 view;
     Mat4 proj;
+    float frustum_planes[6][4];
     float near_z, far_z;
     float fov_rad;
     float light_dir[3];
@@ -361,21 +416,51 @@ struct Renderer3D {
     /* GPU backend state (see renderer_3d_gpu.c) */
     bool gpu_available;
     bool gpu_active;
-    unsigned int gpu_fbo;
-    unsigned int gpu_color_tex;
-    unsigned int gpu_depth_rb;
-    int gpu_width, gpu_height;
+    R3DFboEntry gpu_fbos[R3D_MAX_FBO_CACHE];
+    int gpu_fbo_count;
+    int gpu_fbo_active;
+    unsigned long long gpu_fbo_serial;
+    bool gpu_occlusion_supported;
+    bool occlusion_culling;
+    float occlusion_chunk_size;
+    int occlusion_query_cap;
+    bool occlusion_frame_active;
+    int occlusion_queries_issued;
+    R3DOcclusionCandidate *occlusion_candidates;
+    int occlusion_candidate_count;
+    int occlusion_candidate_capacity;
     unsigned int gpu_program;
     unsigned int gpu_joint_tex;
     int gpu_joint_capacity;
-    float *gpu_instance_data;
-    int gpu_instance_cap;
+    float *gpu_skin_scratch;
+    int gpu_skin_scratch_capacity;
+    unsigned int gpu_frame_instance_vbo;
+    int gpu_frame_instance_capacity; /* floats */
+    unsigned int gpu_shadow_instance_vbo;
+    int gpu_shadow_instance_capacity; /* floats */
+    R3DBatchCache *batch_caches;
+    int batch_cache_count;
+    int batch_cache_capacity;
     /* BEAL-supplied built-in GLSL sources: [slot][0=vertex,1=fragment].
      * Slots: 0 main/standard, 1 sky, 2 shadow. */
     char *builtin_shader_sources[3][2];
     R3DDrawCommand *draw_commands;
     int draw_command_count;
     int draw_command_cap;
+    R3DDrawCommand *flush_commands;
+    int flush_command_capacity;
+    float *flush_instances;
+    int flush_instance_capacity;
+    R3DDrawCommand *shadow_commands;
+    int shadow_command_count;
+    int shadow_command_cap;
+    float *shadow_instances;
+    int shadow_instance_count;
+    int shadow_instance_cap;
+    R3DDrawCommand *shadow_flush_commands;
+    int shadow_flush_command_capacity;
+    float *shadow_flush_instances;
+    int shadow_flush_instance_capacity;
     float *frame_instances;
     int frame_instance_count;
     int frame_instance_cap;
@@ -408,16 +493,22 @@ unsigned int r3d_gpu_create_texture(const uint8_t *pixels, int w, int h);
 void r3d_gpu_delete_texture(unsigned int texture);
 void r3d_gpu_begin(Renderer3D *r);
 void r3d_gpu_end(Renderer3D *r);
+bool r3d_gpu_upload_instances(Renderer3D *r, unsigned int *vbo, int *capacity,
+                              const float *data, int float_count);
+void r3d_gpu_delete_buffer(unsigned int buffer);
 void r3d_gpu_draw_model(Renderer3D *r, const R3DModel *model, const Mat4 *model_m,
                         const float tint[4]);
 void r3d_gpu_draw_model_instanced(Renderer3D *r, const R3DModel *model,
-                                  const float *instance_data, int count,
-                                  unsigned int gl_texture_override,
+                                  unsigned int instance_vbo, int instance_offset,
+                                  int count, unsigned int gl_texture_override,
                                   int force_triplanar);
 bool r3d_gpu_shadow_begin(Renderer3D *r, const Mat4 *light_vp, int size);
 void r3d_gpu_shadow_draw_model(Renderer3D *r, const R3DModel *model,
-                               const float *instance_data, int count);
+                               unsigned int instance_vbo, int instance_offset,
+                               int count);
 void r3d_gpu_shadow_end(Renderer3D *r);
+void r3d_gpu_issue_occlusion_queries(Renderer3D *r);
+void r3d_gpu_delete_query(unsigned int query);
 
 /* Animation / skin pose evaluation (renderer_3d.c). */
 void r3d_model_evaluate_pose(R3DModel *model, float time);

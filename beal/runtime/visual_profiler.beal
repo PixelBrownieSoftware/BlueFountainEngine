@@ -1,0 +1,556 @@
+; BEAL-owned visual performance profiler.
+;
+; Enable interactively with the visual-profiler action (F6 by default), with
+; BFE_VISUAL_PROFILER=1/true/on, or with (visual-profiler-set-enabled #t).
+; The engine config rendering/debug-overlay flag can also start it enabled.
+; The overlay shows rolling frame/stage timings so the largest current cost is
+; visible without reading an external log.
+
+(define visual-profiler-window-frames 30)
+(define-persistent visual-profiler-enabled #f)
+(define-persistent visual-profiler-initialized #f)
+
+; Current frame accumulators (microseconds unless noted).
+(define vp-frame-start-us 0)
+(define vp-frame-gc-us 0)
+(define vp-frame-input-us 0)
+(define vp-frame-wait-us 0)
+(define vp-frame-update-us 0)
+(define vp-frame-update-alloc 0)
+(define vp-frame-render-total-us 0)
+(define vp-frame-render-alloc 0)
+(define vp-frame-render-begin-us 0)
+(define vp-frame-render-project-us 0)
+(define vp-frame-render-engine-us 0)
+(define vp-frame-render-modules-us 0)
+(define vp-frame-render-overlay-us 0)
+(define vp-frame-render-present-us 0)
+(define vp-frame-render-mark-us 0)
+
+; Rolling window accumulators.
+(define vp-win-frames 0)
+(define vp-win-frame-us 0)
+(define vp-win-frame-max-us 0)
+(define vp-win-work-us 0)
+(define vp-win-ge16 0)
+(define vp-win-ge50 0)
+(define vp-win-gc-us 0)
+(define vp-win-gc-max-us 0)
+(define vp-win-input-us 0)
+(define vp-win-update-us 0)
+(define vp-win-update-max-us 0)
+(define vp-win-render-us 0)
+(define vp-win-render-max-us 0)
+(define vp-win-render-project-us 0)
+(define vp-win-render-engine-us 0)
+(define vp-win-render-modules-us 0)
+(define vp-win-render-overlay-us 0)
+(define vp-win-render-present-us 0)
+(define vp-win-update-alloc 0)
+(define vp-win-render-alloc 0)
+
+; Last completed window (shown by the overlay).
+(define vp-show-frames 0)
+(define vp-show-frame-avg-us 0)
+(define vp-show-frame-max-us 0)
+(define vp-show-work-avg-us 0)
+(define vp-show-idle-avg-us 0)
+(define vp-show-ge16 0)
+(define vp-show-ge50 0)
+(define vp-show-gc-avg-us 0)
+(define vp-show-gc-max-us 0)
+(define vp-show-gc-count 0)
+(define vp-show-input-avg-us 0)
+(define vp-show-update-avg-us 0)
+(define vp-show-update-max-us 0)
+(define vp-show-render-avg-us 0)
+(define vp-show-render-max-us 0)
+(define vp-show-rp-avg-us 0)
+(define vp-show-re-avg-us 0)
+(define vp-show-rm-avg-us 0)
+(define vp-show-ro-avg-us 0)
+(define vp-show-rpr-avg-us 0)
+(define vp-show-update-alloc-avg 0)
+(define vp-show-render-alloc-avg 0)
+(define vp-show-heap-live 0)
+(define vp-show-heap-used 0)
+(define vp-show-top-name "none")
+(define vp-show-top-us 0)
+(define vp-last-gc-count 0)
+
+(define vp-color-update (list 96 176 255))
+(define vp-color-render-beal (list 100 218 145))
+(define vp-color-render-ui (list 74 196 178))
+(define vp-color-render-modules (list 178 142 255))
+(define vp-color-render-present (list 255 174 78))
+(define vp-color-overlay (list 154 160 176))
+(define vp-color-input (list 94 202 227))
+(define vp-color-gc (list 255 105 105))
+(define vp-color-text (list 235 240 248))
+(define vp-color-error (list 255 120 120))
+(define vp-color-top-error (list 255 112 112))
+(define vp-color-top-warn (list 255 206 96))
+(define vp-color-top-ok (list 146 230 170))
+
+(define (vp-max2 a b) (if (> a b) a b))
+(define (vp-min2 a b) (if (< a b) a b))
+
+(define (vp-pad3 n)
+  (cond
+    ((< n 10) (string-append "00" (write-to-string n)))
+    ((< n 100) (string-append "0" (write-to-string n)))
+    (else (write-to-string n))))
+
+(define (vp-fmt-ms us)
+  (let* ((clamped (if (< us 0) 0 us))
+         (total (floor (+ clamped 0.5)))
+         (whole (floor (/ total 1000)))
+         (frac (- total (* whole 1000))))
+    (string-append (write-to-string whole) "." (vp-pad3 frac))))
+
+(define (vp-fmt1 value)
+  (let* ((rounded (floor (+ (* value 10) 0.5)))
+         (whole (floor (/ rounded 10)))
+         (frac (- rounded (* whole 10))))
+    (string-append (write-to-string whole) "." (write-to-string frac))))
+
+(define (vp-config-entry entries key)
+  (cond
+    ((not (pair? entries)) nil)
+    ((and (pair? (car entries)) (equal? (car (car entries)) key))
+     (car entries))
+    (else (vp-config-entry (cdr entries) key))))
+
+(define (vp-config-value entries key fallback)
+  (let ((entry (vp-config-entry entries key)))
+    (if (and entry (pair? (cdr entry)))
+        (nth 1 entry)
+        fallback)))
+
+(define (vp-config-enabled)
+  (let ((result (try-eval '(read-data-file "examples/config/engine.beal"))))
+    (if (nth 0 result)
+        (let* ((config (nth 1 result))
+               (rendering (vp-config-entry config 'rendering))
+               (flag (vp-config-value rendering 'debug-overlay #f)))
+          (if flag #t #f))
+        #f)))
+
+(define (vp-env-disabled? value)
+  (or (equal? value "0") (equal? value "false") (equal? value "False")
+      (equal? value "FALSE") (equal? value "off") (equal? value "OFF")
+      (equal? value "no") (equal? value "NO")))
+
+(define (visual-profiler-reset-window)
+  (set! vp-win-frames 0)
+  (set! vp-win-frame-us 0)
+  (set! vp-win-frame-max-us 0)
+  (set! vp-win-work-us 0)
+  (set! vp-win-ge16 0)
+  (set! vp-win-ge50 0)
+  (set! vp-win-gc-us 0)
+  (set! vp-win-gc-max-us 0)
+  (set! vp-win-input-us 0)
+  (set! vp-win-update-us 0)
+  (set! vp-win-update-max-us 0)
+  (set! vp-win-render-us 0)
+  (set! vp-win-render-max-us 0)
+  (set! vp-win-render-project-us 0)
+  (set! vp-win-render-engine-us 0)
+  (set! vp-win-render-modules-us 0)
+  (set! vp-win-render-overlay-us 0)
+  (set! vp-win-render-present-us 0)
+  (set! vp-win-update-alloc 0)
+  (set! vp-win-render-alloc 0)
+  #t)
+
+(define (visual-profiler-reset-frame)
+  (set! vp-frame-gc-us 0)
+  (set! vp-frame-input-us 0)
+  (set! vp-frame-wait-us 0)
+  (set! vp-frame-update-us 0)
+  (set! vp-frame-update-alloc 0)
+  (set! vp-frame-render-total-us 0)
+  (set! vp-frame-render-alloc 0)
+  (set! vp-frame-render-begin-us 0)
+  (set! vp-frame-render-project-us 0)
+  (set! vp-frame-render-engine-us 0)
+  (set! vp-frame-render-modules-us 0)
+  (set! vp-frame-render-overlay-us 0)
+  (set! vp-frame-render-present-us 0)
+  #t)
+
+(define (visual-profiler-reset)
+  (set! vp-frame-start-us 0)
+  (set! vp-frame-render-mark-us 0)
+  (visual-profiler-reset-frame)
+  (visual-profiler-reset-window)
+  (set! vp-show-frames 0)
+  (set! vp-show-frame-avg-us 0)
+  (set! vp-show-frame-max-us 0)
+  (set! vp-show-work-avg-us 0)
+  (set! vp-show-idle-avg-us 0)
+  (set! vp-show-ge16 0)
+  (set! vp-show-ge50 0)
+  (set! vp-show-gc-avg-us 0)
+  (set! vp-show-gc-max-us 0)
+  (set! vp-show-gc-count 0)
+  (set! vp-show-input-avg-us 0)
+  (set! vp-show-update-avg-us 0)
+  (set! vp-show-update-max-us 0)
+  (set! vp-show-render-avg-us 0)
+  (set! vp-show-render-max-us 0)
+  (set! vp-show-rp-avg-us 0)
+  (set! vp-show-re-avg-us 0)
+  (set! vp-show-rm-avg-us 0)
+  (set! vp-show-ro-avg-us 0)
+  (set! vp-show-rpr-avg-us 0)
+  (set! vp-show-update-alloc-avg 0)
+  (set! vp-show-render-alloc-avg 0)
+  (set! vp-show-heap-live 0)
+  (set! vp-show-heap-used 0)
+  (set! vp-show-top-name "none")
+  (set! vp-show-top-us 0)
+  (set! vp-last-gc-count 0)
+  #t)
+
+(define (visual-profiler-enabled?)
+  visual-profiler-enabled)
+
+(define (visual-profiler-set-enabled enabled)
+  (set! visual-profiler-enabled (if enabled #t #f))
+  (if visual-profiler-enabled
+      (begin
+        (visual-profiler-reset)
+        (set! vp-last-gc-count (host-runtime-gc-count)))
+      #t)
+  visual-profiler-enabled)
+
+(define (visual-profiler-toggle)
+  (visual-profiler-set-enabled (not visual-profiler-enabled)))
+
+(define (visual-profiler-init)
+  (if visual-profiler-initialized
+      (begin
+        ; Live reload keeps the enabled flag but starts a fresh baseline.
+        (set! vp-last-gc-count (host-runtime-gc-count))
+        #t)
+      (begin
+        (set! visual-profiler-initialized #t)
+        (let ((env (getenv "BFE_VISUAL_PROFILER")))
+          (if (and (string? env) (> (string-byte-length env) 0))
+              (visual-profiler-set-enabled (not (vp-env-disabled? env)))
+              (visual-profiler-set-enabled (vp-config-enabled))))
+        (set! vp-last-gc-count (host-runtime-gc-count))
+        #t)))
+
+; ---------------------------------------------------------------- frame hooks
+
+(define (visual-profiler-begin-frame frame-start-us)
+  (if visual-profiler-enabled
+      (begin
+        (set! vp-frame-start-us frame-start-us)
+        (set! vp-frame-render-mark-us frame-start-us)
+        (visual-profiler-reset-frame)
+        #t)
+      #f))
+
+(define (visual-profiler-record-gc elapsed-us)
+  (if visual-profiler-enabled
+      (if (> elapsed-us 0)
+          (set! vp-frame-gc-us (+ vp-frame-gc-us elapsed-us))
+          #t)
+      #f))
+
+(define (visual-profiler-record-input elapsed-us)
+  (if visual-profiler-enabled
+      (if (> elapsed-us 0)
+          (set! vp-frame-input-us (+ vp-frame-input-us elapsed-us))
+          #t)
+      #f))
+
+(define (visual-profiler-record-wait elapsed-us)
+  (if visual-profiler-enabled
+      (if (> elapsed-us 0)
+          (set! vp-frame-wait-us (+ vp-frame-wait-us elapsed-us))
+          #t)
+      #f))
+
+(define (visual-profiler-record-update start)
+  (if visual-profiler-enabled
+      (let* ((now (host-now-us))
+             (raw-elapsed (- now (nth 0 start)))
+             (elapsed (if (< raw-elapsed 0) 0 raw-elapsed))
+             (raw-alloc (- (host-runtime-heap-allocated) (nth 1 start)))
+             (alloc (if (< raw-alloc 0) 0 raw-alloc)))
+        (set! vp-frame-update-us (+ vp-frame-update-us elapsed))
+        (set! vp-frame-update-alloc (+ vp-frame-update-alloc alloc))
+        #t)
+      #f))
+
+(define (visual-profiler-render-mark stage)
+  (if visual-profiler-enabled
+      (let* ((now (host-now-us))
+             (raw-elapsed (- now vp-frame-render-mark-us))
+             (elapsed (if (< raw-elapsed 0) 0 raw-elapsed)))
+        (cond
+          ((= stage 0) #t)
+          ((= stage 1) (set! vp-frame-render-begin-us (+ vp-frame-render-begin-us elapsed)))
+          ((= stage 2) (set! vp-frame-render-project-us (+ vp-frame-render-project-us elapsed)))
+          ((= stage 3) (set! vp-frame-render-engine-us (+ vp-frame-render-engine-us elapsed)))
+          ((= stage 4) (set! vp-frame-render-modules-us (+ vp-frame-render-modules-us elapsed)))
+          ((= stage 5) (set! vp-frame-render-overlay-us (+ vp-frame-render-overlay-us elapsed)))
+          ((= stage 6) (set! vp-frame-render-present-us (+ vp-frame-render-present-us elapsed)))
+          (else #t))
+        (set! vp-frame-render-mark-us now)
+        #t)
+      #f))
+
+(define (visual-profiler-record-render-finish elapsed-us allocated)
+  (if visual-profiler-enabled
+      (begin
+        (set! vp-frame-render-total-us
+              (if (< elapsed-us 0) 0 elapsed-us))
+        (set! vp-frame-render-alloc
+              (if (< allocated 0) 0 allocated))
+        #t)
+      #f))
+
+(define (visual-profiler-snapshot)
+  (if (<= vp-win-frames 0)
+      #t
+      (let* ((n vp-win-frames)
+             (inv (/ 1.0 n))
+             (frame-avg (* vp-win-frame-us inv))
+             (work-avg (* vp-win-work-us inv))
+             (gc-avg (* vp-win-gc-us inv))
+             (input-avg (* vp-win-input-us inv))
+             (update-avg (* vp-win-update-us inv))
+             (rp-avg (* vp-win-render-project-us inv))
+             (re-avg (* vp-win-render-engine-us inv))
+             (rm-avg (* vp-win-render-modules-us inv))
+             (ro-avg (* vp-win-render-overlay-us inv))
+             (rpr-avg (* vp-win-render-present-us inv))
+             (top-max
+               (vp-max2 update-avg
+                 (vp-max2 rp-avg
+                   (vp-max2 re-avg
+                     (vp-max2 rm-avg
+                       (vp-max2 rpr-avg
+                         (vp-max2 ro-avg
+                           (vp-max2 input-avg gc-avg))))))))
+             (top-name
+               (cond
+                 ((<= top-max 0) "none")
+                 ((= update-avg top-max) "Update")
+                 ((= rp-avg top-max) "Render BEAL")
+                 ((= re-avg top-max) "Render UI")
+                 ((= rm-avg top-max) "Render modules")
+                 ((= rpr-avg top-max) "Render present")
+                 ((= ro-avg top-max) "Profiler overlay")
+                 ((= input-avg top-max) "Input / poll")
+                 (else "GC")))
+             (gc-now (host-runtime-gc-count))
+             (gc-delta (- gc-now vp-last-gc-count))
+             (gc-delta (if (< gc-delta 0) 0 gc-delta)))
+        (set! vp-show-frames n)
+        (set! vp-show-frame-avg-us frame-avg)
+        (set! vp-show-frame-max-us vp-win-frame-max-us)
+        (set! vp-show-work-avg-us work-avg)
+        (set! vp-show-idle-avg-us (vp-max2 0 (- frame-avg work-avg)))
+        (set! vp-show-ge16 vp-win-ge16)
+        (set! vp-show-ge50 vp-win-ge50)
+        (set! vp-show-gc-avg-us gc-avg)
+        (set! vp-show-gc-max-us vp-win-gc-max-us)
+        (set! vp-show-gc-count gc-delta)
+        (set! vp-show-input-avg-us input-avg)
+        (set! vp-show-update-avg-us update-avg)
+        (set! vp-show-update-max-us vp-win-update-max-us)
+        (set! vp-show-render-avg-us (* vp-win-render-us inv))
+        (set! vp-show-render-max-us vp-win-render-max-us)
+        (set! vp-show-rp-avg-us rp-avg)
+        (set! vp-show-re-avg-us re-avg)
+        (set! vp-show-rm-avg-us rm-avg)
+        (set! vp-show-ro-avg-us ro-avg)
+        (set! vp-show-rpr-avg-us rpr-avg)
+        (set! vp-show-update-alloc-avg (* vp-win-update-alloc inv))
+        (set! vp-show-render-alloc-avg (* vp-win-render-alloc inv))
+        (set! vp-show-heap-live (host-runtime-heap-live))
+        (set! vp-show-heap-used (host-runtime-heap-used))
+        (set! vp-show-top-name top-name)
+        (set! vp-show-top-us top-max)
+        (set! vp-last-gc-count gc-now)
+        (visual-profiler-reset-window)
+        #t)))
+
+(define (visual-profiler-finish-frame now-us)
+  (if visual-profiler-enabled
+      (let* ((raw-frame (- now-us vp-frame-start-us))
+             (frame-us (if (< raw-frame 0) 0 raw-frame))
+             (input-busy (- vp-frame-input-us vp-frame-wait-us))
+             (input-busy (if (< input-busy 0) 0 input-busy))
+             (work-us (+ input-busy vp-frame-gc-us
+                         vp-frame-update-us vp-frame-render-total-us)))
+        (set! vp-win-frames (+ vp-win-frames 1))
+        (set! vp-win-frame-us (+ vp-win-frame-us frame-us))
+        (if (> frame-us vp-win-frame-max-us)
+            (set! vp-win-frame-max-us frame-us) #t)
+        (if (>= frame-us 16700)
+            (set! vp-win-ge16 (+ vp-win-ge16 1)) #t)
+        (if (>= frame-us 50000)
+            (set! vp-win-ge50 (+ vp-win-ge50 1)) #t)
+        (set! vp-win-work-us (+ vp-win-work-us work-us))
+        (set! vp-win-gc-us (+ vp-win-gc-us vp-frame-gc-us))
+        (if (> vp-frame-gc-us vp-win-gc-max-us)
+            (set! vp-win-gc-max-us vp-frame-gc-us) #t)
+        (set! vp-win-input-us (+ vp-win-input-us input-busy))
+        (set! vp-win-update-us (+ vp-win-update-us vp-frame-update-us))
+        (if (> vp-frame-update-us vp-win-update-max-us)
+            (set! vp-win-update-max-us vp-frame-update-us) #t)
+        (set! vp-win-render-us (+ vp-win-render-us vp-frame-render-total-us))
+        (if (> vp-frame-render-total-us vp-win-render-max-us)
+            (set! vp-win-render-max-us vp-frame-render-total-us) #t)
+        (set! vp-win-render-project-us
+              (+ vp-win-render-project-us vp-frame-render-project-us))
+        (set! vp-win-render-engine-us
+              (+ vp-win-render-engine-us vp-frame-render-engine-us))
+        (set! vp-win-render-modules-us
+              (+ vp-win-render-modules-us vp-frame-render-modules-us))
+        (set! vp-win-render-overlay-us
+              (+ vp-win-render-overlay-us vp-frame-render-overlay-us))
+        (set! vp-win-render-present-us
+              (+ vp-win-render-present-us
+                 vp-frame-render-begin-us
+                 vp-frame-render-present-us))
+        (set! vp-win-update-alloc
+              (+ vp-win-update-alloc vp-frame-update-alloc))
+        (set! vp-win-render-alloc
+              (+ vp-win-render-alloc vp-frame-render-alloc))
+        (if (>= vp-win-frames visual-profiler-window-frames)
+            (visual-profiler-snapshot)
+            #t)
+        #t)
+      #f))
+
+; ------------------------------------------------------------------ overlay UI
+
+(define (vp-ms-text us)
+  (string-append (vp-fmt-ms us) "ms"))
+
+(define (vp-fps-text frame-avg-us)
+  (if (> frame-avg-us 0)
+      (vp-fmt1 (/ 1000000.0 frame-avg-us))
+      "0.0"))
+
+(define (vp-mb-text bytes)
+  (string-append (vp-fmt1 (/ bytes 1048576.0)) "MB"))
+
+(define (vp-draw-text text x y red green blue)
+  (renderer-draw-text text x y red green blue 255 1))
+
+(define (vp-draw-bar label value max-us x y bar-w color)
+  (let* ((ratio (if (> max-us 0) (/ value max-us) 0))
+         (ratio (if (< ratio 0) 0 (if (> ratio 1) 1 ratio)))
+         (fill (floor (* bar-w ratio)))
+         (red (nth 0 color))
+         (green (nth 1 color))
+         (blue (nth 2 color)))
+    (vp-draw-text label x y 215 225 240)
+    (renderer-draw-rect (+ x 150) (+ y 5) bar-w 12 30 38 52 255 1)
+    (if (> fill 0)
+        (renderer-draw-rect (+ x 150) (+ y 5) fill 12 red green blue 255 1)
+        #t)
+    (vp-draw-text (vp-ms-text value) (+ x 150 bar-w 12) y 235 240 250)
+    #t))
+
+(define (visual-profiler-render)
+  (if (and visual-profiler-enabled (renderer-available?))
+      (let* ((size (renderer-size))
+             (screen-w (car size))
+             (screen-h (nth 1 size))
+             (panel-w (vp-max2 320 (vp-min2 760 (- screen-w 40))))
+             (panel-h 384)
+             (x 20)
+             (y (if (> screen-h 620) 170 20))
+             (bar-w (vp-max2 100 (- panel-w 340)))
+             (bar-x (+ x 14))
+             (bar-y (+ y 148))
+             (pushed (renderer-push-default-font))
+             (work-us vp-show-work-avg-us)
+             (top-pct (if (> work-us 0)
+                          (floor (+ (/ (* vp-show-top-us 100.0) work-us) 0.5))
+                          0))
+             (top-red (>= vp-show-top-us 16667))
+             (top-yellow (>= vp-show-top-us 8000))
+             (frame-color (if (>= vp-show-frame-avg-us 16700)
+                              vp-color-error vp-color-text))
+             (top-color (if top-red vp-color-top-error
+                            (if top-yellow vp-color-top-warn
+                                vp-color-top-ok)))
+             (bar-scale (if (> vp-show-top-us 16700) vp-show-top-us 16700)))
+        (renderer-draw-rect x y panel-w panel-h 9 12 18 238 1)
+        (renderer-draw-rect x y panel-w 3 82 142 236 255 1)
+        (vp-draw-text "VISUAL PROFILER  -  F6 to hide" (+ x 14) (+ y 10)
+          255 214 96)
+        (if (<= vp-show-frames 0)
+            (begin
+              (vp-draw-text "Collecting profile samples..." (+ x 14) (+ y 48)
+                215 225 240)
+              (if pushed (renderer-pop-font) #t)
+              #t)
+            (begin
+              (vp-draw-text
+                (string-append
+                  "FPS " (vp-fps-text vp-show-frame-avg-us)
+                  "  frame " (vp-ms-text vp-show-frame-avg-us)
+                  "  max " (vp-ms-text vp-show-frame-max-us)
+                  "  slow >=16.7:" (write-to-string vp-show-ge16)
+                  "  >=50:" (write-to-string vp-show-ge50))
+                (+ x 14) (+ y 38)
+                (nth 0 frame-color) (nth 1 frame-color) (nth 2 frame-color))
+              (vp-draw-text
+                (string-append
+                  "Work " (vp-ms-text vp-show-work-avg-us)
+                  "  Idle " (vp-ms-text vp-show-idle-avg-us)
+                  "  GC " (vp-ms-text vp-show-gc-avg-us)
+                  "  max " (vp-ms-text vp-show-gc-max-us)
+                  "  collections " (write-to-string vp-show-gc-count))
+                (+ x 14) (+ y 64) 235 240 248)
+              (vp-draw-text
+                (string-append
+                  "Heap live " (vp-mb-text vp-show-heap-live)
+                  "  used " (vp-mb-text vp-show-heap-used)
+                  "  alloc/frame update "
+                  (write-to-string (floor (+ vp-show-update-alloc-avg 0.5)))
+                  "  render "
+                  (write-to-string (floor (+ vp-show-render-alloc-avg 0.5))))
+                (+ x 14) (+ y 90) 235 240 248)
+              (vp-draw-text
+                (string-append
+                  "TOP LOAD: " vp-show-top-name
+                  " " (vp-ms-text vp-show-top-us)
+                  " (" (write-to-string top-pct) "% of work)")
+                (+ x 14) (+ y 116)
+                (nth 0 top-color) (nth 1 top-color) (nth 2 top-color))
+              (vp-draw-bar "Update" vp-show-update-avg-us bar-scale
+                bar-x bar-y bar-w vp-color-update)
+              (vp-draw-bar "Render BEAL" vp-show-rp-avg-us bar-scale
+                bar-x (+ bar-y 24) bar-w vp-color-render-beal)
+              (vp-draw-bar "Render UI" vp-show-re-avg-us bar-scale
+                bar-x (+ bar-y 48) bar-w vp-color-render-ui)
+              (vp-draw-bar "Render modules" vp-show-rm-avg-us bar-scale
+                bar-x (+ bar-y 72) bar-w vp-color-render-modules)
+              (vp-draw-bar "Render present" vp-show-rpr-avg-us bar-scale
+                bar-x (+ bar-y 96) bar-w vp-color-render-present)
+              (vp-draw-bar "Profiler overlay" vp-show-ro-avg-us bar-scale
+                bar-x (+ bar-y 120) bar-w vp-color-overlay)
+              (vp-draw-bar "Input / poll" vp-show-input-avg-us bar-scale
+                bar-x (+ bar-y 144) bar-w vp-color-input)
+              (vp-draw-bar "GC" vp-show-gc-avg-us bar-scale
+                bar-x (+ bar-y 168) bar-w vp-color-gc)
+              (renderer-draw-text
+                "Work = update + render + input + GC.  Idle = wait + pacing."
+                (+ x 14) (+ y 352) 160 174 196 255 0.8)
+              (if pushed (renderer-pop-font) #t)
+              #t)))
+      #f))
