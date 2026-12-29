@@ -463,6 +463,9 @@ int main(void) {
         renderer_3d_set_occlusion_chunk_size(r3d, 32.0f);
         renderer_3d_set_occlusion_query_cap(r3d, -4);
         renderer_3d_set_occlusion_query_cap(r3d, 256);
+        assert(renderer_3d_get_visibility_stat(NULL, 0) == 0);
+        assert(renderer_3d_get_visibility_stat(r3d, 0) == 0);
+        assert(renderer_3d_get_visibility_stat(r3d, 999) == 0);
         int cache = renderer_3d_batch_cache_create(r3d);
         assert(cache > 0);
         float offset[3] = { 1.0f, 2.0f, 3.0f };
@@ -481,6 +484,8 @@ int main(void) {
         assert(renderer_3d_batch_cache_draw(r3d, cache, 0, false));
         renderer_3d_set_draw_distance(r3d, 0.0f);
         renderer_3d_end(r3d);
+        for (int stat = 0; stat < R3D_VISIBILITY_STAT_COUNT; stat++)
+            assert(renderer_3d_get_visibility_stat(r3d, stat) == 0);
         assert(!renderer_3d_batch_cache_draw(r3d, cache, 0, false));
         assert(renderer_3d_batch_cache_free(r3d, cache));
         assert(!renderer_3d_batch_cache_free(r3d, cache));

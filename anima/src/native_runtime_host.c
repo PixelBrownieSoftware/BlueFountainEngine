@@ -135,6 +135,7 @@ enum {
     NH_OP_R3D_STAGE_RESET = 160, NH_OP_R3D_STAGE_APPEND16 = 161,
     NH_OP_R3D_CREATE_MESH = 162, NH_OP_R3D_DRAW_MODEL_BATCH = 163,
     NH_OP_R3D_DRAW_MODEL_BATCH_OFFSET = 164,
+    NH_OP_R3D_VISIBILITY_STAT = 165,
     NH_OP_R3D_DRAW_MODEL_TEXTURED_BATCH = 167,
     NH_OP_R3D_SET_SHADER_UNIFORM = 169, NH_OP_R3D_LOAD_MODEL = 170,
     NH_OP_R3D_FREE_MODEL = 171, NH_OP_R3D_SET_VIEWPORT = 172,
@@ -178,7 +179,14 @@ enum {
     NH_OP_EXPORT_WINDOWED_SELF = 248,
     NH_OP_NOW_US = 203, NH_OP_STDERR = 204, NH_OP_STDOUT = 205,
     NH_OP_MOUSE_DELTA_X = 257, NH_OP_MOUSE_DELTA_Y = 258,
-    NH_OP_MOUSE_CLEAR_DELTA = 259, NH_OP_MOUSE_CAPTURE = 260
+    NH_OP_MOUSE_CLEAR_DELTA = 259, NH_OP_MOUSE_CAPTURE = 260,
+    NH_OP_R3D_BATCH_CACHE_DRAW_OFFSET = 261,
+    NH_OP_DRAW_TRIANGLE = 262,
+    NH_OP_R3D_DRAW_PLAN_CREATE = 263,
+    NH_OP_R3D_DRAW_PLAN_DRAW = 264,
+    NH_OP_R3D_DRAW_PLAN_FREE = 265,
+    NH_OP_R3D_SET_MODEL_ANIMATION_NAME = 266,
+    NH_OP_R3D_BATCH_CACHE_OPAQUE = 267
 };
 
 #define NH_OP_EXIT_OK 100
@@ -594,6 +602,23 @@ static uint64_t nh_dispatch(uint64_t op, const uint64_t *args, uint64_t argc) {
                 (float)nh_arg_double(args, argc, 8),
                 (uint8_t)nh_arg_int(args, argc, 4), (uint8_t)nh_arg_int(args, argc, 5),
                 (uint8_t)nh_arg_int(args, argc, 6), (uint8_t)nh_arg_int(args, argc, 7))) ? 1 : 0;
+        case NH_OP_DRAW_TRIANGLE: {
+            if (!h->renderer) return 0;
+            Renderer2DVertex v[3];
+            int idx[3] = {0, 1, 2};
+            uint8_t r = (uint8_t)nh_arg_int(args, argc, 6);
+            uint8_t g = (uint8_t)nh_arg_int(args, argc, 7);
+            uint8_t b = (uint8_t)nh_arg_int(args, argc, 8);
+            uint8_t a = (uint8_t)nh_arg_int(args, argc, 9);
+            for (int i = 0; i < 3; i++) {
+                v[i].x = (float)nh_arg_double(args, argc, i * 2);
+                v[i].y = (float)nh_arg_double(args, argc, i * 2 + 1);
+                v[i].u = 0.0f; v[i].v = 0.0f;
+                v[i].r = r; v[i].g = g; v[i].b = b; v[i].a = a;
+            }
+            return renderer_2d_draw_triangles(h->renderer,
+                RENDERER2D_TEXTURE_INVALID, v, 3, idx, 3) ? 1 : 0;
+        }
         case NH_OP_DRAW_TEXT: {
             if (!h->renderer) return 0;
             Renderer2DTexture font = renderer_2d_font_texture(h->renderer);
@@ -1214,11 +1239,61 @@ static uint64_t nh_dispatch(uint64_t op, const uint64_t *args, uint64_t argc) {
                 nh_arg_int(args, argc, 0), nh_arg_int(args, argc, 1),
                 nh_arg_bool(args, argc, 2)) ? 1 : 0;
         }
+        case NH_OP_R3D_BATCH_CACHE_DRAW_OFFSET: {
+            Renderer3D *r = nh_r3d(h);
+            if (!r) return 0;
+            float offset[3] = {(float)nh_arg_double(args, argc, 3),
+                               (float)nh_arg_double(args, argc, 4),
+                               (float)nh_arg_double(args, argc, 5)};
+            return renderer_3d_batch_cache_draw_offset(r,
+                nh_arg_int(args, argc, 0), nh_arg_int(args, argc, 1),
+                nh_arg_bool(args, argc, 2), offset) ? 1 : 0;
+        }
         case NH_OP_R3D_BATCH_CACHE_FREE: {
             Renderer3D *r = nh_r3d(h);
             if (!r) return 0;
             return renderer_3d_batch_cache_free(r,
                 nh_arg_int(args, argc, 0)) ? 1 : 0;
+        }
+        case NH_OP_R3D_DRAW_PLAN_CREATE: {
+            Renderer3D *r = nh_r3d(h);
+            if (!r || h->stage_count == 0 || (h->stage_count % 3) != 0) {
+                if (r) h->stage_count = 0;
+                return 0;
+            }
+            int entry_count = (int)(h->stage_count / 3);
+            int *entries = malloc((size_t)entry_count * 3 * sizeof(int));
+            if (!entries) {
+                h->stage_count = 0;
+                return 0;
+            }
+            for (int i = 0; i < entry_count * 3; i++)
+                entries[i] = (int)h->stage[i];
+            int plan_id = renderer_3d_draw_plan_create(r, entries, entry_count);
+            free(entries);
+            h->stage_count = 0;
+            return plan_id > 0 ? (uint64_t)plan_id : 0;
+        }
+        case NH_OP_R3D_DRAW_PLAN_DRAW: {
+            Renderer3D *r = nh_r3d(h);
+            if (!r) return 0;
+            float offset[3] = {(float)nh_arg_double(args, argc, 1),
+                               (float)nh_arg_double(args, argc, 2),
+                               (float)nh_arg_double(args, argc, 3)};
+            return renderer_3d_draw_plan_draw(r,
+                nh_arg_int(args, argc, 0), offset) ? 1 : 0;
+        }
+        case NH_OP_R3D_DRAW_PLAN_FREE: {
+            Renderer3D *r = nh_r3d(h);
+            if (!r) return 0;
+            return renderer_3d_draw_plan_free(r,
+                nh_arg_int(args, argc, 0)) ? 1 : 0;
+        }
+        case NH_OP_R3D_BATCH_CACHE_OPAQUE: {
+            Renderer3D *r = nh_r3d(h);
+            if (!r) return 0;
+            return renderer_3d_batch_cache_opaque(r,
+                nh_arg_int(args, argc, 0), nh_arg_int(args, argc, 1)) ? 1 : 0;
         }
         case NH_OP_R3D_SET_SHADER_UNIFORM: {
             Renderer3D *r = nh_r3d(h);
@@ -1438,6 +1513,12 @@ static uint64_t nh_dispatch(uint64_t op, const uint64_t *args, uint64_t argc) {
             renderer_3d_set_occlusion_query_cap(nh_r3d(h),
                 nh_arg_int(args, argc, 0));
             return 1;
+        case NH_OP_R3D_VISIBILITY_STAT: {
+            Renderer3D *r = nh_r3d(h);
+            if (!r) return 0;
+            return (uint64_t)(int64_t)renderer_3d_get_visibility_stat(
+                r, nh_arg_int(args, argc, 0));
+        }
         case NH_OP_R3D_SET_CLEAR:
             if (!nh_r3d(h)) return 0;
             renderer_3d_set_clear_color(nh_r3d(h),
@@ -1451,6 +1532,14 @@ static uint64_t nh_dispatch(uint64_t op, const uint64_t *args, uint64_t argc) {
             if (!r) return 0;
             return renderer_3d_set_model_animation_index(r,
                 nh_arg_int(args, argc, 0), nh_arg_int(args, argc, 1),
+                (float)nh_arg_double(args, argc, 2)) ? 1 : 0;
+        }
+        case NH_OP_R3D_SET_MODEL_ANIMATION_NAME: {
+            Renderer3D *r = nh_r3d(h);
+            if (!r) return 0;
+            const char *name = nh_arg_string(args, argc, 1);
+            return renderer_3d_set_model_animation(r,
+                nh_arg_int(args, argc, 0), name ? name : "",
                 (float)nh_arg_double(args, argc, 2)) ? 1 : 0;
         }
         case NH_OP_R3D_END:

@@ -1,0 +1,118 @@
+; Headless tests for the reusable BEAL 3D character controller.
+; Run via test/test_headless.sh or:
+;   ./build/game --headless --ticks 1 test/beal_character_controller3d.beal
+
+(load-file "beal/core.beal")
+(load-file "beal/prelude.beal")
+(load-file "examples/lib/collision3d.beal")
+(load-file "examples/lib/spatial-grid3d.beal")
+(load-file "examples/lib/octree3d.beal")
+(load-file "examples/lib/character-controller3d.beal")
+
+(define (cc-test-close? a b)
+  (< (abs (- a b)) 0.01))
+
+(define (cc-test-steps controller world count dt forward strafe jump?)
+  (if (<= count 0)
+      controller
+      (begin
+        (character-controller3d-update
+          controller dt forward strafe jump? world)
+        (cc-test-steps controller world (- count 1) dt forward strafe jump?))))
+
+(define (update dt)
+  (let* ((floor (collision3d-aabb -10 -1 -10 10 0 10))
+         (wall (collision3d-aabb 3 -1 -10 4 3 10))
+         (world (list floor wall)))
+    ; --- falling and grounding -----------------------------------------
+    (let ((player (character-controller3d-create 0 2 0 0.35 1.8 1.6)))
+      (cc-test-steps player world 30 0.05 0 0 #f)
+      (let ((pos (character-controller3d-position player)))
+        (assert (cc-test-close? (nth 1 pos) 0))
+        (assert (cc-test-close? (nth 0 pos) 0))
+        (assert (cc-test-close? (nth 2 pos) 0))
+        (assert (character-controller3d-grounded? player))
+        (assert (cc-test-close? (nth 1 (character-controller3d-velocity player)) 0))
+        (assert (cc-test-close? (nth 1 (character-controller3d-eye player)) 1.6)))
+
+      ; --- look / mouse delta -------------------------------------------
+      (character-controller3d-look player 10 20 0.01)
+      (assert (cc-test-close? (entity-get player "yaw") -0.1))
+      (assert (cc-test-close? (entity-get player "pitch") -0.2))
+      (character-controller3d-set-pitch player 99)
+      (assert (cc-test-close? (entity-get player "pitch") 1.5))
+
+      ; --- forward movement along -Z at yaw 0 ---------------------------
+      (character-controller3d-set-yaw player 0)
+      (character-controller3d-set-pitch player 0)
+      (cc-test-steps player world 20 0.05 1 0 #f)
+      (let ((pos (character-controller3d-position player)))
+        (assert (< (nth 2 pos) -2))
+        (assert (cc-test-close? (nth 1 pos) 0))
+        (assert (character-controller3d-grounded? player)))
+
+      ; --- strafing into wall stops at capsule radius -------------------
+      (character-controller3d-teleport player 0 0 0)
+      (cc-test-steps player world 4 0.05 0 0 #f)
+      (character-controller3d-set-yaw player 0)
+      (cc-test-steps player world 30 0.05 0 1 #f)
+      (let ((pos (character-controller3d-position player)))
+        (assert (> (nth 0 pos) 2.5))
+        (assert (<= (nth 0 pos) 2.7))
+        (assert (cc-test-close? (nth 0 (character-controller3d-velocity player)) 0)))
+
+      ; --- jump leaves ground, gravity lands it again -------------------
+      (character-controller3d-teleport player 0 0 0)
+      (cc-test-steps player world 4 0.05 0 0 #f)
+      (assert (character-controller3d-grounded? player))
+      (character-controller3d-update player 0.05 0 0 #t world)
+      (assert (not (character-controller3d-grounded? player)))
+      (assert (> (nth 1 (character-controller3d-position player)) 0))
+      (assert (> (nth 1 (character-controller3d-velocity player)) 0))
+      (cc-test-steps player world 30 0.05 0 0 #f)
+      (assert (character-controller3d-grounded? player))
+      (assert (cc-test-close? (nth 1 (character-controller3d-position player)) 0)))
+
+    ; --- octree world path ----------------------------------------------
+    (let ((tree (octree3d-create "world-tree" -10 -5 -10 10 5 10 2 4))
+          (floor-item (entity-create "floor-item")))
+      (octree3d-insert tree floor-item -10 -1 -10 10 0 10)
+      (let ((player (character-controller3d-create 0 2 0 0.35 1.8 1.6)))
+        (cc-test-steps player tree 30 0.05 0 0 #f)
+        (assert (character-controller3d-grounded? player))
+        (assert (cc-test-close? (nth 1 (character-controller3d-position player)) 0))))
+
+    ; --- spatial-grid3d world path --------------------------------------
+    (let ((grid (spatial-grid3d-create "world-grid" 8))
+          (floor-item (entity-create "grid-floor")))
+      (entity-set floor-item "aabb" (collision3d-aabb -4 -1 -4 4 0 4))
+      (spatial-grid3d-insert grid floor-item 0 -0.5 0 5)
+      (let ((player (character-controller3d-create 0 2 0 0.35 1.8 1.6)))
+        (cc-test-steps player grid 30 0.05 0 0 #f)
+        (assert (character-controller3d-grounded? player))
+        (assert (cc-test-close? (nth 1 (character-controller3d-position player)) 0))))
+
+    ; --- configuration / teleport ---------------------------------------
+    (let ((player (character-controller3d-create 1 2 3)))
+      (character-controller3d-set-gravity player 10)
+      (character-controller3d-set-move-speed player 4)
+      (character-controller3d-set-jump-speed player 5)
+      (character-controller3d-set-acceleration player 20 5)
+      (character-controller3d-set-yaw player 0.5)
+      (assert (equal? (entity-get player "gravity") 10))
+      (assert (equal? (entity-get player "move-speed") 4))
+      (assert (equal? (entity-get player "jump-speed") 5))
+      (assert (equal? (entity-get player "ground-accel") 20))
+      (assert (equal? (entity-get player "air-accel") 5))
+      (assert (cc-test-close? (nth 0 (character-controller3d-forward player))
+                              (- (sin 0.5))))
+      (character-controller3d-set-velocity player 1 2 3)
+      (assert (equal? (character-controller3d-velocity player) (list 1 2 3)))
+      (character-controller3d-teleport player 4 5 6)
+      (assert (equal? (character-controller3d-position player) (list 4 5 6)))
+      (assert (equal? (character-controller3d-velocity player) (list 0 0 0)))
+      (assert (not (character-controller3d-grounded? player)))))
+
+  (print "3D character controller tests passed"))
+
+(define (render) nil)

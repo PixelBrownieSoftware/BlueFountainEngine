@@ -1,0 +1,447 @@
+; Reusable 3D collision primitives and queries (pure BEAL).
+;
+; Shapes are plain lists so callers can store them on entities or in arrays
+; without adapters:
+;   AABB:    (min-x min-y min-z max-x max-y max-z)
+;   Sphere:  (cx cy cz radius)
+;   Capsule: (ax ay az bx by bz radius)   -- end-sphere centers + radius
+;   Ray:     origin (x y z), direction (x y z)
+;   Hit:     (t px py pz nx ny nz) or nil (t is world distance from origin)
+;   Penetration: (nx ny nz depth) or nil (normal pushes the first shape out)
+;
+; All functions are deterministic and allocation-light; query loops in the
+; spatial grid/octree/raycast libraries call these primitives directly.
+;
+; Character controllers normally use a vertical capsule:
+;   (collision3d-vertical-capsule x feet-y z radius height)
+; and resolve it against static AABBs with
+;   (collision3d-vertical-capsule-aabb-penetration capsule aabb).
+;
+; Entity helpers read fields from BEAL entities:
+;   x / y / z (default 0)
+;   radius or collision-radius (sphere radius, default 0)
+;   collision-size (list sx sy sz, centered box)
+;   aabb (explicit AABB list; overrides collision-size/radius)
+
+(define (collision3d-epsilon) 0.000001)
+(define (collision3d-clamp value low high)
+  (if (< value low) low (if (> value high) high value)))
+
+; ---------------------------------------------------------------------------
+; AABBs
+; ---------------------------------------------------------------------------
+
+(define (collision3d-aabb min-x min-y min-z max-x max-y max-z)
+  (list (min min-x max-x) (min min-y max-y) (min min-z max-z)
+        (max min-x max-x) (max min-y max-y) (max min-z max-z)))
+
+(define (collision3d-aabb-from-center-size cx cy cz sx sy sz)
+  (let ((hx (* sx 0.5))
+        (hy (* sy 0.5))
+        (hz (* sz 0.5)))
+    (list (- cx hx) (- cy hy) (- cz hz)
+          (+ cx hx) (+ cy hy) (+ cz hz))))
+
+(define (collision3d-aabb-from-center cx cy cz hx hy hz)
+  (list (- cx hx) (- cy hy) (- cz hz)
+        (+ cx hx) (+ cy hy) (+ cz hz)))
+
+(define (collision3d-aabb-center aabb)
+  (list (* (+ (nth 0 aabb) (nth 3 aabb)) 0.5)
+        (* (+ (nth 1 aabb) (nth 4 aabb)) 0.5)
+        (* (+ (nth 2 aabb) (nth 5 aabb)) 0.5)))
+
+(define (collision3d-aabb-half-extents aabb)
+  (list (* (- (nth 3 aabb) (nth 0 aabb)) 0.5)
+        (* (- (nth 4 aabb) (nth 1 aabb)) 0.5)
+        (* (- (nth 5 aabb) (nth 2 aabb)) 0.5)))
+
+(define (collision3d-aabb-size aabb)
+  (list (- (nth 3 aabb) (nth 0 aabb))
+        (- (nth 4 aabb) (nth 1 aabb))
+        (- (nth 5 aabb) (nth 2 aabb))))
+
+(define (collision3d-aabb-expand aabb amount)
+  (list (- (nth 0 aabb) amount) (- (nth 1 aabb) amount)
+        (- (nth 2 aabb) amount) (+ (nth 3 aabb) amount)
+        (+ (nth 4 aabb) amount) (+ (nth 5 aabb) amount)))
+
+(define (collision3d-aabb-translate aabb dx dy dz)
+  (list (+ (nth 0 aabb) dx) (+ (nth 1 aabb) dy) (+ (nth 2 aabb) dz)
+        (+ (nth 3 aabb) dx) (+ (nth 4 aabb) dy) (+ (nth 5 aabb) dz)))
+
+(define (collision3d-aabb-union a b)
+  (list (min (nth 0 a) (nth 0 b))
+        (min (nth 1 a) (nth 1 b))
+        (min (nth 2 a) (nth 2 b))
+        (max (nth 3 a) (nth 3 b))
+        (max (nth 4 a) (nth 4 b))
+        (max (nth 5 a) (nth 5 b))))
+
+(define (collision3d-aabb-overlap? a b)
+  (and (<= (nth 0 a) (nth 3 b))
+       (>= (nth 3 a) (nth 0 b))
+       (<= (nth 1 a) (nth 4 b))
+       (>= (nth 4 a) (nth 1 b))
+       (<= (nth 2 a) (nth 5 b))
+       (>= (nth 5 a) (nth 2 b))))
+
+(define (collision3d-aabb-contains? outer inner)
+  (and (<= (nth 0 outer) (nth 0 inner))
+       (<= (nth 1 outer) (nth 1 inner))
+       (<= (nth 2 outer) (nth 2 inner))
+       (>= (nth 3 outer) (nth 3 inner))
+       (>= (nth 4 outer) (nth 4 inner))
+       (>= (nth 5 outer) (nth 5 inner))))
+
+(define (collision3d-point-in-aabb? x y z aabb)
+  (and (>= x (nth 0 aabb)) (<= x (nth 3 aabb))
+       (>= y (nth 1 aabb)) (<= y (nth 4 aabb))
+       (>= z (nth 2 aabb)) (<= z (nth 5 aabb))))
+
+(define (collision3d-closest-point-aabb x y z aabb)
+  (list (collision3d-clamp x (nth 0 aabb) (nth 3 aabb))
+        (collision3d-clamp y (nth 1 aabb) (nth 4 aabb))
+        (collision3d-clamp z (nth 2 aabb) (nth 5 aabb))))
+
+(define (collision3d-aabb-vertex aabb index)
+  (cond
+    ((= index 0) (list (nth 0 aabb) (nth 1 aabb) (nth 2 aabb)))
+    ((= index 1) (list (nth 3 aabb) (nth 1 aabb) (nth 2 aabb)))
+    ((= index 2) (list (nth 0 aabb) (nth 4 aabb) (nth 2 aabb)))
+    ((= index 3) (list (nth 3 aabb) (nth 4 aabb) (nth 2 aabb)))
+    ((= index 4) (list (nth 0 aabb) (nth 1 aabb) (nth 5 aabb)))
+    ((= index 5) (list (nth 3 aabb) (nth 1 aabb) (nth 5 aabb)))
+    ((= index 6) (list (nth 0 aabb) (nth 4 aabb) (nth 5 aabb)))
+    (else (list (nth 3 aabb) (nth 4 aabb) (nth 5 aabb)))))
+
+; ---------------------------------------------------------------------------
+; Spheres and AABB/sphere contact
+; ---------------------------------------------------------------------------
+
+(define (collision3d-sphere cx cy cz radius)
+  (list cx cy cz radius))
+
+(define (collision3d-sphere-sphere-overlap? a b)
+  (let* ((dx (- (nth 0 a) (nth 0 b)))
+         (dy (- (nth 1 a) (nth 1 b)))
+         (dz (- (nth 2 a) (nth 2 b)))
+         (sum (+ (nth 3 a) (nth 3 b))))
+    (<= (+ (* dx dx) (* dy dy) (* dz dz)) (* sum sum))))
+
+(define (collision3d-aabb-sphere-overlap? aabb sphere)
+  (let* ((px (nth 0 sphere)) (py (nth 1 sphere)) (pz (nth 2 sphere))
+         (r (nth 3 sphere))
+         (qx (collision3d-clamp px (nth 0 aabb) (nth 3 aabb)))
+         (qy (collision3d-clamp py (nth 1 aabb) (nth 4 aabb)))
+         (qz (collision3d-clamp pz (nth 2 aabb) (nth 5 aabb)))
+         (dx (- px qx)) (dy (- py qy)) (dz (- pz qz)))
+    (<= (+ (* dx dx) (* dy dy) (* dz dz)) (* r r))))
+
+; Returns (nx ny nz depth) that pushes the sphere out of the AABB, or nil.
+(define (collision3d-aabb-sphere-penetration aabb sphere)
+  (let* ((px (nth 0 sphere)) (py (nth 1 sphere)) (pz (nth 2 sphere))
+         (r (nth 3 sphere))
+         (min-x (nth 0 aabb)) (min-y (nth 1 aabb)) (min-z (nth 2 aabb))
+         (max-x (nth 3 aabb)) (max-y (nth 4 aabb)) (max-z (nth 5 aabb))
+         (qx (collision3d-clamp px min-x max-x))
+         (qy (collision3d-clamp py min-y max-y))
+         (qz (collision3d-clamp pz min-z max-z))
+         (dx (- px qx)) (dy (- py qy)) (dz (- pz qz))
+         (dist2 (+ (* dx dx) (* dy dy) (* dz dz))))
+    (if (and (>= px min-x) (<= px max-x)
+             (>= py min-y) (<= py max-y)
+             (>= pz min-z) (<= pz max-z))
+        ; Center is inside the box: choose the nearest face and push out.
+        (let* ((left (+ (- px min-x) r))
+               (right (+ (- max-x px) r))
+               (bottom (+ (- py min-y) r))
+               (top (+ (- max-y py) r))
+               (front (+ (- pz min-z) r))
+               (back (+ (- max-z pz) r)))
+          (cond
+            ((and (<= left right) (<= left bottom)
+                  (<= left top) (<= left front) (<= left back))
+             (list -1 0 0 left))
+            ((and (<= right bottom) (<= right top)
+                  (<= right front) (<= right back))
+             (list 1 0 0 right))
+            ((and (<= bottom top) (<= bottom front) (<= bottom back))
+             (list 0 -1 0 bottom))
+            ((and (<= top front) (<= top back))
+             (list 0 1 0 top))
+            ((<= front back)
+             (list 0 0 -1 front))
+            (else (list 0 0 1 back))))
+        (if (>= dist2 (* r r))
+            nil
+            (let ((dist (sqrt dist2)))
+              (if (<= dist (collision3d-epsilon))
+                  (list 0 1 0 r)
+                  (list (/ dx dist) (/ dy dist) (/ dz dist)
+                        (- r dist))))))))
+
+; ---------------------------------------------------------------------------
+; Segments / capsules
+; ---------------------------------------------------------------------------
+
+(define (collision3d-segment-closest-point px py pz ax ay az bx by bz)
+  (let* ((abx (- bx ax)) (aby (- by ay)) (abz (- bz az))
+         (apx (- px ax)) (apy (- py ay)) (apz (- pz az))
+         (len2 (+ (* abx abx) (* aby aby) (* abz abz))))
+    (if (<= len2 (collision3d-epsilon))
+        (list ax ay az 0)
+        (let* ((t (collision3d-clamp
+                    (/ (+ (* apx abx) (* apy aby) (* apz abz)) len2)
+                    0 1)))
+          (list (+ ax (* abx t)) (+ ay (* aby t)) (+ az (* abz t)) t)))))
+
+(define (collision3d-capsule ax ay az bx by bz radius)
+  (list ax ay az bx by bz (abs radius)))
+
+; Capsule whose axis is vertical from feet-y (bottom) to feet-y + height.
+(define (collision3d-vertical-capsule x feet-y z radius height)
+  (let* ((r (abs radius))
+         (h (max height (* 2 r)))
+         (bottom (+ feet-y r))
+         (top (+ feet-y (- h r))))
+    (list x bottom z x top z r)))
+
+(define (collision3d-capsule-sphere-overlap? capsule sphere)
+  (let* ((closest (collision3d-segment-closest-point
+                    (nth 0 sphere) (nth 1 sphere) (nth 2 sphere)
+                    (nth 0 capsule) (nth 1 capsule) (nth 2 capsule)
+                    (nth 3 capsule) (nth 4 capsule) (nth 5 capsule)))
+         (dx (- (nth 0 sphere) (nth 0 closest)))
+         (dy (- (nth 1 sphere) (nth 1 closest)))
+         (dz (- (nth 2 sphere) (nth 2 closest)))
+         (sum (+ (nth 6 capsule) (nth 3 sphere))))
+    (<= (+ (* dx dx) (* dy dy) (* dz dz)) (* sum sum))))
+
+; Exact penetration of a vertical capsule against an AABB. Returns a contact
+; normal pointing from the box toward the capsule and the depth to push the
+; capsule out along that normal, or nil when separated.
+(define (collision3d-vertical-capsule-aabb-penetration capsule aabb)
+  (let* ((cx (nth 0 capsule))
+         (cz (nth 2 capsule))
+         (r (nth 6 capsule))
+         (sy-min (min (nth 1 capsule) (nth 4 capsule)))
+         (sy-max (max (nth 1 capsule) (nth 4 capsule)))
+         (min-x (nth 0 aabb)) (min-y (nth 1 aabb)) (min-z (nth 2 aabb))
+         (max-x (nth 3 aabb)) (max-y (nth 4 aabb)) (max-z (nth 5 aabb))
+         (qx (collision3d-clamp cx min-x max-x))
+         (qz (collision3d-clamp cz min-z max-z))
+         (dx (- cx qx))
+         (dz (- cz qz))
+         (yseg (cond
+                 ((< sy-max min-y) sy-max)
+                 ((> sy-min max-y) sy-min)
+                 (else (max sy-min min-y))))
+         (ybox (cond
+                 ((< sy-max min-y) min-y)
+                 ((> sy-min max-y) max-y)
+                 (else yseg)))
+         (dy (- yseg ybox))
+         (dist2 (+ (* dx dx) (* dy dy) (* dz dz))))
+    (if (>= dist2 (* r r))
+        nil
+        (let ((dist (sqrt dist2)))
+          (if (> dist (collision3d-epsilon))
+              (list (/ dx dist) (/ dy dist) (/ dz dist)
+                    (- r dist))
+              ; Capsule axis intersects the box: choose the nearest exit.
+              (let* ((left (+ (- cx min-x) r))
+                     (right (+ (- max-x cx) r))
+                     (front (+ (- cz min-z) r))
+                     (back (+ (- max-z cz) r))
+                     (down (+ (- sy-max min-y) r))
+                     (up (+ (- max-y sy-min) r)))
+                (cond
+                  ((and (<= left right) (<= left front)
+                        (<= left back) (<= left down) (<= left up))
+                   (list -1 0 0 left))
+                  ((and (<= right front) (<= right back)
+                        (<= right down) (<= right up))
+                   (list 1 0 0 right))
+                  ((and (<= front back) (<= front down) (<= front up))
+                   (list 0 0 -1 front))
+                  ((and (<= back down) (<= back up))
+                   (list 0 0 1 back))
+                  ((<= down up)
+                   (list 0 -1 0 down))
+                  (else (list 0 1 0 up)))))))))
+
+; ---------------------------------------------------------------------------
+; Ray casts
+; ---------------------------------------------------------------------------
+
+(define (collision3d-slab-one origin dir lo hi)
+  (if (= dir 0)
+      (if (and (>= origin lo) (<= origin hi))
+          (list -1000000000 1000000000)
+          #f)
+      (let ((a (/ (- lo origin) dir))
+            (b (/ (- hi origin) dir)))
+        (if (< a b) (list a b) (list b a)))))
+
+(define (collision3d-axis-normal axis dx dy dz)
+  (cond
+    ((= axis 0) (if (> dx 0) (list -1 0 0) (list 1 0 0)))
+    ((= axis 1) (if (> dy 0) (list 0 -1 0) (list 0 1 0)))
+    (else (if (> dz 0) (list 0 0 -1) (list 0 0 1)))))
+
+; Ray vs AABB list. Direction is normalized internally; t is world distance.
+; A ray starting inside returns t=0 with a zero normal.
+(define (collision3d-ray-aabb origin dir max-distance box)
+  (let* ((ox (nth 0 origin)) (oy (nth 1 origin)) (oz (nth 2 origin))
+         (vx (nth 0 dir)) (vy (nth 1 dir)) (vz (nth 2 dir))
+         (length (sqrt (+ (* vx vx) (* vy vy) (* vz vz)))))
+    (if (or (< length (collision3d-epsilon)) (< max-distance 0))
+        nil
+        (let* ((dx (/ vx length))
+               (dy (/ vy length))
+               (dz (/ vz length))
+               (xr (collision3d-slab-one ox dx (nth 0 box) (nth 3 box))))
+          (if (not xr)
+              nil
+              (let ((yr (collision3d-slab-one oy dy (nth 1 box) (nth 4 box))))
+                (if (not yr)
+                    nil
+                    (let ((zr (collision3d-slab-one
+                                oz dz (nth 2 box) (nth 5 box))))
+                      (if (not zr)
+                          nil
+                          (let* ((xtmin (nth 0 xr)) (xtmax (nth 1 xr))
+                                 (ytmin (nth 0 yr)) (ytmax (nth 1 yr))
+                                 (ztmin (nth 0 zr)) (ztmax (nth 1 zr))
+                                 (max-near (max (max xtmin ytmin) ztmin))
+                                 (min-far (min (min (min xtmax ytmax)
+                                                    ztmax) max-distance)))
+                            (if (or (> max-near min-far) (< min-far 0))
+                                nil
+                                (if (<= max-near 0)
+                                    (list 0 ox oy oz 0 0 0)
+                                    (let* ((t max-near)
+                                           (px (+ ox (* dx t)))
+                                           (py (+ oy (* dy t)))
+                                           (pz (+ oz (* dz t)))
+                                           (axis (cond
+                                                   ((>= xtmin max-near) 0)
+                                                   ((>= ytmin max-near) 1)
+                                                   (else 2)))
+                                           (n (collision3d-axis-normal
+                                                axis dx dy dz)))
+                                      (list t px py pz
+                                            (nth 0 n) (nth 1 n) (nth 2 n)))))))))))))))
+
+(define (collision3d-ray-aabb-box origin dir max-distance box)
+  (collision3d-ray-aabb origin dir max-distance box))
+
+; Ray vs sphere. Returns (t px py pz nx ny nz) or nil; t is world distance.
+(define (collision3d-ray-sphere origin dir sphere max-distance)
+  (let* ((ox (nth 0 origin)) (oy (nth 1 origin)) (oz (nth 2 origin))
+         (vx (nth 0 dir)) (vy (nth 1 dir)) (vz (nth 2 dir))
+         (length (sqrt (+ (* vx vx) (* vy vy) (* vz vz)))))
+    (if (or (< length (collision3d-epsilon)) (< max-distance 0))
+        nil
+        (let* ((dx (/ vx length))
+               (dy (/ vy length))
+               (dz (/ vz length))
+               (cx (nth 0 sphere)) (cy (nth 1 sphere)) (cz (nth 2 sphere))
+               (r (nth 3 sphere))
+               (ocx (- ox cx)) (ocy (- oy cy)) (ocz (- oz cz))
+               (b (* 2 (+ (* ocx dx) (* ocy dy) (* ocz dz))))
+               (c (- (+ (* ocx ocx) (* ocy ocy) (* ocz ocz)) (* r r)))
+               (disc (- (* b b) (* 4 c))))
+          (if (< disc 0)
+              nil
+              (let* ((root (sqrt disc))
+                     (t1 (/ (- (- b) root) 2))
+                     (t2 (/ (+ (- b) root) 2)))
+                (if (< t1 0)
+                    (if (and (<= c 0) (>= t2 0) (<= 0 max-distance))
+                        (list 0 ox oy oz 0 0 0)
+                        nil)
+                    (if (> t1 max-distance)
+                        nil
+                        (let* ((t t1)
+                               (px (+ ox (* dx t)))
+                               (py (+ oy (* dy t)))
+                               (pz (+ oz (* dz t))))
+                          (if (<= r (collision3d-epsilon))
+                              (list t px py pz (- 0 dx) (- 0 dy) (- 0 dz))
+                              (list t px py pz
+                                    (/ (- px cx) r)
+                                    (/ (- py cy) r)
+                                    (/ (- pz cz) r))))))))))))
+
+; Swept AABB against a static AABB (Minkowski expansion + ray cast).
+; motion is a (dx dy dz) displacement. Returns (fraction nx ny nz distance)
+; with fraction in 0..1 along motion, or nil when no hit occurs.
+(define (collision3d-sweep-aabb mover motion target)
+  (let* ((mcx (* (+ (nth 0 mover) (nth 3 mover)) 0.5))
+         (mcy (* (+ (nth 1 mover) (nth 4 mover)) 0.5))
+         (mcz (* (+ (nth 2 mover) (nth 5 mover)) 0.5))
+         (hx (* (- (nth 3 mover) (nth 0 mover)) 0.5))
+         (hy (* (- (nth 4 mover) (nth 1 mover)) 0.5))
+         (hz (* (- (nth 5 mover) (nth 2 mover)) 0.5))
+         (vx (nth 0 motion)) (vy (nth 1 motion)) (vz (nth 2 motion))
+         (length (sqrt (+ (* vx vx) (* vy vy) (* vz vz)))))
+    (if (<= length (collision3d-epsilon))
+        nil
+        (let ((expanded (list (- (nth 0 target) hx)
+                              (- (nth 1 target) hy)
+                              (- (nth 2 target) hz)
+                              (+ (nth 3 target) hx)
+                              (+ (nth 4 target) hy)
+                              (+ (nth 5 target) hz))))
+          (let ((hit (collision3d-ray-aabb-box
+                       (list mcx mcy mcz) motion length expanded)))
+            (if (not hit)
+                nil
+                (let ((t (nth 0 hit)))
+                  (list (/ t length)
+                        (nth 4 hit) (nth 5 hit) (nth 6 hit)
+                        t))))))))
+
+; ---------------------------------------------------------------------------
+; Entity helpers (for raycast/trigger/controller libraries)
+; ---------------------------------------------------------------------------
+
+(define (collision3d-entity-number entity key default)
+  (let ((value (entity-get entity key)))
+    (if (number? value) value default)))
+
+(define (collision3d-entity-radius entity)
+  (let ((value (entity-get entity "collision-radius")))
+    (if (number? value)
+        value
+        (let ((fallback (entity-get entity "radius")))
+          (if (number? fallback) fallback 0)))))
+
+(define (collision3d-entity-sphere entity)
+  (list (collision3d-entity-number entity "x" 0)
+        (collision3d-entity-number entity "y" 0)
+        (collision3d-entity-number entity "z" 0)
+        (collision3d-entity-radius entity)))
+
+(define (collision3d-entity-box? entity)
+  (if (or (entity-get entity "aabb")
+          (entity-get entity "collision-size"))
+      #t
+      #f))
+
+(define (collision3d-entity-aabb entity)
+  (let ((box (entity-get entity "aabb")))
+    (if box
+        box
+        (let* ((x (collision3d-entity-number entity "x" 0))
+               (y (collision3d-entity-number entity "y" 0))
+               (z (collision3d-entity-number entity "z" 0))
+               (size (entity-get entity "collision-size")))
+          (if size
+              (collision3d-aabb-from-center-size
+                x y z (nth 0 size) (nth 1 size) (nth 2 size))
+              (let ((r (collision3d-entity-radius entity)))
+                (list (- x r) (- y r) (- z r)
+                      (+ x r) (+ y r) (+ z r))))))))

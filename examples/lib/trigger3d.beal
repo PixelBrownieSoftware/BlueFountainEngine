@@ -1,0 +1,270 @@
+; 3D trigger volumes and enter/stay/exit tracking (BEAL).
+;
+; A trigger is an entity with an AABB or sphere volume. Each update receives a
+; list of candidate entities (for example the result of a spatial-grid3d query
+; around the trigger, or a small list of players/enemies). Entities use x/y/z
+; plus radius/collision-radius, collision-size or aabb (via collision3d).
+;
+; Quick start:
+;   (define door-zone (trigger3d-create "door-zone"))
+;   (trigger3d-set-aabb door-zone -2 0 -2 2 3 2)
+;   (trigger3d-set-on-enter door-zone
+;     (lambda (trigger entity) (print "entered")))
+;   (trigger3d-update door-zone (spatial-grid3d-query-aabb grid ...))
+;   (trigger3d-entered door-zone)   ; entities newly inside this update
+;   (trigger3d-exited door-zone)    ; entities that left this update
+;   (trigger3d-inside door-zone)    ; entities currently inside
+;
+; Callbacks receive (trigger entity). trigger3d-set-once makes a trigger disable
+; itself after its first enter event. Disabled triggers emit no events and clear
+; their occupancy state.
+
+(require "examples/lib/collision3d.beal")
+
+(define (trigger3d-create name)
+  (if (not (string? name))
+      (error "Trigger 3D: name must be a string")
+      nil)
+  (if (= (string-byte-length name) 0)
+      (error "Trigger 3D: name cannot be empty")
+      nil)
+  (let ((trigger (entity-create (string-append "trigger3d:" name))))
+    (entity-set trigger "name" name)
+    (entity-set trigger "kind" "none")
+    (entity-set trigger "shape" nil)
+    (entity-set trigger "enabled" #t)
+    (entity-set trigger "once" #f)
+    (entity-set trigger "fired" #f)
+    (entity-set trigger "inside" nil)
+    (entity-set trigger "entered" nil)
+    (entity-set trigger "exited" nil)
+    (entity-set trigger "on-enter" nil)
+    (entity-set trigger "on-exit" nil)
+    (entity-set trigger "updates" 0)
+    trigger))
+
+(define (trigger3d-check trigger label)
+  (if (or (not trigger) (not (string? (entity-get trigger "name"))))
+      (error (string-append "Trigger 3D: " label " expects a trigger"))
+      #t))
+
+; ---------------------------------------------------------------------------
+; Configuration
+; ---------------------------------------------------------------------------
+
+(define (trigger3d-set-aabb trigger min-x min-y min-z max-x max-y max-z)
+  (trigger3d-check trigger "set-aabb")
+  (entity-set trigger "kind" "aabb")
+  (entity-set trigger "shape"
+    (collision3d-aabb min-x min-y min-z max-x max-y max-z))
+  trigger)
+
+(define (trigger3d-set-sphere trigger cx cy cz radius)
+  (trigger3d-check trigger "set-sphere")
+  (if (< radius 0)
+      (error "Trigger 3D: radius cannot be negative")
+      nil)
+  (entity-set trigger "kind" "sphere")
+  (entity-set trigger "shape" (list cx cy cz radius))
+  trigger)
+
+(define (trigger3d-set-enabled trigger enabled)
+  (trigger3d-check trigger "set-enabled")
+  (entity-set trigger "enabled" (if enabled #t #f))
+  trigger)
+
+(define (trigger3d-set-once trigger once)
+  (trigger3d-check trigger "set-once")
+  (entity-set trigger "once" (if once #t #f))
+  trigger)
+
+(define (trigger3d-set-on-enter trigger fn)
+  (trigger3d-check trigger "set-on-enter")
+  (if (and fn (not (callable? fn)))
+      (error "Trigger 3D: on-enter must be callable or nil")
+      nil)
+  (entity-set trigger "on-enter" fn)
+  trigger)
+
+(define (trigger3d-set-on-exit trigger fn)
+  (trigger3d-check trigger "set-on-exit")
+  (if (and fn (not (callable? fn)))
+      (error "Trigger 3D: on-exit must be callable or nil")
+      nil)
+  (entity-set trigger "on-exit" fn)
+  trigger)
+
+(define (trigger3d-clear trigger)
+  (trigger3d-check trigger "clear")
+  (entity-set trigger "inside" nil)
+  (entity-set trigger "entered" nil)
+  (entity-set trigger "exited" nil)
+  (entity-set trigger "fired" #f)
+  trigger)
+
+(define (trigger3d-name trigger) (entity-get trigger "name"))
+(define (trigger3d-kind trigger) (entity-get trigger "kind"))
+(define (trigger3d-shape trigger) (entity-get trigger "shape"))
+(define (trigger3d-enabled? trigger)
+  (if (entity-get trigger "enabled") #t #f))
+(define (trigger3d-once? trigger)
+  (if (entity-get trigger "once") #t #f))
+(define (trigger3d-fired? trigger)
+  (if (entity-get trigger "fired") #t #f))
+(define (trigger3d-update-count trigger) (entity-get trigger "updates"))
+
+(define (trigger3d-inside trigger)
+  (trigger3d-check trigger "inside")
+  (entity-get trigger "inside"))
+(define (trigger3d-entered trigger)
+  (trigger3d-check trigger "entered")
+  (entity-get trigger "entered"))
+(define (trigger3d-exited trigger)
+  (trigger3d-check trigger "exited")
+  (entity-get trigger "exited"))
+(define (trigger3d-inside-count trigger)
+  (length (trigger3d-inside trigger)))
+
+; ---------------------------------------------------------------------------
+; Overlap tests
+; ---------------------------------------------------------------------------
+
+(define (trigger3d-overlaps-sphere? trigger x y z radius)
+  (trigger3d-check trigger "overlaps-sphere")
+  (let ((kind (entity-get trigger "kind"))
+        (shape (entity-get trigger "shape")))
+    (if (equal? kind "aabb")
+        (collision3d-aabb-sphere-overlap?
+          shape (list x y z radius))
+        (if (equal? kind "sphere")
+            (collision3d-sphere-sphere-overlap?
+              shape (list x y z radius))
+            #f))))
+
+(define (trigger3d-overlaps-aabb? trigger min-x min-y min-z max-x max-y max-z)
+  (trigger3d-check trigger "overlaps-aabb")
+  (let ((kind (entity-get trigger "kind"))
+        (shape (entity-get trigger "shape")))
+    (if (equal? kind "aabb")
+        (collision3d-aabb-overlap?
+          shape (list min-x min-y min-z max-x max-y max-z))
+        (if (equal? kind "sphere")
+            (collision3d-aabb-sphere-overlap?
+              (list min-x min-y min-z max-x max-y max-z) shape)
+            #f))))
+
+(define (trigger3d-overlaps-entity? trigger entity)
+  (let ((kind (entity-get trigger "kind")))
+    (if (equal? kind "none")
+        #f
+        (if (collision3d-entity-box? entity)
+            (let ((box (collision3d-entity-aabb entity)))
+              (trigger3d-overlaps-aabb?
+                trigger
+                (nth 0 box) (nth 1 box) (nth 2 box)
+                (nth 3 box) (nth 4 box) (nth 5 box)))
+            (let ((sphere (collision3d-entity-sphere entity)))
+              (trigger3d-overlaps-sphere?
+                trigger (nth 0 sphere) (nth 1 sphere)
+                (nth 2 sphere) (nth 3 sphere)))))))
+
+; ---------------------------------------------------------------------------
+; List membership / set differences (identity based)
+; ---------------------------------------------------------------------------
+
+(define (trigger3d-member? entity entities)
+  (cond
+    ((null? entities) #f)
+    ((eq? entity (car entities)) #t)
+    (else (trigger3d-member? entity (cdr entities)))))
+
+(define (trigger3d-current-loop entities trigger acc)
+  (if (null? entities)
+      acc
+      (let ((entity (car entities)))
+        (if (and (not (trigger3d-member? entity acc))
+                 (trigger3d-overlaps-entity? trigger entity))
+            (trigger3d-current-loop
+              (cdr entities) trigger (cons entity acc))
+            (trigger3d-current-loop (cdr entities) trigger acc)))))
+
+(define (trigger3d-entered-loop current old acc)
+  (if (null? current)
+      acc
+      (if (trigger3d-member? (car current) old)
+          (trigger3d-entered-loop (cdr current) old acc)
+          (trigger3d-entered-loop (cdr current) old
+                                  (cons (car current) acc)))))
+
+(define (trigger3d-exited-loop old current acc)
+  (if (null? old)
+      acc
+      (if (trigger3d-member? (car old) current)
+          (trigger3d-exited-loop (cdr old) current acc)
+          (trigger3d-exited-loop (cdr old) current
+                                 (cons (car old) acc)))))
+
+(define (trigger3d-call-enter-loop fn trigger entities)
+  (if (null? entities)
+      #t
+      (begin
+        (fn trigger (car entities))
+        (trigger3d-call-enter-loop fn trigger (cdr entities)))))
+
+(define (trigger3d-call-exit-loop fn trigger entities)
+  (if (null? entities)
+      #t
+      (begin
+        (fn trigger (car entities))
+        (trigger3d-call-exit-loop fn trigger (cdr entities)))))
+
+(define (trigger3d-inside-entity? trigger entity)
+  (trigger3d-member? entity (entity-get trigger "inside")))
+(define (trigger3d-entered-entity? trigger entity)
+  (trigger3d-member? entity (entity-get trigger "entered")))
+(define (trigger3d-exited-entity? trigger entity)
+  (trigger3d-member? entity (entity-get trigger "exited")))
+
+; Update trigger occupancy from a candidate list. Returns the trigger entity.
+(define (trigger3d-update trigger entities)
+  (trigger3d-check trigger "update")
+  (if (not (list? entities))
+      (begin
+        (entity-set trigger "entered" nil)
+        (entity-set trigger "exited" nil)
+        (entity-set trigger "inside" nil)
+        trigger)
+      (if (not (entity-get trigger "enabled"))
+          (begin
+            (entity-set trigger "entered" nil)
+            (entity-set trigger "exited" nil)
+            (entity-set trigger "inside" nil)
+            trigger)
+          (let* ((old (entity-get trigger "inside"))
+                 (current (reverse
+                            (trigger3d-current-loop entities trigger nil)))
+                 (entered (reverse
+                            (trigger3d-entered-loop current old nil)))
+                 (exited (reverse
+                           (trigger3d-exited-loop old current nil)))
+                 (on-enter (entity-get trigger "on-enter"))
+                 (on-exit (entity-get trigger "on-exit")))
+            (entity-set trigger "inside" current)
+            (entity-set trigger "entered" entered)
+            (entity-set trigger "exited" exited)
+            (entity-set trigger "updates"
+              (+ 1 (entity-get trigger "updates")))
+            (if (and on-enter (not (null? entered)))
+                (trigger3d-call-enter-loop on-enter trigger entered)
+                nil)
+            (if (and on-exit (not (null? exited)))
+                (trigger3d-call-exit-loop on-exit trigger exited)
+                nil)
+            (if (and (entity-get trigger "once")
+                     (not (entity-get trigger "fired"))
+                     (not (null? entered)))
+                (begin
+                  (entity-set trigger "fired" #t)
+                  (trigger3d-set-enabled trigger #f))
+                nil)
+            trigger))))

@@ -284,6 +284,7 @@ static struct {
     GLuint shadow_fbo;
     GLuint shadow_tex;
     GLint sh_light_vp;
+    GLint sh_offset;
     Mat4 shadow_vp;
     int shadow_size;
     bool occlusion_supported;
@@ -615,7 +616,7 @@ static bool is_standard_uniform_name(const char *name) {
         "u_model", "u_viewproj", "u_skinned", "u_joints", "u_texture",
         "u_has_texture", "u_color", "u_shader_mode", "u_invert", "u_uv_scroll",
         "u_unlit", "u_ambient", "u_light_dir", "u_light_color", "u_instanced",
-        "u_triplanar", "u_shadow_map", "u_shadows_enabled", "u_light_vp",
+        "u_offset", "u_triplanar", "u_shadow_map", "u_shadows_enabled", "u_light_vp",
         "u_shadow_texel", "u_cam_pos", "u_fog_color", "u_fog_range",
         "u_fog_enabled", NULL
     };
@@ -695,6 +696,7 @@ bool r3d_gpu_compile_shader(R3DShader *shader) {
     shader->loc.light_dir = find_uniform(prog, "u_light_dir");
     shader->loc.light_color = find_uniform(prog, "u_light_color");
     shader->loc.instanced = find_uniform(prog, "u_instanced");
+    shader->loc.offset = find_uniform(prog, "u_offset");
     shader->loc.triplanar = find_uniform(prog, "u_triplanar");
     shader->loc.shadow_map = find_uniform(prog, "u_shadow_map");
     shader->loc.shadows_enabled = find_uniform(prog, "u_shadows_enabled");
@@ -806,6 +808,7 @@ static bool create_program(Renderer3D *r) {
     g.cur_u->light_dir = g.GetUniformLocation(prog, "u_light_dir");
     g.cur_u->light_color = g.GetUniformLocation(prog, "u_light_color");
     g.cur_u->instanced = g.GetUniformLocation(prog, "u_instanced");
+    g.cur_u->offset = g.GetUniformLocation(prog, "u_offset");
     g.cur_u->triplanar = g.GetUniformLocation(prog, "u_triplanar");
     g.cur_u->shadow_map = g.GetUniformLocation(prog, "u_shadow_map");
     g.cur_u->shadows_enabled = g.GetUniformLocation(prog, "u_shadows_enabled");
@@ -897,6 +900,7 @@ static bool create_shadow_program(Renderer3D *r) {
         return false;
     }
     g.sh_light_vp = g.GetUniformLocation(prog, "u_light_vp");
+    g.sh_offset = g.GetUniformLocation(prog, "u_offset");
     g.shadow_program = prog;
     return true;
 }
@@ -1561,7 +1565,7 @@ static void bind_instance_attributes(int float_offset) {
 void r3d_gpu_draw_model_instanced(Renderer3D *r, const R3DModel *model,
                                   unsigned int instance_vbo, int instance_offset,
                                   int count, unsigned int gl_texture_override,
-                                  int force_triplanar) {
+                                  int force_triplanar, const float offset[3]) {
     if (!r || !model || !g.ready || !r->gpu_active ||
         !instance_vbo || count <= 0)
         return;
@@ -1585,6 +1589,10 @@ void r3d_gpu_draw_model_instanced(Renderer3D *r, const R3DModel *model,
     gpu_uniform3f_cached(g.ucache_light_dir, g.cur_u->light_dir, r->light_dir);
     gpu_uniform3f_cached(g.ucache_light_color, g.cur_u->light_color, r->light_color);
     gpu_uniform3f_cached(g.ucache_ambient, g.cur_u->ambient, r->ambient);
+    g.Uniform3f(g.cur_u->offset,
+                offset ? offset[0] : 0.0f,
+                offset ? offset[1] : 0.0f,
+                offset ? offset[2] : 0.0f);
     g.BindBuffer(GL_ARRAY_BUFFER, instance_vbo);
     for (int pi = 0; pi < model->prim_count; pi++) {
         const R3DPrimitive *prim = &model->prims[pi];
@@ -1671,9 +1679,13 @@ bool r3d_gpu_shadow_begin(Renderer3D *r, const Mat4 *light_vp, int size) {
 
 void r3d_gpu_shadow_draw_model(Renderer3D *r, const R3DModel *model,
                                unsigned int instance_vbo, int instance_offset,
-                               int count) {
+                               int count, const float offset[3]) {
     if (!r || !model || !g.ready || !g.shadow_program || count <= 0 || !instance_vbo)
         return;
+    g.Uniform3f(g.sh_offset,
+                offset ? offset[0] : 0.0f,
+                offset ? offset[1] : 0.0f,
+                offset ? offset[2] : 0.0f);
     g.BindBuffer(GL_ARRAY_BUFFER, instance_vbo);
     for (int pi = 0; pi < model->prim_count; pi++) {
         const R3DPrimitive *prim = &model->prims[pi];
@@ -1718,6 +1730,58 @@ void r3d_gpu_shadow_end(Renderer3D *r) {
     set_fog_uniforms(r);
 }
 
+static int r3d_occlusion_candidate_cmp(const void *pa, const void *pb) {
+    const R3DOcclusionCandidate *a = (const R3DOcclusionCandidate *)pa;
+    const R3DOcclusionCandidate *b = (const R3DOcclusionCandidate *)pb;
+    if (a->last_query_frame != b->last_query_frame)
+        return a->last_query_frame < b->last_query_frame ? -1 : 1;
+    if (a->importance != b->importance)
+        return a->importance > b->importance ? -1 : 1;
+    if (a->cache_index != b->cache_index)
+        return a->cache_index < b->cache_index ? -1 : 1;
+    if (a->chunk_index != b->chunk_index)
+        return a->chunk_index < b->chunk_index ? -1 : 1;
+    return 0;
+}
+
+static int r3d_gpu_issue_occlusion_pass(Renderer3D *r, int total,
+                                        int want_occluded, int limit,
+                                        int issued) {
+    for (int i = 0; i < total && issued < limit; i++) {
+        R3DOcclusionCandidate *candidate = &r->occlusion_candidates[i];
+        if (candidate->cache_index < 0 ||
+            candidate->cache_index >= r->batch_cache_count)
+            continue;
+        R3DBatchCache *cache = &r->batch_caches[candidate->cache_index];
+        if (!cache->active || candidate->chunk_index < 0 ||
+            candidate->chunk_index >= cache->chunk_count)
+            continue;
+        R3DBatchChunk *chunk = &cache->chunks[candidate->chunk_index];
+        if (chunk->query_pending) continue;
+        if ((want_occluded != 0) != (chunk->occluded != 0)) continue;
+        if (!chunk->gl_query) {
+            GLuint query = 0;
+            g.GenQueries(1, &query);
+            if (!query) continue;
+            chunk->gl_query = query;
+        }
+        Mat4 box = mat4_mul(
+            mat4_translation(chunk->center[0], chunk->center[1],
+                             chunk->center[2]),
+            mat4_scale(chunk->half[0], chunk->half[1], chunk->half[2]));
+        g.BufferData(GL_ARRAY_BUFFER, 16 * sizeof(float), box.m,
+                     GL_DYNAMIC_DRAW);
+        g.BeginQuery(GL_ANY_SAMPLES_PASSED_CONSERVATIVE, chunk->gl_query);
+        g.DrawElementsInstanced(GL_TRIANGLES, 36, GL_UNSIGNED_INT,
+                                (const void *)0, 1);
+        g.EndQuery(GL_ANY_SAMPLES_PASSED_CONSERVATIVE);
+        chunk->query_pending = true;
+        chunk->query_frame = (int)g.frame_serial;
+        issued++;
+    }
+    return issued;
+}
+
 void r3d_gpu_issue_occlusion_queries(Renderer3D *r) {
     if (!r || !g.ready || !r->gpu_active || !r->occlusion_frame_active ||
         !r->gpu_occlusion_supported)
@@ -1732,6 +1796,7 @@ void r3d_gpu_issue_occlusion_queries(Renderer3D *r) {
     int total = r->occlusion_candidate_count;
     if (total <= 0) return;
     gpu_use_program(g.shadow_program);
+    g.Uniform3f(g.sh_offset, 0.0f, 0.0f, 0.0f);
     Mat4 vp = mat4_mul(r->proj, r->view);
     g.UniformMatrix4fv(g.sh_light_vp, 1, GL_FALSE, vp.m);
     g.Enable(GL_DEPTH_TEST);
@@ -1741,40 +1806,18 @@ void r3d_gpu_issue_occlusion_queries(Renderer3D *r) {
     gpu_set_cull(0);
     g.BindVertexArray(g.query_vao);
     g.BindBuffer(GL_ARRAY_BUFFER, g.query_instance_vbo);
-    for (int pass = 0; pass < 2 && issued < cap; pass++) {
-        for (int i = 0; i < total && issued < cap; i++) {
-            R3DOcclusionCandidate *candidate = &r->occlusion_candidates[i];
-            if (candidate->cache_index < 0 ||
-                candidate->cache_index >= r->batch_cache_count)
-                continue;
-            R3DBatchCache *cache = &r->batch_caches[candidate->cache_index];
-            if (!cache->active || candidate->chunk_index < 0 ||
-                candidate->chunk_index >= cache->chunk_count)
-                continue;
-            R3DBatchChunk *chunk = &cache->chunks[candidate->chunk_index];
-            if (chunk->query_pending) continue;
-            if ((pass == 0) != (chunk->occluded != 0)) continue;
-            if (!chunk->gl_query) {
-                GLuint query = 0;
-                g.GenQueries(1, &query);
-                if (!query) continue;
-                chunk->gl_query = query;
-            }
-            Mat4 box = mat4_mul(
-                mat4_translation(chunk->center[0], chunk->center[1],
-                                 chunk->center[2]),
-                mat4_scale(chunk->half[0], chunk->half[1], chunk->half[2]));
-            g.BufferData(GL_ARRAY_BUFFER, 16 * sizeof(float), box.m,
-                         GL_DYNAMIC_DRAW);
-            g.BeginQuery(GL_ANY_SAMPLES_PASSED_CONSERVATIVE, chunk->gl_query);
-            g.DrawElementsInstanced(GL_TRIANGLES, 36, GL_UNSIGNED_INT,
-                                    (const void *)0, 1);
-            g.EndQuery(GL_ANY_SAMPLES_PASSED_CONSERVATIVE);
-            chunk->query_pending = true;
-            chunk->query_frame = (int)g.frame_serial;
-            issued++;
-        }
-    }
+    qsort(r->occlusion_candidates, (size_t)total,
+          sizeof(R3DOcclusionCandidate), r3d_occlusion_candidate_cmp);
+    /* Fair scheduling: oldest query first, then larger projected chunks.
+     * Keep a quarter of the budget for visible candidates when both classes
+     * are present so newly exposed/occluded geometry is not starved. */
+    int visible_reserve = cap >= 8 ? cap / 4 : 0;
+    int occluded_limit = cap - visible_reserve;
+    issued = r3d_gpu_issue_occlusion_pass(r, total, 1, occluded_limit,
+                                          issued);
+    issued = r3d_gpu_issue_occlusion_pass(r, total, 0, cap, issued);
+    if (issued < cap)
+        issued = r3d_gpu_issue_occlusion_pass(r, total, 1, cap, issued);
     // Never leave an occluded chunk hidden forever when the query budget is
     // exhausted: fall back to visible until it gets a query slot.
     for (int i = 0; i < total; i++) {
@@ -1849,17 +1892,18 @@ void r3d_gpu_draw_model(Renderer3D *r, const R3DModel *model, const Mat4 *model_
 void r3d_gpu_draw_model_instanced(Renderer3D *r, const R3DModel *model,
                                   unsigned int instance_vbo, int instance_offset,
                                   int count, unsigned int gl_texture_override,
-                                  int force_triplanar) {
+                                  int force_triplanar, const float offset[3]) {
     (void)r; (void)model; (void)instance_vbo; (void)instance_offset; (void)count;
-    (void)gl_texture_override; (void)force_triplanar;
+    (void)gl_texture_override; (void)force_triplanar; (void)offset;
 }
 bool r3d_gpu_shadow_begin(Renderer3D *r, const Mat4 *light_vp, int size) {
     (void)r; (void)light_vp; (void)size; return false;
 }
 void r3d_gpu_shadow_draw_model(Renderer3D *r, const R3DModel *model,
                                unsigned int instance_vbo, int instance_offset,
-                               int count) {
+                               int count, const float offset[3]) {
     (void)r; (void)model; (void)instance_vbo; (void)instance_offset; (void)count;
+    (void)offset;
 }
 void r3d_gpu_shadow_end(Renderer3D *r) { (void)r; }
 void r3d_gpu_issue_occlusion_queries(Renderer3D *r) { (void)r; }

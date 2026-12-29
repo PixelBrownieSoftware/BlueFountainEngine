@@ -18,7 +18,12 @@
     (camera2d-pan cam 99999 0)
     (expect-equal (entity-get cam "x") 1540 "camera should clamp to world edge")
     (let ((world (camera2d-screen-to-world cam 510 338)))
-      (expect-equal (> (nth 0 world) 0) #t "screen-to-world should return world x")))
+      (expect-equal (> (nth 0 world) 0) #t "screen-to-world should return world x"))
+    (let ((visible (camera2d-visible-rect cam)))
+      (expect-equal (nth 0 visible) (entity-get cam "x") "visible rect x")
+      (expect-equal (nth 1 visible) (entity-get cam "y") "visible rect y")
+      (expect-equal (nth 2 visible) 1020 "visible rect width")
+      (expect-equal (nth 3 visible) 676 "visible rect height")))
   (print "Level file and camera tests passed"))
 
 (define (render) nil)

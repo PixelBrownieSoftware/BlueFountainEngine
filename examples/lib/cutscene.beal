@@ -369,8 +369,11 @@
           (scan keys -1000000 #t)))))
 
 (define (cutscene-shot-has-tween? shot)
+  ; Shot data is validated when read/built; the hot playback path only needs
+  ; the presence of the optional 9-field tween list here. Full tween
+  ; validation stays in cutscene-shot?/cutscene-valid?.
   (and (>= (length shot) 13)
-       (cutscene-tween? (nth 12 shot))))
+       (pair? (nth 12 shot))))
 
 (define (cutscene-shot-start-state shot)
   (list (nth 3 shot) (nth 4 shot) (nth 5 shot)
@@ -449,7 +452,8 @@
               (let ((b (renderer3d-model-bounds id)))
                 (if b
                     (let ((info (list id (nth 1 b) (- (nth 4 b) (nth 1 b))
-                                      (cutscene-model-animation-names id))))
+                                      (cutscene-model-animation-names id)
+                                      (entity-create "cutscene-animation-state"))))
                       (entity-set cutscene-model-cache path info)
                       info)
                     (begin
@@ -482,6 +486,53 @@
                          (scan (cdr rest)))))))
         (scan names))))
 
+; Remember the last animation applied to a model so static actors ("none") do
+; not issue an animation reset host call every frame.
+(define (cutscene-resolve-actor-animation state info animation)
+  (if state
+      (let ((raw (entity-get state "raw-animation")))
+        (if (equal? raw animation)
+            (entity-get state "resolved-animation")
+            (let ((resolved
+                    (cutscene-animation-alias
+                      (if (>= (length info) 4) (nth 3 info) nil)
+                      animation)))
+              (entity-set state "raw-animation" animation)
+              (entity-set state "resolved-animation" resolved)
+              resolved)))
+      (cutscene-animation-alias
+        (if (>= (length info) 4) (nth 3 info) nil) animation)))
+
+(define (cutscene-set-actor-animation info animation animation-time)
+  (let* ((model-id (nth 0 info))
+         (animated? (and (string? animation)
+                         (> (string-byte-length animation) 0)
+                         (not (equal? animation "none"))))
+         (state (if (>= (length info) 5) (nth 4 info) nil))
+         (last (if state (entity-get state "animation") "")))
+    (if animated?
+        (let ((resolved (cutscene-resolve-actor-animation state info animation)))
+          (renderer3d-set-model-animation model-id resolved animation-time)
+          (if (and state (not (equal? last resolved)))
+              (entity-set state "animation" resolved)
+              nil))
+        (if (and (string? last) (> (string-byte-length last) 0))
+            (begin
+              (renderer3d-set-model-animation model-id "" 0)
+              (entity-set state "animation" ""))
+            nil))))
+
+(define (cutscene-reset-actor-animation info)
+  (let ((state (if (>= (length info) 5) (nth 4 info) nil)))
+    (if state
+        (let ((last (entity-get state "animation")))
+          (if (and (string? last) (> (string-byte-length last) 0))
+              (begin
+                (renderer3d-set-model-animation (nth 0 info) "" 0)
+                (entity-set state "animation" ""))
+              nil))
+        nil)))
+
 (define (cutscene-draw-actor-animated id model x y z yaw scale
                                       animation animation-time)
   (if (and (string? model) (> (string-byte-length model) 0)
@@ -492,13 +543,8 @@
               (if (and (string? animation)
                        (> (string-byte-length animation) 0)
                        (not (equal? animation "none")))
-                  (renderer3d-set-model-animation (nth 0 info)
-                    (cutscene-animation-alias (if (>= (length info) 4)
-                                                  (nth 3 info)
-                                                  nil)
-                                              animation)
-                    animation-time)
-                  (renderer3d-set-model-animation (nth 0 info) "" 0))
+                  (cutscene-set-actor-animation info animation animation-time)
+                  (cutscene-reset-actor-animation info))
               (renderer3d-draw-model (nth 0 info) x
                 (+ y (* (- (nth 1 info)) scale)) z
                 scale scale scale yaw 0 0 1 1 1 1))
@@ -521,9 +567,8 @@
 ; Screen-space box (x y w h) for a speech event in the given viewport.
 ; Seven-field events derive the box from the tail anchor; nine/ten-field events
 ; use their explicit independent bubble center.
-(define (cutscene-speech-bubble-box event x0 y0 w h scale)
-  (let* ((layout (speech-layout (cutscene-speech-script-text event)
-                                (* w 0.55) scale))
+(define (cutscene-speech-bubble-box-text event text x0 y0 w h scale)
+  (let* ((layout (speech-layout text (* w 0.55) scale))
          (bw (nth 0 layout))
          (bh (nth 1 layout)))
     (if (>= (length event) 9)
@@ -535,14 +580,30 @@
                (box (speech-box-anchor ax ay bw bh "top" (nth 6 event) -6)))
           (list (nth 0 box) (nth 1 box) bw bh)))))
 
-; Number of visible code points excluding newline separators.
-(define (cutscene-char-count-no-newline text)
+(define (cutscene-speech-bubble-box event x0 y0 w h scale)
+  (cutscene-speech-bubble-box-text event (cutscene-speech-script-text event)
+    x0 y0 w h scale))
+
+(define-persistent cutscene-text-char-count-cache
+  (entity-create "cutscene-text-char-count-cache"))
+
+; Number of visible code points excluding newline separators. Cached per text
+; because socket playback queries the same line every rendered frame.
+(define (cutscene-char-count-no-newline-slow text)
   (if (= (string-byte-length text) 0)
       0
       (let ((ch (string-utf8-first-char text))
             (rest (string-drop text 1)))
         (+ (if (equal? ch "\n") 0 1)
-           (cutscene-char-count-no-newline rest)))))
+           (cutscene-char-count-no-newline-slow rest)))))
+
+(define (cutscene-char-count-no-newline text)
+  (let ((cached (entity-get cutscene-text-char-count-cache text)))
+    (if (number? cached)
+        cached
+        (let ((count (cutscene-char-count-no-newline-slow text)))
+          (entity-set cutscene-text-char-count-cache text count)
+          count))))
 
 (define (cutscene-sockets-char-total sockets)
   (if (null? sockets)
@@ -585,12 +646,83 @@
                                spans)))
                     (list (+ visible shown) spans2))))))))
 
+(define-persistent cutscene-speech-script-cache
+  (entity-create "cutscene-speech-script-cache"))
+
+(define (cutscene-sockets-info sockets char-sec acc)
+  (if (null? sockets)
+      (reverse acc)
+      (let* ((socket (car sockets))
+             (kind (nth 0 socket))
+             (text (nth 1 socket))
+             (value (nth 2 socket)))
+        (if (equal? kind "wait")
+            (cutscene-sockets-info (cdr sockets) char-sec
+              (cons (list "wait" value 0 0) acc))
+            (let* ((n (cutscene-char-count-no-newline text))
+                   (dur (* n char-sec)))
+              (cutscene-sockets-info (cdr sockets) char-sec
+                (cons (list kind dur n value) acc)))))))
+
+; Normalize event sockets once (character counts and durations) so playback
+; only walks the precomputed entries and never recounts text strings.
+(define (cutscene-speech-script-info-text event text)
+  (let ((cached (entity-get cutscene-speech-script-cache text)))
+    (if cached
+        cached
+        (let* ((sockets (cutscene-speech-sockets event))
+               (total (cutscene-sockets-char-total sockets))
+               (char-sec (if (> total 0) (/ 0.35 total) 0))
+               (info (list char-sec
+                           (cutscene-sockets-info sockets char-sec nil))))
+          (entity-set cutscene-speech-script-cache text info)
+          info))))
+
+(define (cutscene-speech-script-info event)
+  (cutscene-speech-script-info-text event (cutscene-speech-script-text event)))
+
+(define (cutscene-eval-socket-entries entries char-sec remaining offset visible
+                                     spans)
+  (if (null? entries)
+      (list visible spans)
+      (let* ((entry (car entries))
+             (kind (nth 0 entry))
+             (dur (nth 1 entry))
+             (count (nth 2 entry))
+             (amp (nth 3 entry)))
+        (if (equal? kind "wait")
+            (if (>= remaining dur)
+                (cutscene-eval-socket-entries (cdr entries) char-sec
+                  (- remaining dur) offset visible spans)
+                (list visible spans))
+            (if (>= remaining dur)
+                (let ((spans2
+                        (if (and (equal? kind "shake") (> count 0))
+                            (append spans (list (list offset count amp)))
+                            spans)))
+                  (cutscene-eval-socket-entries (cdr entries) char-sec
+                    (- remaining dur) (+ offset count) (+ visible count)
+                    spans2))
+                (let* ((shown (if (> char-sec 0)
+                                  (clamp (floor (/ remaining char-sec))
+                                         0 count)
+                                  0))
+                       (spans2
+                         (if (and (equal? kind "shake") (> shown 0))
+                             (append spans (list (list offset shown amp)))
+                             spans)))
+                  (list (+ visible shown) spans2)))))))
+
 ; Evaluate socket reveal/waits/shake spans at elapsed seconds.
+(define (cutscene-speech-script-state-text event text elapsed)
+  (let* ((info (cutscene-speech-script-info-text event text))
+         (char-sec (nth 0 info))
+         (entries (nth 1 info)))
+    (cutscene-eval-socket-entries entries char-sec (max 0 elapsed) 0 0 nil)))
+
 (define (cutscene-speech-script-state event elapsed)
-  (let* ((sockets (cutscene-speech-sockets event))
-         (total (cutscene-sockets-char-total sockets))
-         (char-sec (if (> total 0) (/ 0.35 total) 0)))
-    (cutscene-eval-sockets sockets (max 0 elapsed) char-sec 0 0 nil)))
+  (cutscene-speech-script-state-text event
+    (cutscene-speech-script-text event) elapsed))
 
 (define (cutscene-draw-speech-event-at event elapsed forced x0 y0 w h scale)
   (let* ((text (cutscene-speech-script-text event))
@@ -598,17 +730,19 @@
          (ax (+ x0 (* (nth 4 event) w)))
          (ay (+ y0 (* (nth 5 event) h))))
     (if (cutscene-speech-has-sockets? event)
-        (let* ((state (cutscene-speech-script-state
-                        event (if forced 1000000.0 elapsed)))
+        (let* ((state (cutscene-speech-script-state-text
+                        event text (if forced 1000000.0 elapsed)))
                (visible (nth 0 state))
                (spans (nth 1 state))
-               (box (cutscene-speech-bubble-box event x0 y0 w h scale)))
+               (box (cutscene-speech-bubble-box-text event text
+                                                     x0 y0 w h scale)))
           (speech-bubble-draw-box-styled text
             (nth 0 box) (nth 1 box) max-width scale ax ay
             visible (if forced 0.0 elapsed) spans))
         (let ((reveal (if forced 1 (clamp (/ elapsed 0.35) 0 1))))
           (if (>= (length event) 9)
-              (let ((box (cutscene-speech-bubble-box event x0 y0 w h scale)))
+              (let ((box (cutscene-speech-bubble-box-text event text
+                                                           x0 y0 w h scale)))
                 (speech-bubble-draw-box-anchored text
                   (nth 0 box) (nth 1 box) max-width scale ax ay reveal))
               (speech-bubble-draw-anchored text ax ay max-width
@@ -635,15 +769,15 @@
 (define (cutscene-draw-speech data time x0 y0 w h scale)
   (cutscene-draw-speech-events (cutscene-speech data) time x0 y0 w h scale))
 
+(define (cutscene-camera-index-scan rest index chosen time)
+  (if (null? rest)
+      (if chosen chosen 0)
+      (if (<= (nth 0 (car rest)) time)
+          (cutscene-camera-index-scan (cdr rest) (+ index 1) index time)
+          (cutscene-camera-index-scan (cdr rest) (+ index 1) chosen time))))
+
 (define (cutscene-camera-index-at data time)
   (let ((shots (cutscene-camera data)))
     (if (null? shots)
         nil
-        (letrec
-          ((scan (lambda (rest index chosen)
-                   (if (null? rest)
-                       (if chosen chosen 0)
-                       (if (<= (nth 0 (car rest)) time)
-                           (scan (cdr rest) (+ index 1) index)
-                           (scan (cdr rest) (+ index 1) chosen))))))
-          (scan shots 0 nil)))))
+        (cutscene-camera-index-scan shots 0 nil time))))

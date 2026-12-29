@@ -95,6 +95,12 @@ to the backend compiler).
     are skipped before command submission; partially visible static batches
     copy only their visible instances into the dynamic stream. Draw-distance
     culling remains combined with the frustum test.
+  - BEAL draw-plan ordering: `examples/lib/tscn-viewer.beal` partitions its
+    plan entries through `renderer3d-batch-cache-opaque?` so opaque batches
+    draw before alpha/transparent batches (preserving relative order within
+    each class). This puts all building/opaque occluders in the clean opaque
+    prefix queried by the occlusion stage without changing engine command
+    ordering for other callers.
   - Independent shadow caster visibility: the shadow pass builds its own
     caster list from single draws, dynamic batches and static cache chunks
     tested against the light's orthographic shadow frustum (respecting camera
@@ -110,24 +116,47 @@ to the backend compiler).
       toward ~128 instances per chunk so the query budget covers them. Chunk
       AABBs bound the instance spheres and are re-derived when BEAL updates
       the cache or changes the chunk size.
-    - After opaque main-pass depth is rendered, each visible chunk candidate
-      is tested with a `GL_ANY_SAMPLES_PASSED_CONSERVATIVE` query drawing the
-      chunk AABB with the depth-only shadow program. Results are polled
-      asynchronously on the next frame with `GL_QUERY_RESULT_AVAILABLE`;
-      `GL_QUERY_RESULT` is only read once available, never blocking. A query
-      result is used on the following frame and stale results are cleared to
-      visible; previously occluded chunks are retested first, and the
-      per-frame query cap (default 256; 0 disables) clears occluded state for
-      chunks that miss a slot (frustum-only fallback).
+    - Occlusion queries are issued immediately after the opaque prefix of the
+      main command list (the last opaque command before the first non-opaque
+      draw), while depth contains only opaque geometry. Later opaque draws are
+      omitted from that frame's occluder set (conservative: fewer chunks can be
+      hidden, never false-hidden). Each visible chunk candidate is tested with
+      a `GL_ANY_SAMPLES_PASSED_CONSERVATIVE` query drawing the chunk AABB with
+      the depth-only shadow program. Results are polled asynchronously on the
+      next frame with `GL_QUERY_RESULT_AVAILABLE`; `GL_QUERY_RESULT` is only
+      read once available, never blocking. A query result is used on the
+      following frame and stale results are cleared to visible. Query
+      candidates are scheduled fairly: previously occluded chunks are
+      retested first, each class selects least-recently-queried chunks first
+      with larger projected chunks breaking ties, and a quarter of the
+      budget is reserved for visible candidates when both classes exist so
+      new occluders are not starved. The per-frame query cap defaults to 128
+      (0 disables; tuned from 64/128/256 measurements on a heavy converted
+      scene where 64/128 matched 256's culled-chunk count at lower query
+      cost) and clears occluded state for chunks that miss a slot
+      (frustum-only fallback).
+    - Contiguous visible chunks from the same static cache are merged back
+      into one instanced draw at flush time (in both main and shadow passes),
+      so complete or partially occluded caches keep large batches without
+      losing per-chunk occlusion/frustum granularity.
     - Occluded chunks skip only the main color draw. The independent shadow
       caster list still includes them whenever they intersect the shadow
       frustum, so shadows do not pop when the visible camera is blocked.
-      Transparent/alpha-tinted caches, custom shaders, interleaved
-      transparent/custom draw frames, and multi-viewport/sub-rect passes fall
-      back to frustum-only main-camera culling.
+      Transparent/alpha-tinted caches, custom shaders and multi-viewport/
+      sub-rect passes are never occlusion-skipped; opaque draws after the
+      first non-opaque draw are conservatively omitted as occluders for that
+      frame (frustum-only fallback for those draws).
     - `renderer3d-set-occlusion-culling`, `renderer3d-set-occlusion-chunk-size`
       and `renderer3d-set-occlusion-query-cap` tune/disable the stage; BEAL
       still owns static batch cache policy and dirty tracking.
+  - Visibility diagnostics: per-frame GPU counters are available through
+    `renderer3d-visibility-stats` (main commands, shadow commands, occlusion
+    queries issued, chunks occluded, chunks skipped, shadow cache chunks) and
+    `renderer3d-visibility-stat index` for tests/tools. The F6 visual profiler
+    overlay displays them on its `3D main ... shadow ...` line;
+    `test/renderer3d_visibility_probe.sh` runs a GPU regression probe that
+    verifies an occluded chunk is skipped while off-camera and occluded chunks
+    stay in the shadow caster list.
   - Draw-call merging/sorting: at GPU flush time, maximal runs of opaque
     built-in draws are sorted by shader/model/texture/state key and compatible
     dynamic commands are merged into one instanced draw; dynamic instance data
@@ -208,15 +237,29 @@ to the backend compiler).
   - `(renderer3d-create-primitive-batch-cache kind records dx dy dz)` -> cache id | nil
   - `(renderer3d-update-primitive-batch-cache cache-id kind records dx dy dz)` -> bool
   - `(renderer3d-draw-batch-cache cache-id texture-id force-triplanar)` -> bool
+  - `(renderer3d-draw-batch-cache-offset cache-id texture-id force-triplanar dx dy dz)`
+    -> bool — draw a cached batch translated by `(dx dy dz)` in the vertex
+    shader (`u_offset` in the built-in and shadow vertex shaders) without
+    rebuilding or re-uploading the cache.
+  - `(renderer3d-create-draw-plan entries)` -> plan id | nil — persistent
+    ordered native draw plan. `entries` is a flat staged list of
+    `cache-id texture-id force-triplanar` triples (the BEAL wrapper stages the
+    flat list for the host). A plan is drawn inside
+    `renderer3d-begin`/`renderer3d-end` with
+    `(renderer3d-draw-plan plan-id dx dy dz)` -> bool, applying the same
+    shader translation offset to every entry; release it with
+    `(renderer3d-free-draw-plan plan-id)`. Plans avoid per-frame BEAL list
+    traversal and host call setup for dense scenes and scrolling groups.
   - `(renderer3d-free-batch-cache cache-id)` -> bool
   - Use the create/update functions when the scene records change, then draw
     the cache each frame inside `renderer3d-begin`/`renderer3d-end`. The
     cache owns the transformed instance data and uploads it to the GPU once
     per update; draw-distance culling still applies per frame.
-  - `examples/lib/tscn-viewer.beal` uses static batch caches for loaded model,
-    texture, primitive and polygon groups; scene populate/replace bumps a
-    generation so existing caches update in place and stale groups are swept.
-    Scroll-block copies remain dynamic because their offset changes per frame.
+  - `examples/lib/tscn-viewer.beal` uses static batch caches and native draw
+    plans for loaded model, texture, primitive and polygon groups; scene
+    populate/replace bumps a generation so existing caches update in place and
+    stale groups are swept. Scroll-block groups reuse one cached plan with a
+    per-frame shader offset instead of staging records in BEAL.
 - `(renderer3d-load-texture path)` -> texture id | nil (PNG via stb_image,
   cached by path), `(renderer3d-free-texture id)`
 - `(renderer3d-draw-primitive-textured kind texture-id x y z sx sy sz yaw pitch roll r g b a)`
@@ -262,7 +305,7 @@ to the backend compiler).
   units for static batch occlusion chunks (default 16, clamped 1..512;
   existing caches rebuild their chunks).
 - `(renderer3d-set-occlusion-query-cap cap)` — maximum occlusion queries
-  issued per frame (default 256, clamped 0..1024; `0` disables chunk
+  issued per frame (default 128, clamped 0..1024; `0` disables chunk
   occlusion and uses frustum-only culling).
 - `(renderer3d-set-fog r g b start end)` / `(renderer3d-clear-fog)` — GLSL
   distance fog blended toward color `(r g b)` between `start` and `end` world
@@ -275,12 +318,17 @@ to the backend compiler).
 - Animation:
   - `(renderer3d-model-animations id)` -> list of animation names
   - `(renderer3d-set-model-animation id name time)` — set per-model animation
-    and pose time in seconds (nil name resets to bind pose)
+    and pose time in seconds (nil/empty name resets to bind pose). Clip-name
+    lookup, numeric-index fallback and loop-time wrapping happen in the C
+    renderer binding, so hot playback does not rebuild clip-name lists in
+    BEAL every frame.
 
 ### Shader feature coverage
 
 - **Built-in modes:** `hit-fx` invert flash, `scroll` UV offset, unlit, and the
   default lit textured/colored material path are implemented in GLSL ES 3.00.
+  Built-in and shadow vertex shaders also accept the per-draw translation
+  uniform `u_offset` used by batch-cache offset draws and draw plans.
 - **Programmable shaders:** custom `.vert`/`.frag` pairs can replace those
   modes for a draw via `renderer3d-load-shader` / `renderer3d-set-shader`; the
   engine reflects arbitrary custom uniforms and supplies the standard

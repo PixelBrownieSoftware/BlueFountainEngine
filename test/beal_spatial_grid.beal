@@ -1,0 +1,181 @@
+; Headless tests for the reusable BEAL uniform spatial grid library.
+; Run via test/test_headless.sh or:
+;   ./build/game --headless --ticks 1 test/beal_spatial_grid.beal
+
+(load-file "beal/core.beal")
+(load-file "beal/prelude.beal")
+(load-file "examples/lib/spatial-grid.beal")
+
+(define (sg-test-contains? item items)
+  (cond
+    ((null? items) #f)
+    ((eq? item (car items)) #t)
+    (else (sg-test-contains? item (cdr items)))))
+
+(define (sg-test-all-contained? items expected)
+  (cond
+    ((null? expected) #t)
+    ((not (sg-test-contains? (car expected) items)) #f)
+    (else (sg-test-all-contained? items (cdr expected)))))
+
+(define (update dt)
+  (let ((grid (spatial-grid-create "test-grid" 10))
+        (grid2 (spatial-grid-create "other-grid" 16)))
+    (assert-equal (spatial-grid-name grid) "test-grid")
+    (assert-equal (spatial-grid-cell-size grid) 10)
+    (assert-equal (spatial-grid-count grid) 0)
+    (assert-equal (spatial-grid-max-radius grid) 0)
+    (assert-equal (spatial-grid-active-items grid) nil)
+
+    (let ((a (entity-create "a"))
+          (b (entity-create "b"))
+          (c (entity-create "c"))
+          (d (entity-create "d"))
+          (e (entity-create "e")))
+      (assert (eq? (spatial-grid-insert grid a 1 1) a))
+      (assert (eq? (spatial-grid-insert grid b 9 9 2) b))
+      (assert (eq? (spatial-grid-insert grid c 21 21 1) c))
+      (assert (eq? (spatial-grid-insert grid d -3 -2) d))
+      (assert (eq? (spatial-grid-insert grid e 5 5 6) e))
+      (assert-equal (spatial-grid-count grid) 5)
+      (assert-equal (spatial-grid-max-radius grid) 6)
+      (assert-equal (spatial-grid-item-cell-x a) 0)
+      (assert-equal (spatial-grid-item-cell-y a) 0)
+      (assert-equal (spatial-grid-item-cell-x c) 2)
+      (assert-equal (spatial-grid-item-cell-x d) -1)
+      (assert-equal (spatial-grid-item-cell-y d) -1)
+      (assert-equal (spatial-grid-item-active? a) #t)
+      (assert-equal (spatial-grid-item-x e) 5)
+      (assert-equal (spatial-grid-item-radius e) 6)
+
+      ; Re-inserting the same item in the same grid updates it in place.
+      (assert (eq? (spatial-grid-insert grid a 2 2 0) a))
+      (assert-equal (spatial-grid-count grid) 5)
+      (assert-equal (spatial-grid-item-x a) 2)
+      ; Inserting an already-owned item into another grid is rejected.
+      (assert (null? (spatial-grid-insert grid2 a 2 2)))
+      (assert-equal (length (spatial-grid-query-rect grid2 0 0 20 20)) 0)
+
+      ; Huge queries fall back to active-list scanning.
+      (assert-equal
+        (length (spatial-grid-query-rect grid -1000 -1000 2000 2000)) 5)
+      (assert-equal (length (spatial-grid-query-circle grid 0 0 1000)) 5)
+
+      ; Rect queries use exact overlap tests after cell lookup.
+      (let ((hits (spatial-grid-query-rect grid 0 0 10 10)))
+        (assert-equal (length hits) 3)
+        (assert (sg-test-all-contained? hits (list a b e))))
+      (let ((hits (spatial-grid-query-rect grid 0 0 5 5)))
+        (assert-equal (length hits) 2)
+        (assert (sg-test-all-contained? hits (list a e))))
+      (let ((hits (spatial-grid-query-rect grid 20 20 2 2)))
+        (assert-equal (length hits) 1)
+        (assert (eq? (car hits) c)))
+      ; Negative coordinates floor into negative cells correctly.
+      (let ((hits (spatial-grid-query-rect grid -4 -3 2 2)))
+        (assert-equal (length hits) 1)
+        (assert (eq? (car hits) d)))
+      ; Point query finds circles containing the point.
+      (let ((hits (spatial-grid-query-point grid 5 5)))
+        (assert-equal (length hits) 1)
+        (assert (eq? (car hits) e)))
+      (let ((hits (spatial-grid-query-circle grid 5 5 0)))
+        (assert-equal (length hits) 1)
+        (assert (eq? (car hits) e)))
+      ; Circle query returns overlapping circles, excluding distant items.
+      (let ((hits (spatial-grid-query-circle grid 9 9 1)))
+        (assert (sg-test-contains? b hits))
+        (assert-equal (length hits) 2))
+
+      ; Callback query avoids result-list allocation and matches list query.
+      (let ((state (entity-create "callback-state")))
+        (entity-set state "count" 0)
+        (spatial-grid-each-rect grid 0 0 10 10
+          (lambda (item)
+            (entity-set state "count" (+ 1 (entity-get state "count")))))
+        (assert-equal (entity-get state "count") 3)
+        (entity-set state "count" 0)
+        (spatial-grid-each-circle grid 5 5 0
+          (lambda (item)
+            (entity-set state "count" (+ 1 (entity-get state "count")))))
+        (assert-equal (entity-get state "count") 1)
+        (entity-set state "count" 0)
+        (spatial-grid-each-point grid 5 5
+          (lambda (item)
+            (entity-set state "count" (+ 1 (entity-get state "count")))))
+        (assert-equal (entity-get state "count") 1))
+
+      ; Neighbor query excludes the item itself.
+      (let ((near (spatial-grid-query-neighbors grid e)))
+        (assert (not (sg-test-contains? e near)))
+        (assert (sg-test-contains? a near)))
+
+      ; Updating across cells removes the item from its old bucket.
+      (assert (eq? (spatial-grid-update grid b 25 25 1) b))
+      (assert-equal (spatial-grid-item-cell-x b) 2)
+      (assert-equal (length (spatial-grid-query-rect grid 0 0 10 10)) 2)
+      (let ((hits (spatial-grid-query-rect grid 24 24 2 2)))
+        (assert-equal (length hits) 1)
+        (assert (eq? (car hits) b)))
+      ; Same-cell update stores new coordinates/radius without moving buckets.
+      (assert (eq? (spatial-grid-update grid b 26 26 1) b))
+      (assert-equal (spatial-grid-item-x b) 26)
+      (assert-equal (length (spatial-grid-query-rect grid 26 26 0 0)) 1)
+
+      ; Active iteration is O(active) and removing the current item is safe.
+      (let ((state (entity-create "active-state")))
+        (entity-set state "seen" 0)
+        (assert-equal (spatial-grid-each grid
+                        (lambda (item)
+                          (entity-set state "seen"
+                            (+ 1 (entity-get state "seen"))))) 5)
+        (assert-equal (entity-get state "seen") 5)
+        (assert-equal (length (spatial-grid-active-items grid)) 5)
+        (spatial-grid-each grid
+          (lambda (item)
+            (if (eq? item c) (spatial-grid-remove grid item) nil)))
+        (assert-equal (spatial-grid-count grid) 4)
+        (assert-equal (spatial-grid-item-active? c) #f)
+        (assert-equal (length (spatial-grid-query-rect grid 20 20 2 2)) 0))
+
+      ; Removing frees reserved fields and allows reuse in another grid.
+      (assert-equal (spatial-grid-remove grid a) #t)
+      (assert-equal (spatial-grid-remove grid a) #f)
+      (assert-equal (spatial-grid-item-active? a) #f)
+      (assert-equal (spatial-grid-item-grid-id a) nil)
+      (assert (eq? (spatial-grid-insert grid2 a 3 3 0) a))
+      (assert-equal (spatial-grid-count grid2) 1)
+      (assert-equal (spatial-grid-remove grid2 a) #t)
+
+      ; Max radius can be recomputed after removing the large item.
+      (assert-equal (spatial-grid-remove grid e) #t)
+      (assert-equal (spatial-grid-recompute-max-radius grid) 1)
+      (assert-equal (spatial-grid-max-radius grid) 1)
+      (assert-equal (length (spatial-grid-query-rect grid 0 0 10 10)) 0)
+      (let ((hits (spatial-grid-query-rect grid -4 -3 2 2)))
+        (assert-equal (length hits) 1)
+        (assert (eq? (car hits) d)))
+
+      ; Clearing resets every active item and allows fresh inserts.
+      (assert-equal (spatial-grid-clear grid) 2)
+      (assert-equal (spatial-grid-count grid) 0)
+      (assert-equal (spatial-grid-active-items grid) nil)
+      (assert-equal (spatial-grid-item-active? b) #f)
+      (assert (eq? (spatial-grid-insert grid b 5 5 1) b))
+      (assert-equal (spatial-grid-count grid) 1))
+
+    ; Grids keep separate state/counters.
+    (assert-equal (spatial-grid-count grid2) 0)
+    (let ((stats (spatial-grid-stats grid)))
+      (assert-equal (nth 1 (assoc "cell-size" stats)) 10)
+      (assert (> (nth 1 (assoc "queries" stats)) 0)))
+
+    ; Validation errors.
+    (guard (lambda (result) (assert-equal (nth 0 result) #f))
+      (spatial-grid-create "bad-size" 0))
+    (guard (lambda (result) (assert-equal (nth 0 result) #f))
+      (spatial-grid-create "bad-size" -4)))
+
+  (print "Spatial grid tests passed"))
+
+(define (render) nil)

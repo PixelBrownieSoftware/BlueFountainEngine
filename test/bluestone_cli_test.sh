@@ -186,6 +186,28 @@ test -s "$dir/winarm.exe"
 winarm_machine=$(od -An -tx1 -j68 -N2 "$dir/winarm.exe" | tr -d ' \n')
 test "$winarm_machine" = "64aa"
 
+# Mark-sweep GC handles long flat pair structures without overflowing its
+# mark worklist.
+cat >"$dir/gc-stack.beal" <<'EOF'
+(define (fill-long n acc)
+  (if (= n 0)
+      acc
+      (fill-long (- n 1) (cons (list n n) acc))))
+(define items (fill-long 300000 nil))
+(print (length items))
+(print (gc-collect))
+(print (length items))
+EOF
+"$bluestone" --elf "$dir/gc-stack.beal" "$dir/gc-stack" >"$dir/gc-stack-elf.out"
+grep -q '^ELF$' "$dir/gc-stack-elf.out"
+chmod +x "$dir/gc-stack"
+"$dir/gc-stack" >"$dir/gc-stack-run.out"
+if [ "$(sed -n '1p' "$dir/gc-stack-run.out")" != "300000" ] ||
+   [ "$(sed -n '3p' "$dir/gc-stack-run.out")" != "300000" ]; then
+    echo "GC mark-stack long-list stress test failed" >&2
+    exit 1
+fi
+
 # SHA-256 command and payload envelope commands.
 printf 'abc' >"$dir/abc.txt"
 "$bluestone" --sha256 "$dir/abc.txt" >"$dir/sha.out"

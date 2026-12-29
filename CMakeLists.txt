@@ -136,6 +136,12 @@ endif()
 if(TARGET SDL3::SDL3 AND UNIX)
     add_test(NAME PerformanceLogTest COMMAND sh "${CMAKE_SOURCE_DIR}/test/performance_log_test.sh" $<TARGET_FILE:game>)
     set_tests_properties(PerformanceLogTest PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+    add_test(NAME Renderer3DVisibilityProbe COMMAND sh "${CMAKE_SOURCE_DIR}/test/renderer3d_visibility_probe.sh" $<TARGET_FILE:game>)
+    set_tests_properties(Renderer3DVisibilityProbe PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        TIMEOUT 30
+        SKIP_RETURN_CODE 77)
 endif()
 
 add_test(NAME ProjectManifestTest COMMAND game --headless --ticks 1 --project test/fixtures/project-world)

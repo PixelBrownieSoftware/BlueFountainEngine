@@ -1,0 +1,28 @@
+; Headless regression test for native mark-sweep GC traversal on long pair
+; lists.  An old cdr-first mark worklist built up one pending car per list
+; element and overflowed the fixed mark stack around 262144 entries; marking
+; must handle much larger flat structures without stack growth proportional to
+; list length.
+; Run via test/test_headless.sh or:
+;   ./build/game --headless --ticks 1 test/beal_gc_mark_stack.beal
+
+(load-file "beal/core.beal")
+(load-file "beal/prelude.beal")
+
+(define (gc-test-fill n acc)
+  (if (= n 0)
+      acc
+      (gc-test-fill (- n 1) (cons (list n n) acc))))
+
+(define gc-test-items nil)
+
+(define (update dt)
+  (set! gc-test-items (gc-test-fill 300000 nil))
+  (assert-equal (length gc-test-items) 300000)
+  (assert (>= (gc-collect) 0))
+  (assert-equal (length gc-test-items) 300000)
+  (assert-equal (car (car gc-test-items)) 1)
+  (assert-equal (nth 1 (car gc-test-items)) 1)
+  (print "GC mark stack tests passed"))
+
+(define (render) nil)

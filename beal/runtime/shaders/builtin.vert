@@ -15,6 +15,7 @@ uniform mat4 u_viewproj;
 uniform mat4 u_light_vp;
 uniform int u_skinned;
 uniform int u_instanced;
+uniform vec3 u_offset;
 uniform highp sampler2D u_joints;
 out vec3 v_normal;
 out vec3 v_world_pos;
@@ -33,6 +34,7 @@ void main() {
     v_tint = vec4(1.0);
     if (u_instanced == 1) {
         model = mat4(a_inst0, a_inst1, a_inst2, a_inst3);
+        model[3].xyz += u_offset;
         v_tint = a_tint;
     }
     vec4 p = vec4(a_pos, 1.0);

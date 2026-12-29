@@ -1,0 +1,554 @@
+; 2D quadtree for static or unevenly distributed axis-aligned bounds (BEAL).
+;
+; Use this when objects are mostly static or clustered unevenly (level
+; geometry, platforms, buildings, props, sparse world chunks, visibility and
+; range queries). For fast-moving small objects such as bullets prefer the
+; uniform grid in examples/lib/spatial-grid.beal, which has cheaper updates.
+;
+; Items are entities with an axis-aligned bounding box (x y width height).
+; Each item lives in the deepest node that fully contains its bounds (or the
+; parent when it straddles a split). Insert/update/remove maintain item-node
+; links so updates do not require rebuilding the whole tree.
+;
+; Quick start:
+;   (define tree (quadtree-create "world" 0 0 4096 4096 8 6))
+;   (quadtree-insert tree platform x y w h)
+;   (quadtree-update tree platform new-x new-y w h) ; after moving/resizing
+;   (quadtree-each-rect tree cam-x cam-y cam-w cam-h draw-fn)
+;   (quadtree-remove tree platform)
+;
+; Bounds must fit inside the tree bounds; items outside are rejected (returns
+; nil, increments "rejected") rather than silently missed by queries. Reserved
+; item fields beginning with "__qt-" are managed by this library; do not write
+; them from game code. One quadtree membership per item at a time.
+;
+; API summary:
+;   quadtree-create name x y width height [capacity] [max-depth]
+;   quadtree-insert tree item x y width height
+;   quadtree-update tree item x y width height ; inserts if not active
+;   quadtree-remove tree item
+;   quadtree-clear tree
+;   quadtree-query-rect tree x y width height
+;   quadtree-each-rect tree x y width height fn
+;   quadtree-each tree fn                       ; all active items
+;   quadtree-items tree
+;   quadtree-count / bounds / stats
+;   quadtree-item-active? / item-x / item-y / item-width / item-height
+;
+; Query callbacks receive the item entity. Removing the current item from
+; inside quadtree-each is safe.
+
+; ---------------------------------------------------------------------------
+; Validation / ids
+; ---------------------------------------------------------------------------
+
+(define-persistent quadtree-id-counter (entity-create "quadtree-id-counter"))
+(define-persistent quadtree-id-counter-init
+  (entity-set quadtree-id-counter "next" 1))
+
+(define (quadtree-next-id)
+  (let ((id (entity-get quadtree-id-counter "next")))
+    (entity-set quadtree-id-counter "next" (+ id 1))
+    id))
+
+(define (quadtree-finite? value)
+  (and (number? value) (= value value)))
+
+(define (quadtree-check-tree tree label)
+  (if (or (not tree) (not (number? (entity-get tree "id"))))
+      (error (string-append "Quadtree: " label
+                            " expects a quadtree"))
+      #t))
+
+(define (quadtree-check-number value label)
+  (if (not (quadtree-finite? value))
+      (error (string-append "Quadtree: " label
+                            " must be a finite number"))
+      #t))
+
+(define (quadtree-rect-contains? ox oy ow oh ix iy iw ih)
+  (and (>= ix ox)
+       (>= iy oy)
+       (<= (+ ix iw) (+ ox ow))
+       (<= (+ iy ih) (+ oy oh))))
+
+(define (quadtree-rect-intersect? ax ay aw ah bx by bw bh)
+  (and (<= ax (+ bx bw))
+       (>= (+ ax aw) bx)
+       (<= ay (+ by bh))
+       (>= (+ ay ah) by)))
+
+; ---------------------------------------------------------------------------
+; Nodes / creation
+; ---------------------------------------------------------------------------
+
+(define (quadtree-node-create parent depth x y width height)
+  (let ((node (entity-create "quadtree-node")))
+    (entity-set node "parent" parent)
+    (entity-set node "depth" depth)
+    (entity-set node "x" x)
+    (entity-set node "y" y)
+    (entity-set node "w" width)
+    (entity-set node "h" height)
+    (entity-set node "items" nil)
+    (entity-set node "nw" nil)
+    (entity-set node "ne" nil)
+    (entity-set node "sw" nil)
+    (entity-set node "se" nil)
+    node))
+
+(define (quadtree-create name x y width height &optional (capacity 8)
+                                                       (max-depth 6))
+  (if (not (string? name))
+      (error "Quadtree: name must be a string")
+      nil)
+  (if (= (string-byte-length name) 0)
+      (error "Quadtree: name cannot be empty")
+      nil)
+  (quadtree-check-number x "x")
+  (quadtree-check-number y "y")
+  (quadtree-check-number width "width")
+  (quadtree-check-number height "height")
+  (if (or (<= width 0) (<= height 0))
+      (error "Quadtree: width and height must be greater than zero")
+      nil)
+  (if (not (and (integer? capacity) (>= capacity 1)))
+      (error "Quadtree: capacity must be a positive integer")
+      nil)
+  (if (not (and (integer? max-depth) (>= max-depth 0)))
+      (error "Quadtree: max-depth must be a non-negative integer")
+      nil)
+  (let* ((root (quadtree-node-create nil 0 x y width height))
+         (tree (entity-create (string-append "quadtree:" name))))
+    (entity-set tree "name" name)
+    (entity-set tree "id" (quadtree-next-id))
+    (entity-set tree "x" x)
+    (entity-set tree "y" y)
+    (entity-set tree "w" width)
+    (entity-set tree "h" height)
+    (entity-set tree "root" root)
+    (entity-set tree "capacity" capacity)
+    (entity-set tree "max-depth" max-depth)
+    (entity-set tree "count" 0)
+    (entity-set tree "inserts" 0)
+    (entity-set tree "updates" 0)
+    (entity-set tree "removals" 0)
+    (entity-set tree "queries" 0)
+    (entity-set tree "rejected" 0)
+    tree))
+
+(define (quadtree-node-split node)
+  (let* ((x (entity-get node "x"))
+         (y (entity-get node "y"))
+         (width (entity-get node "w"))
+         (height (entity-get node "h"))
+         (half-w (/ width 2))
+         (half-h (/ height 2))
+         (depth (+ 1 (entity-get node "depth"))))
+    (let ((nw (quadtree-node-create node depth x y half-w half-h))
+          (ne (quadtree-node-create node depth (+ x half-w) y half-w half-h))
+          (sw (quadtree-node-create node depth x (+ y half-h) half-w half-h))
+          (se (quadtree-node-create node depth (+ x half-w) (+ y half-h)
+                                     half-w half-h)))
+      (entity-set node "nw" nw)
+      (entity-set node "ne" ne)
+      (entity-set node "sw" sw)
+      (entity-set node "se" se)
+      node)))
+
+(define (quadtree-child-if-contains? node key ix iy iw ih)
+  (let ((child (entity-get node key)))
+    (if (and child
+             (quadtree-rect-contains?
+               (entity-get child "x") (entity-get child "y")
+               (entity-get child "w") (entity-get child "h")
+               ix iy iw ih))
+        child
+        nil)))
+
+(define (quadtree-node-child-containing node ix iy iw ih)
+  (if (null? (entity-get node "nw"))
+      nil
+      (let ((nw (quadtree-child-if-contains? node "nw" ix iy iw ih)))
+        (if nw
+            nw
+            (let ((ne (quadtree-child-if-contains? node "ne" ix iy iw ih)))
+              (if ne
+                  ne
+                  (let ((sw (quadtree-child-if-contains?
+                              node "sw" ix iy iw ih)))
+                    (if sw
+                        sw
+                        (quadtree-child-if-contains?
+                          node "se" ix iy iw ih)))))))))
+
+(define (quadtree-list-remove item items)
+  (cond
+    ((null? items) nil)
+    ((eq? (car items) item) (cdr items))
+    (else (cons (car items) (quadtree-list-remove item (cdr items))))))
+
+; ---------------------------------------------------------------------------
+; Node insertion and splitting
+; ---------------------------------------------------------------------------
+
+(define (quadtree-node-redistribute node items capacity max-depth keep)
+  (if (null? items)
+      (begin
+        (entity-set node "items" keep)
+        keep)
+      (let* ((item (car items))
+             (ix (entity-get item "__qt-x"))
+             (iy (entity-get item "__qt-y"))
+             (iw (entity-get item "__qt-w"))
+             (ih (entity-get item "__qt-h"))
+             (child (quadtree-node-child-containing node ix iy iw ih)))
+        (if child
+            (begin
+              (entity-set item "__qt-node" child)
+              (quadtree-node-insert-existing
+                child item ix iy iw ih capacity max-depth)
+              (quadtree-node-redistribute node (cdr items)
+                                          capacity max-depth keep))
+            (quadtree-node-redistribute node (cdr items)
+                                        capacity max-depth (cons item keep))))))
+
+(define (quadtree-node-maybe-split node capacity max-depth)
+  (if (and (not (entity-get node "nw"))
+           (< (entity-get node "depth") max-depth)
+           (> (length (entity-get node "items")) capacity))
+      (begin
+        (quadtree-node-split node)
+        (let ((items (entity-get node "items")))
+          (entity-set node "items" nil)
+          (quadtree-node-redistribute node items capacity max-depth nil)))
+      nil))
+
+(define (quadtree-node-insert-existing node item ix iy iw ih capacity max-depth)
+  (let ((child (quadtree-node-child-containing node ix iy iw ih)))
+    (if child
+        (quadtree-node-insert-existing child item ix iy iw ih
+                                       capacity max-depth)
+        (begin
+          (entity-set node "items" (cons item (entity-get node "items")))
+          (entity-set item "__qt-node" node)
+          (quadtree-node-maybe-split node capacity max-depth)
+          item))))
+
+; ---------------------------------------------------------------------------
+; Insert / update / remove
+; ---------------------------------------------------------------------------
+
+(define (quadtree-bounds-valid? tree x y width height)
+  (and (quadtree-rect-contains?
+         (entity-get tree "x") (entity-get tree "y")
+         (entity-get tree "w") (entity-get tree "h")
+         x y width height)))
+
+(define (quadtree-insert tree item x y width height)
+  (quadtree-check-tree tree "insert")
+  (quadtree-check-number x "x")
+  (quadtree-check-number y "y")
+  (quadtree-check-number width "width")
+  (quadtree-check-number height "height")
+  (if (or (< width 0) (< height 0))
+      (error "Quadtree: width and height cannot be negative")
+      nil)
+  (if (entity-get item "__qt-active")
+      (if (= (entity-get item "__qt-tree-id") (entity-get tree "id"))
+          (quadtree-update tree item x y width height)
+          (begin
+            (entity-set tree "rejected"
+              (+ 1 (entity-get tree "rejected")))
+            nil))
+      (if (not (quadtree-bounds-valid? tree x y width height))
+          (begin
+            (entity-set tree "rejected"
+              (+ 1 (entity-get tree "rejected")))
+            nil)
+          (begin
+            (entity-set item "__qt-tree-id" (entity-get tree "id"))
+            (entity-set item "__qt-active" #t)
+            (entity-set item "__qt-x" x)
+            (entity-set item "__qt-y" y)
+            (entity-set item "__qt-w" width)
+            (entity-set item "__qt-h" height)
+            (entity-set item "__qt-node" nil)
+            (entity-set tree "count" (+ 1 (entity-get tree "count")))
+            (entity-set tree "inserts" (+ 1 (entity-get tree "inserts")))
+            (quadtree-node-insert-existing
+              (entity-get tree "root") item x y width height
+              (entity-get tree "capacity") (entity-get tree "max-depth"))
+            item))))
+
+(define (quadtree-remove tree item)
+  (quadtree-check-tree tree "remove")
+  (if (or (not (entity-get item "__qt-active"))
+          (not (= (entity-get item "__qt-tree-id") (entity-get tree "id"))))
+      #f
+      (let ((node (entity-get item "__qt-node")))
+        (if node
+            (entity-set node "items"
+              (quadtree-list-remove item (entity-get node "items")))
+            nil)
+        (entity-set item "__qt-tree-id" nil)
+        (entity-set item "__qt-active" #f)
+        (entity-set item "__qt-node" nil)
+        (entity-set item "__qt-x" nil)
+        (entity-set item "__qt-y" nil)
+        (entity-set item "__qt-w" nil)
+        (entity-set item "__qt-h" nil)
+        (entity-set tree "count" (- (entity-get tree "count") 1))
+        (entity-set tree "removals" (+ 1 (entity-get tree "removals")))
+        #t)))
+
+(define (quadtree-update tree item x y width height)
+  (quadtree-check-tree tree "update")
+  (quadtree-check-number x "x")
+  (quadtree-check-number y "y")
+  (quadtree-check-number width "width")
+  (quadtree-check-number height "height")
+  (if (or (< width 0) (< height 0))
+      (error "Quadtree: width and height cannot be negative")
+      nil)
+  (if (not (quadtree-bounds-valid? tree x y width height))
+      (begin
+        (entity-set tree "rejected"
+          (+ 1 (entity-get tree "rejected")))
+        nil)
+      (if (not (entity-get item "__qt-active"))
+          (quadtree-insert tree item x y width height)
+          (if (not (= (entity-get item "__qt-tree-id")
+                      (entity-get tree "id")))
+              (begin
+                (entity-set tree "rejected"
+                  (+ 1 (entity-get tree "rejected")))
+                nil)
+              (begin
+                ; Preserve membership validation before remove/reinsert.
+                (quadtree-remove tree item)
+                (entity-set tree "updates"
+                  (+ 1 (entity-get tree "updates")))
+                (quadtree-insert tree item x y width height))))))
+
+(define (quadtree-collect-node node acc)
+  (if (null? node)
+      acc
+      (let* ((items (entity-get node "items"))
+             (acc2 (quadtree-collect-items items acc))
+             (nw (entity-get node "nw")))
+        (if nw
+            (let* ((acc3 (quadtree-collect-node nw acc2))
+                   (acc4 (quadtree-collect-node (entity-get node "ne") acc3))
+                   (acc5 (quadtree-collect-node (entity-get node "sw") acc4)))
+              (quadtree-collect-node (entity-get node "se") acc5))
+            acc2))))
+
+(define (quadtree-collect-items items acc)
+  (if (null? items)
+      acc
+      (quadtree-collect-items (cdr items) (cons (car items) acc))))
+
+(define (quadtree-clear-items-loop items cleared)
+  (if (null? items)
+      cleared
+      (let ((item (car items)))
+        (entity-set item "__qt-tree-id" nil)
+        (entity-set item "__qt-active" #f)
+        (entity-set item "__qt-node" nil)
+        (entity-set item "__qt-x" nil)
+        (entity-set item "__qt-y" nil)
+        (entity-set item "__qt-w" nil)
+        (entity-set item "__qt-h" nil)
+        (quadtree-clear-items-loop (cdr items) (+ cleared 1)))))
+
+(define (quadtree-clear tree)
+  (quadtree-check-tree tree "clear")
+  (let* ((items (quadtree-collect-node (entity-get tree "root") nil))
+         (cleared (quadtree-clear-items-loop items 0))
+         (root (quadtree-node-create
+                 nil 0
+                 (entity-get tree "x") (entity-get tree "y")
+                 (entity-get tree "w") (entity-get tree "h"))))
+    (entity-set tree "root" root)
+    (entity-set tree "count" 0)
+    cleared))
+
+; ---------------------------------------------------------------------------
+; Queries / iteration
+; ---------------------------------------------------------------------------
+
+(define (quadtree-item-rect-intersect? item qx qy qw qh)
+  (quadtree-rect-intersect?
+    (entity-get item "__qt-x") (entity-get item "__qt-y")
+    (entity-get item "__qt-w") (entity-get item "__qt-h")
+    qx qy qw qh))
+
+(define (quadtree-items-query-loop items qx qy qw qh acc)
+  (if (null? items)
+      acc
+      (let ((item (car items)))
+        (if (quadtree-item-rect-intersect? item qx qy qw qh)
+            (quadtree-items-query-loop (cdr items) qx qy qw qh
+                                       (cons item acc))
+            (quadtree-items-query-loop (cdr items) qx qy qw qh acc)))))
+
+(define (quadtree-node-query node qx qy qw qh acc)
+  (if (not (quadtree-rect-intersect?
+             (entity-get node "x") (entity-get node "y")
+             (entity-get node "w") (entity-get node "h")
+             qx qy qw qh))
+      acc
+      (let* ((acc2 (quadtree-items-query-loop
+                     (entity-get node "items") qx qy qw qh acc))
+             (nw (entity-get node "nw")))
+        (if nw
+            (let* ((acc3 (quadtree-node-query nw qx qy qw qh acc2))
+                   (acc4 (quadtree-node-query
+                           (entity-get node "ne") qx qy qw qh acc3))
+                   (acc5 (quadtree-node-query
+                           (entity-get node "sw") qx qy qw qh acc4)))
+              (quadtree-node-query
+                (entity-get node "se") qx qy qw qh acc5))
+            acc2))))
+
+(define (quadtree-query-rect tree qx qy qw qh)
+  (quadtree-check-tree tree "query-rect")
+  (quadtree-check-number qx "query x")
+  (quadtree-check-number qy "query y")
+  (quadtree-check-number qw "query width")
+  (quadtree-check-number qh "query height")
+  (if (or (< qw 0) (< qh 0))
+      (error "Quadtree: query width/height cannot be negative")
+      nil)
+  (entity-set tree "queries" (+ 1 (entity-get tree "queries")))
+  (if (not (quadtree-rect-intersect?
+             (entity-get tree "x") (entity-get tree "y")
+             (entity-get tree "w") (entity-get tree "h")
+             qx qy qw qh))
+      nil
+      (reverse
+        (quadtree-node-query (entity-get tree "root")
+                             qx qy qw qh nil))))
+
+(define (quadtree-items-each-loop items qx qy qw qh fn count)
+  (if (null? items)
+      count
+      (let ((item (car items)))
+        (if (quadtree-item-rect-intersect? item qx qy qw qh)
+            (begin
+              (fn item)
+              (quadtree-items-each-loop (cdr items) qx qy qw qh fn
+                                        (+ count 1)))
+            (quadtree-items-each-loop (cdr items) qx qy qw qh fn count)))))
+
+(define (quadtree-node-each node qx qy qw qh fn count)
+  (if (not (quadtree-rect-intersect?
+             (entity-get node "x") (entity-get node "y")
+             (entity-get node "w") (entity-get node "h")
+             qx qy qw qh))
+      count
+      (let* ((count2 (quadtree-items-each-loop
+                       (entity-get node "items") qx qy qw qh fn count))
+             (nw (entity-get node "nw")))
+        (if nw
+            (let* ((count3 (quadtree-node-each nw qx qy qw qh fn count2))
+                   (count4 (quadtree-node-each
+                             (entity-get node "ne") qx qy qw qh fn count3))
+                   (count5 (quadtree-node-each
+                             (entity-get node "sw") qx qy qw qh fn count4)))
+              (quadtree-node-each
+                (entity-get node "se") qx qy qw qh fn count5))
+            count2))))
+
+(define (quadtree-each-rect tree qx qy qw qh fn)
+  (quadtree-check-tree tree "each-rect")
+  (if (not (callable? fn))
+      (error "Quadtree: each-rect callback must be callable")
+      nil)
+  (quadtree-check-number qx "query x")
+  (quadtree-check-number qy "query y")
+  (quadtree-check-number qw "query width")
+  (quadtree-check-number qh "query height")
+  (if (or (< qw 0) (< qh 0))
+      (error "Quadtree: query width/height cannot be negative")
+      nil)
+  (entity-set tree "queries" (+ 1 (entity-get tree "queries")))
+  (if (not (quadtree-rect-intersect?
+             (entity-get tree "x") (entity-get tree "y")
+             (entity-get tree "w") (entity-get tree "h")
+             qx qy qw qh))
+      0
+      (quadtree-node-each (entity-get tree "root")
+                          qx qy qw qh fn 0)))
+
+(define (quadtree-items-loop items fn count)
+  (if (null? items)
+      count
+      (let ((item (car items)))
+        (fn item)
+        (quadtree-items-loop (cdr items) fn (+ count 1)))))
+
+(define (quadtree-node-each-all node fn count)
+  (if (null? node)
+      count
+      (let* ((count2 (quadtree-items-loop
+                       (entity-get node "items") fn count))
+             (nw (entity-get node "nw")))
+        (if nw
+            (let* ((count3 (quadtree-node-each-all nw fn count2))
+                   (count4 (quadtree-node-each-all
+                             (entity-get node "ne") fn count3))
+                   (count5 (quadtree-node-each-all
+                             (entity-get node "sw") fn count4)))
+              (quadtree-node-each-all
+                (entity-get node "se") fn count5))
+            count2))))
+
+(define (quadtree-each tree fn)
+  (quadtree-check-tree tree "each")
+  (if (not (callable? fn))
+      (error "Quadtree: each callback must be callable")
+      nil)
+  (if (<= (entity-get tree "count") 0)
+      0
+      (quadtree-node-each-all (entity-get tree "root") fn 0)))
+
+(define (quadtree-items tree)
+  (quadtree-check-tree tree "items")
+  (reverse (quadtree-collect-node (entity-get tree "root") nil)))
+
+; ---------------------------------------------------------------------------
+; Inspection / stats
+; ---------------------------------------------------------------------------
+
+(define (quadtree-name tree) (entity-get tree "name"))
+(define (quadtree-count tree) (entity-get tree "count"))
+(define (quadtree-capacity tree) (entity-get tree "capacity"))
+(define (quadtree-max-depth tree) (entity-get tree "max-depth"))
+(define (quadtree-bounds tree)
+  (list (entity-get tree "x") (entity-get tree "y")
+        (entity-get tree "w") (entity-get tree "h")))
+(define (quadtree-item-active? item)
+  (if (entity-get item "__qt-active") #t #f))
+(define (quadtree-item-x item) (entity-get item "__qt-x"))
+(define (quadtree-item-y item) (entity-get item "__qt-y"))
+(define (quadtree-item-width item) (entity-get item "__qt-w"))
+(define (quadtree-item-height item) (entity-get item "__qt-h"))
+(define (quadtree-item-tree-id item) (entity-get item "__qt-tree-id"))
+
+(define (quadtree-stats tree)
+  (list
+    (list "name" (entity-get tree "name"))
+    (list "x" (entity-get tree "x"))
+    (list "y" (entity-get tree "y"))
+    (list "w" (entity-get tree "w"))
+    (list "h" (entity-get tree "h"))
+    (list "capacity" (entity-get tree "capacity"))
+    (list "max-depth" (entity-get tree "max-depth"))
+    (list "count" (entity-get tree "count"))
+    (list "inserts" (entity-get tree "inserts"))
+    (list "updates" (entity-get tree "updates"))
+    (list "removals" (entity-get tree "removals"))
+    (list "queries" (entity-get tree "queries"))
+    (list "rejected" (entity-get tree "rejected"))))

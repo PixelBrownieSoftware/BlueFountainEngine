@@ -264,7 +264,21 @@ typedef struct {
 typedef struct {
     int cache_index;
     int chunk_index;
+    int last_query_frame;
+    float importance;
 } R3DOcclusionCandidate;
+
+typedef struct {
+    int cache_id;
+    int texture_id;
+    int force_triplanar;
+} R3DDrawPlanEntry;
+
+typedef struct {
+    bool active;
+    R3DDrawPlanEntry *entries;
+    int count;
+} R3DDrawPlan;
 
 typedef struct {
     bool active;
@@ -295,7 +309,7 @@ typedef enum {
 typedef struct {
     int model, viewproj, skinned, joints, texture;
     int has_texture, color, shader_mode, invert, uv_scroll;
-    int unlit, ambient, light_dir, light_color, instanced;
+    int unlit, ambient, light_dir, light_color, instanced, offset;
     int triplanar;
     int shadow_map, shadows_enabled, light_vp, shadow_texel;
     int cam_pos, fog_color, fog_range, fog_enabled;
@@ -351,6 +365,7 @@ typedef struct {
     float shader_invert;
     float scroll_u;
     float scroll_v;
+    float offset[3];
 } R3DDrawCommand;
 
 struct Renderer3D {
@@ -429,6 +444,11 @@ struct Renderer3D {
     R3DOcclusionCandidate *occlusion_candidates;
     int occlusion_candidate_count;
     int occlusion_candidate_capacity;
+    int vis_main_commands;
+    int vis_shadow_commands;
+    int vis_chunks_occluded;
+    int vis_chunks_skipped;
+    int vis_shadow_chunks;
     unsigned int gpu_program;
     unsigned int gpu_joint_tex;
     int gpu_joint_capacity;
@@ -441,6 +461,9 @@ struct Renderer3D {
     R3DBatchCache *batch_caches;
     int batch_cache_count;
     int batch_cache_capacity;
+    R3DDrawPlan *draw_plans;
+    int draw_plan_count;
+    int draw_plan_capacity;
     /* BEAL-supplied built-in GLSL sources: [slot][0=vertex,1=fragment].
      * Slots: 0 main/standard, 1 sky, 2 shadow. */
     char *builtin_shader_sources[3][2];
@@ -501,11 +524,11 @@ void r3d_gpu_draw_model(Renderer3D *r, const R3DModel *model, const Mat4 *model_
 void r3d_gpu_draw_model_instanced(Renderer3D *r, const R3DModel *model,
                                   unsigned int instance_vbo, int instance_offset,
                                   int count, unsigned int gl_texture_override,
-                                  int force_triplanar);
+                                  int force_triplanar, const float offset[3]);
 bool r3d_gpu_shadow_begin(Renderer3D *r, const Mat4 *light_vp, int size);
 void r3d_gpu_shadow_draw_model(Renderer3D *r, const R3DModel *model,
                                unsigned int instance_vbo, int instance_offset,
-                               int count);
+                               int count, const float offset[3]);
 void r3d_gpu_shadow_end(Renderer3D *r);
 void r3d_gpu_issue_occlusion_queries(Renderer3D *r);
 void r3d_gpu_delete_query(unsigned int query);

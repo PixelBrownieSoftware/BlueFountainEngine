@@ -216,6 +216,9 @@
   (vp-test-assert (vp-test-has-prefix? "Heap live 2.4MB  used 1.1MB  alloc/frame update 100  render 50"
             (entity-get vp-test-state "texts"))
           "overlay should show heap and per-frame allocations")
+  (vp-test-assert (vp-test-has-prefix? "3D main 0  shadow 0  queries 0"
+            (entity-get vp-test-state "texts"))
+          "overlay should show 3D visibility diagnostics")
 
   ; A second window should detect a different dominant stage and >=50 ms frames.
   (vp-test-set "clock" 0)

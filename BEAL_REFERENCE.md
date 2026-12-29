@@ -402,8 +402,9 @@ bindings `(key)`, `(mouse)`, `(gamepad)`, `(axis axis dir threshold)`.
 `renderer-present`, `renderer-size`, `renderer-set-size`, `renderer-clear`,
 `renderer-load-texture`, `renderer-load-palette-texture`,
 `renderer-gradient-atlas`, `renderer-free-texture`, `renderer-draw-texture`,
-`renderer-draw-texture-region`, `renderer-draw-rect`, `renderer-draw-line`,
-`renderer-draw-text`, `renderer-draw-batch`, `renderer-set-font`,
+`renderer-draw-texture-region`, `renderer-draw-rect`, `renderer-draw-triangle`,
+`renderer-draw-line`, `renderer-draw-text`, `renderer-draw-batch`,
+`renderer-set-font`,
 `renderer-reset-font`, `renderer-push-default-font`, `renderer-pop-font`,
 `renderer-mouse-pos`, `renderer-set-cursor`, `renderer-image-size`, `renderer-image-pixel`,
 `renderer-window-mode`,
@@ -454,6 +455,7 @@ transforms) through the generic C vector rasterizer primitive.
 `renderer3d-set-ignore-unlit`, `renderer3d-set-shadows`,
 `renderer3d-set-shadow-range`, `renderer3d-set-occlusion-culling`,
 `renderer3d-set-occlusion-chunk-size`, `renderer3d-set-occlusion-query-cap`,
+`renderer3d-visibility-stats`, `renderer3d-visibility-stat`,
 `renderer3d-draw-model`,
 `renderer3d-draw-model-textured`, `renderer3d-create-mesh`,
 `renderer3d-draw-primitive`, `renderer3d-draw-model-batch`,
@@ -466,15 +468,30 @@ Static batch caches upload transformed instance data to the GPU once per
 update: `renderer3d-create-batch-cache`, `renderer3d-update-batch-cache`,
 `renderer3d-create-primitive-batch-cache`,
 `renderer3d-update-primitive-batch-cache`, `renderer3d-draw-batch-cache`,
-`renderer3d-free-batch-cache`. Call update only when the scene records change
-and draw the cache each frame inside `renderer3d-begin`/`renderer3d-end`.
+`renderer3d-draw-batch-cache-offset`, `renderer3d-free-batch-cache`.
+`(renderer3d-batch-cache-opaque? cache-id texture-id)` reports whether that
+cache/texture draw takes the opaque fast path (used by `tscn-viewer` to put
+opaque plan entries before alpha batches so the opaque prefix covers all
+occluders). `renderer3d-create-draw-plan`, `renderer3d-draw-plan` and
+`renderer3d-free-draw-plan` store an ordered native list of batch-cache draws
+(optional per-draw `dx dy dz` shader translation). Call update only when the
+scene records change and draw the cache or plan each frame inside
+`renderer3d-begin`/`renderer3d-end`.
 Opaque static caches are chunked spatially and conservatively occlusion-culled
 on the GPU when supported: `(renderer3d-set-occlusion-culling #t|#f)` toggles
 the stage (default on), `(renderer3d-set-occlusion-chunk-size size)` sets the
 XZ grid size (default 16 world units), and
-`(renderer3d-set-occlusion-query-cap cap)` caps queries per frame (default 256,
-`0` disables). Occluded chunks still cast shadows; transparent/custom-shader
-caches and sub-viewport passes fall back to frustum-only culling.
+`(renderer3d-set-occlusion-query-cap cap)` caps queries per frame (default 128,
+`0` disables; candidates are scheduled fairly with least-recently-queried and
+larger projected chunks first, reserving a quarter of the budget for visible
+candidates when both classes exist). Occluded chunks still cast shadows;
+transparent/custom-shader caches and sub-viewport passes fall back to
+frustum-only culling.
+`(renderer3d-visibility-stats)` returns the last GPU frame's counters as
+`(main-commands shadow-commands occlusion-queries chunks-occluded
+chunks-skipped shadow-cache-chunks)` (zeros when inactive/unavailable), and
+`(renderer3d-visibility-stat index)` returns one counter; the F6 visual
+profiler overlay shows these diagnostics.
 
 Custom GLSL shaders: `(renderer3d-load-shader name vert-path frag-path)`
 loads/compiles a GLSL ES 3.00 pair using the standard `a_*` attribute and
@@ -537,7 +554,7 @@ your camera each tick.
 | `examples/lib/colour-picker.beal` | HSV colour picker using procedural gradient atlas |
 | `examples/lib/input.beal` | Key/mouse/gamepad constants |
 | `examples/lib/input-actions.beal` | Multi-source binding model/matching/labels |
-| `examples/lib/camera2d.beal`, `camera3d.beal`, `math3d.beal` | Camera and 3D math helpers |
+| `examples/lib/camera2d.beal`, `camera3d.beal`, `math3d.beal` | Camera and 3D math helpers (including `camera2d-visible-rect`) |
 | `examples/lib/level-file.beal`, `level3d-file.beal` | 2D/3D level formats |
 | `examples/lib/tscn.beal` | `bfe-tscn-v1` converted Godot scene accessors and validation |
 | `examples/lib/tscn-convert.beal` | Pure BEAL `.tscn` parser/converter and project generator |
@@ -552,6 +569,14 @@ your camera each tick.
 | `examples/lib/speech-bubble.beal` | Chamfered speech bubbles with wrapping/typewriter |
 | `examples/lib/cutscene.beal`, `cutscene-playback.beal` | `bfe-cutscene-v1` format/runtime |
 | `examples/lib/object-pool.beal` | Preallocated entity pool, intrusive free list, policies, generations, hooks/stats |
+| `examples/lib/spatial-grid.beal` | Uniform spatial grid/hash for dynamic 2D points/circles, exact queries, callback iterations and active-list helpers |
+| `examples/lib/quadtree.beal` | 2D AABB quadtree for static/uneven worlds with insert/update/remove, rect queries and callbacks |
+| `examples/lib/collision3d.beal` | 3D collision primitives: AABB/sphere/capsule overlap and penetration, rays, swept AABB, entity shape helpers |
+| `examples/lib/spatial-grid3d.beal` | Uniform 3D spatial hash for dynamic spheres/points with AABB/sphere/segment/ray queries and callbacks |
+| `examples/lib/octree3d.beal` | 3D AABB octree for static/uneven worlds with insert/update/remove, AABB and ray queries |
+| `examples/lib/character-controller3d.beal` | Kinematic vertical-capsule character controller: gravity, jump, walls/floors/ceilings, look, list/octree/grid worlds |
+| `examples/lib/raycast3d.beal` | 3D raycasting against AABB lists, entities, octrees and grids with hit normals, LOS and camera rays |
+| `examples/lib/trigger3d.beal` | 3D AABB/sphere trigger volumes with enter/stay/exit state and callbacks |
 | `examples/lib/bullet-hell.beal` | Data-driven bullet-hell runtime: attack patterns (shoot/ring/spiral/scatter/repeat/wait/move/box), pooled bullets, grazing/collision callbacks and flat 3D draw records |
 | `examples/lib/world_workbench.beal` | Worlds config (`worlds.beal`), manifest/test/passive-data discovery, declarative actions, structured test runner bridge |
 | `examples/lib/data_editor.beal` | Structural passive-data editor with validation and source-span preserving saves |

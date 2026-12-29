@@ -14,8 +14,15 @@
 ; Instruction word: (opcode << 24) | (a << 16) | (b << 8) | c.
 ; Jumps and branches emit a second word containing the absolute target index.
 
+(define rvasm-error-hook nil)
+
+(define (rvasm-raise message)
+  (if (not (null? rvasm-error-hook))
+      (rvasm-error-hook message)
+      (error message)))
+
 (define (rvasm-error message)
-  (error (string-append "RVASM: " message)))
+  (rvasm-raise (string-append "RVASM: " message)))
 
 (define rvasm-gc-hook nil)
 

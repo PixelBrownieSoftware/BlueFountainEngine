@@ -1,0 +1,161 @@
+; Headless tests for the reusable BEAL 3D trigger library.
+; Run via test/test_headless.sh or:
+;   ./build/game --headless --ticks 1 test/beal_trigger3d.beal
+
+(load-file "beal/core.beal")
+(load-file "beal/prelude.beal")
+(load-file "examples/lib/collision3d.beal")
+(load-file "examples/lib/trigger3d.beal")
+
+(define t3-test-state (entity-create "t3-test-state"))
+
+(define (t3-test-on-enter trigger entity)
+  (entity-set t3-test-state "enters"
+    (+ 1 (entity-get t3-test-state "enters")))
+  (entity-set t3-test-state "last-enter" entity))
+
+(define (t3-test-on-exit trigger entity)
+  (entity-set t3-test-state "exits"
+    (+ 1 (entity-get t3-test-state "exits")))
+  (entity-set t3-test-state "last-exit" entity))
+
+(define (t3-test-make-entity name x y z radius)
+  (let ((entity (entity-create name)))
+    (entity-set entity "x" x)
+    (entity-set entity "y" y)
+    (entity-set entity "z" z)
+    (entity-set entity "radius" radius)
+    entity))
+
+(define (update dt)
+  (let ((trigger (trigger3d-create "zone"))
+        (a (t3-test-make-entity "a" 0 1 0 0.5))
+        (b (t3-test-make-entity "b" 5 1 0 0.5))
+        (c (entity-create "c")))
+    (entity-set c "x" 1)
+    (entity-set c "y" 1)
+    (entity-set c "z" 1)
+    (entity-set c "collision-size" (list 2 2 2))
+
+    (assert-equal (trigger3d-name trigger) "zone")
+    (assert-equal (trigger3d-kind trigger) "none")
+    (assert (trigger3d-enabled? trigger))
+    (assert (not (trigger3d-once? trigger)))
+
+    (trigger3d-set-aabb trigger -2 0 -2 2 3 2)
+    (trigger3d-set-on-enter trigger t3-test-on-enter)
+    (trigger3d-set-on-exit trigger t3-test-on-exit)
+    (assert-equal (trigger3d-kind trigger) "aabb")
+    (assert-equal (trigger3d-shape trigger) (list -2 0 -2 2 3 2))
+    (assert (trigger3d-overlaps-sphere? trigger 0 1 0 0.5))
+    (assert (not (trigger3d-overlaps-sphere? trigger 5 1 0 0.5)))
+    (assert (trigger3d-overlaps-aabb? trigger -1 1 -1 1 2 1))
+    (assert (trigger3d-overlaps-entity? trigger a))
+    (assert (not (trigger3d-overlaps-entity? trigger b)))
+    (assert (trigger3d-overlaps-entity? trigger c))
+
+    (entity-set t3-test-state "enters" 0)
+    (entity-set t3-test-state "exits" 0)
+    (entity-set t3-test-state "last-enter" nil)
+    (entity-set t3-test-state "last-exit" nil)
+
+    ; First update enters a only.
+    (trigger3d-update trigger (list a b))
+    (assert-equal (trigger3d-inside-count trigger) 1)
+    (assert (trigger3d-inside-entity? trigger a))
+    (assert (trigger3d-entered-entity? trigger a))
+    (assert-equal (length (trigger3d-entered trigger)) 1)
+    (assert-equal (length (trigger3d-exited trigger)) 0)
+    (assert-equal (entity-get t3-test-state "enters") 1)
+    (assert (eq? (entity-get t3-test-state "last-enter") a))
+
+    ; Second update: a stays, no events.
+    (trigger3d-update trigger (list a b))
+    (assert-equal (length (trigger3d-entered trigger)) 0)
+    (assert-equal (length (trigger3d-exited trigger)) 0)
+    (assert-equal (entity-get t3-test-state "enters") 1)
+    (assert-equal (trigger3d-update-count trigger) 2)
+
+    ; b enters; duplicate candidate entries must not duplicate events.
+    (entity-set b "x" 1)
+    (trigger3d-update trigger (list a b b))
+    (assert-equal (trigger3d-inside-count trigger) 2)
+    (assert (trigger3d-entered-entity? trigger b))
+    (assert-equal (length (trigger3d-entered trigger)) 1)
+    (assert-equal (entity-get t3-test-state "enters") 2)
+
+    ; a leaves.
+    (entity-set a "x" 10)
+    (trigger3d-update trigger (list a b))
+    (assert-equal (trigger3d-inside-count trigger) 1)
+    (assert (trigger3d-exited-entity? trigger a))
+    (assert-equal (length (trigger3d-exited trigger)) 1)
+    (assert-equal (entity-get t3-test-state "exits") 1)
+    (assert (eq? (entity-get t3-test-state "last-exit") a))
+
+    ; Box entity c enters the AABB trigger.
+    (trigger3d-update trigger (list b c))
+    (assert (trigger3d-entered-entity? trigger c))
+    (assert-equal (trigger3d-inside-count trigger) 2)
+
+    ; Sphere trigger tests.
+    (trigger3d-set-sphere trigger 0 0 0 2)
+    (assert-equal (trigger3d-kind trigger) "sphere")
+    (assert (trigger3d-overlaps-sphere? trigger 0 0 0 0))
+    (assert (trigger3d-overlaps-sphere? trigger 2.5 0 0 0.5))
+    (assert (not (trigger3d-overlaps-sphere? trigger 2.6 0 0 0.5)))
+    (assert (trigger3d-overlaps-aabb? trigger -1 -1 -1 1 1 1))
+    (assert (not (trigger3d-overlaps-aabb? trigger 5 5 5 6 6 6)))
+    (entity-set c "x" 0)
+    (entity-set c "y" 0)
+    (entity-set c "z" 0)
+    (trigger3d-update trigger (list c))
+    (assert (trigger3d-inside-entity? trigger c))
+
+    ; Disabled triggers clear occupancy and emit no events.
+    (entity-set a "x" 0)
+    (trigger3d-set-enabled trigger #f)
+    (assert (not (trigger3d-enabled? trigger)))
+    (trigger3d-update trigger (list a c))
+    (assert-equal (trigger3d-inside-count trigger) 0)
+    (assert-equal (length (trigger3d-entered trigger)) 0)
+    (assert-equal (length (trigger3d-exited trigger)) 0)
+    (assert-equal (entity-get t3-test-state "enters") 3)
+    ; Re-enabling enters occupants again.
+    (trigger3d-set-enabled trigger #t)
+    (trigger3d-update trigger (list a))
+    (assert-equal (trigger3d-inside-count trigger) 1)
+    (assert (trigger3d-entered-entity? trigger a))
+    (assert-equal (entity-get t3-test-state "enters") 4)
+
+    ; Once trigger disables after its first enter event.
+    (let ((once (trigger3d-create "once-zone")))
+      (trigger3d-set-aabb once -1 -1 -1 1 1 1)
+      (trigger3d-set-once once #t)
+      (assert (trigger3d-once? once))
+      (trigger3d-update once (list c))
+      (assert (trigger3d-fired? once))
+      (assert (not (trigger3d-enabled? once)))
+      (assert-equal (length (trigger3d-entered once)) 1)
+      (trigger3d-update once (list c))
+      (assert-equal (trigger3d-inside-count once) 0)
+      (assert-equal (length (trigger3d-entered once)) 0))
+
+    ; Clear resets state without losing shape configuration.
+    (trigger3d-clear trigger)
+    (assert-equal (trigger3d-inside-count trigger) 0)
+    (assert-equal (trigger3d-kind trigger) "sphere")
+    (assert (not (trigger3d-fired? trigger)))
+
+    ; Invalid input (non-list candidates) just clears, no crash.
+    (trigger3d-update trigger 42)
+    (assert-equal (trigger3d-inside-count trigger) 0)
+
+    (guard (lambda (result) (assert-equal (nth 0 result) #f))
+      (trigger3d-create ""))
+    (guard (lambda (result) (assert-equal (nth 0 result) #f))
+      (trigger3d-set-on-enter trigger 42)))
+
+  (print "3D trigger tests passed"))
+
+(define (render) nil)

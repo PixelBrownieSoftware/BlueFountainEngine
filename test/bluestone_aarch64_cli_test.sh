@@ -145,6 +145,14 @@ cat >"$dir/gc.beal" <<'BEAL'
 (check (<= (heap-live) (+ warm-live 1024)) 72)
 (check (equal? keep '(1 2 "three" (4 5))) 73)
 (check (= (counter) 43) 74)
+(define (gc-fill-long n acc)
+  (if (= n 0)
+      acc
+      (gc-fill-long (- n 1) (cons (list n n) acc))))
+(define gc-long-items (gc-fill-long 300000 nil))
+(gc-collect)
+(check (= (length gc-long-items) 300000) 80)
+(check (= (car (car gc-long-items)) 1) 81)
 (if (= failures 0) (print "A64-GC-OK") (exit 1))
 BEAL
 "$bluestone" --elf --target aarch64-linux "$dir/gc.beal" "$dir/gc-bin" >"$dir/gc.compile.out"

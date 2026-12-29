@@ -109,9 +109,13 @@ through Lisp macros in `beal/core.beal` and `beal/prelude.beal`.
   extended `examples/lib/camera3d.beal` projection/ray helpers. Renderer3D
   exposes batch draw calls (`renderer3d-draw-primitive-batch`,
   `renderer3d-draw-model-batch`, GPU-instanced model batches and their
-  `-offset` translated variants) plus dirty-tracked static batch caches with
-  chunked, conservative GPU occlusion culling for cached static and animated
-  scenes without per-frame BEAL argument/GC churn.
+  `-offset` translated variants) plus dirty-tracked static batch caches,
+  shader-offset cache draws (`renderer3d-draw-batch-cache-offset`) and native
+  draw plans (`renderer3d-create-draw-plan`/`renderer3d-draw-plan`/
+  `renderer3d-free-draw-plan`) with chunked, conservative GPU occlusion
+  culling, independent shadow culling and F6/profiler visibility diagnostics
+  for cached static and animated scenes without per-frame BEAL argument/GC
+  churn.
 - **Phantom-Camera-style virtual cameras (BEAL):**
   `examples/lib/phantom-camera.beal` provides 3D virtual cameras with
   priorities, follow targets + offsets, damping, limits, shake, and eased
@@ -153,6 +157,19 @@ through Lisp macros in `beal/core.beal` and `beal/prelude.beal`.
   `"grow"`/`"reject"` policies, optional max capacity, generation-handle stale
   release protection, reset/release hooks, clear/iteration helpers and stats.
   `BEAL demos/game/object_pool_demo.beal` shows a pooled bullet fountain.
+- **Spatial indexing libraries (BEAL):** `examples/lib/spatial-grid.beal`
+  provides a zero-allocation-per-move uniform spatial grid/spatial hash for
+  dynamic 2D points/circles (`spatial-grid-insert/update/remove`, rect/circle/
+  point/neighbor queries and callback variants), and `examples/lib/quadtree.beal`
+  provides a 2D AABB quadtree for static or uneven worlds
+  (`quadtree-insert/update/remove`, rect queries/callbacks).
+  `examples/lib/camera2d.beal` adds `camera2d-visible-rect` for viewport
+  queries/culling. For 3D gameplay, `examples/lib/collision3d.beal`,
+  `examples/lib/spatial-grid3d.beal`, `examples/lib/octree3d.beal`,
+  `examples/lib/character-controller3d.beal`, `examples/lib/raycast3d.beal`
+  and `examples/lib/trigger3d.beal` provide reusable collision primitives,
+  dynamic/static spatial queries, a kinematic character controller, ray/LOS
+  queries and trigger volumes.
 - **Bullet-hell runtime (BEAL):** `examples/lib/bullet-hell.beal` provides
   data-driven attack patterns (`wait`, `move`, `face`, `face-target`, `shoot`,
   `ring`, `spiral`, `scatter`, `box`, `repeat`, whole-pattern loops), pooled
@@ -354,7 +371,12 @@ Blue Stone Forge inherits the Red Stone Forge native runtime policy: fixnums
 and IEEE-754 floats, closures, tail calls, pairs/lists/strings/UTF-8, file I/O
 and `write-data`/`read-data-file`, conditions (`catch-result`/`throw`),
 compile-time procedural and `syntax-rules` macros, and explicit mark-sweep GC
-safepoints (`gc-collect`, `heap-live`, ...). Standalone freestanding BSF
+safepoints (`gc-collect`, `heap-live`, ...). The native GC mark worklist
+traverses list cars before deferred cdrs, skips leaf objects (strings, symbols,
+floats) on the worklist, and reserves an 8 MiB worklist so large projects/lists
+do not grow mark-stack depth with list length. The headless compiled launch
+catches RXC/RVASM/read errors and falls back to the interpreter path. Standalone
+freestanding BSF
 payloads do not include engine renderer/audio/input bindings; engine projects
 run through the embedded `bluestone-runtime-native` image using `./build/game`
 or a standalone `--build` export, which bridges those host services.
@@ -441,7 +463,8 @@ overlay output, disabled no-op behavior and missed-frame thresholds.
 Hot-path 2D work also has fixed-arity bindings (`renderer-draw-rect-filled`,
 `renderer-draw-rect-outline`, `renderer-draw-line-fixed`,
 `renderer-draw-texture-fixed`, `renderer-draw-texture-region-fixed`,
-`measure-text-fixed`) and a one-call `renderer-draw-text-outlined` primitive.
+`measure-text-fixed`), the `renderer-draw-triangle` primitive and a one-call
+`renderer-draw-text-outlined` primitive.
 The C renderer automatically queues immediate-mode `renderer-draw-*` quads
 (rects, lines, textures, text) and flushes consecutive same-texture runs
 through `SDL_RenderGeometry`, preserving draw order without game-side

@@ -87,7 +87,15 @@
 (define bsfrg-eval-inline-if-marker (list 'bsfrg-eval-inline-if))
 (define bsfrg-eval-inline-seq-marker (list 'bsfrg-eval-inline-seq))
 (define bsfrg-eval-inline-lambda-marker (list 'bsfrg-eval-inline-lambda))
-(define bsfrg-eval-inline-slot-count 32)
+(define bsfrg-eval-inline-tail-marker (list 'bsfrg-eval-inline-tail))
+(define bsfrg-eval-inline-set-slot-marker (list 'bsfrg-eval-inline-set-slot))
+(define bsfrg-eval-inline-loop-sentinel (list 'bsfrg-eval-inline-loop))
+(define bsfrg-eval-inline-slot-count 64)
+(define bsfrg-eval-inline-compile-self-name nil)
+(define bsfrg-eval-inline-compile-self-arity 0)
+(define bsfrg-eval-inline-compile-self-start 0)
+(define bsfrg-eval-inline-compile-self-looped #f)
+(define bsfrg-eval-inline-compile-local-fns nil)
 (define bsfrg-eval-inline-compile-next 0)
 (define bsfrg-eval-inline-compile-deps nil)
 (define bsfrg-eval-inline-compile-stack nil)
@@ -126,6 +134,38 @@
 (define bsfrg-eval-inline-slot29 nil)
 (define bsfrg-eval-inline-slot30 nil)
 (define bsfrg-eval-inline-slot31 nil)
+(define bsfrg-eval-inline-slot32 nil)
+(define bsfrg-eval-inline-slot33 nil)
+(define bsfrg-eval-inline-slot34 nil)
+(define bsfrg-eval-inline-slot35 nil)
+(define bsfrg-eval-inline-slot36 nil)
+(define bsfrg-eval-inline-slot37 nil)
+(define bsfrg-eval-inline-slot38 nil)
+(define bsfrg-eval-inline-slot39 nil)
+(define bsfrg-eval-inline-slot40 nil)
+(define bsfrg-eval-inline-slot41 nil)
+(define bsfrg-eval-inline-slot42 nil)
+(define bsfrg-eval-inline-slot43 nil)
+(define bsfrg-eval-inline-slot44 nil)
+(define bsfrg-eval-inline-slot45 nil)
+(define bsfrg-eval-inline-slot46 nil)
+(define bsfrg-eval-inline-slot47 nil)
+(define bsfrg-eval-inline-slot48 nil)
+(define bsfrg-eval-inline-slot49 nil)
+(define bsfrg-eval-inline-slot50 nil)
+(define bsfrg-eval-inline-slot51 nil)
+(define bsfrg-eval-inline-slot52 nil)
+(define bsfrg-eval-inline-slot53 nil)
+(define bsfrg-eval-inline-slot54 nil)
+(define bsfrg-eval-inline-slot55 nil)
+(define bsfrg-eval-inline-slot56 nil)
+(define bsfrg-eval-inline-slot57 nil)
+(define bsfrg-eval-inline-slot58 nil)
+(define bsfrg-eval-inline-slot59 nil)
+(define bsfrg-eval-inline-slot60 nil)
+(define bsfrg-eval-inline-slot61 nil)
+(define bsfrg-eval-inline-slot62 nil)
+(define bsfrg-eval-inline-slot63 nil)
 
 ; ------------------------------------------------------------- error helpers
 
@@ -2134,76 +2174,14 @@
               mutated)))))
 
 (define (bsfrg-eval-inline-slot-get index)
-  (cond
-    ((= index 0) bsfrg-eval-inline-slot0)
-    ((= index 1) bsfrg-eval-inline-slot1)
-    ((= index 2) bsfrg-eval-inline-slot2)
-    ((= index 3) bsfrg-eval-inline-slot3)
-    ((= index 4) bsfrg-eval-inline-slot4)
-    ((= index 5) bsfrg-eval-inline-slot5)
-    ((= index 6) bsfrg-eval-inline-slot6)
-    ((= index 7) bsfrg-eval-inline-slot7)
-    ((= index 8) bsfrg-eval-inline-slot8)
-    ((= index 9) bsfrg-eval-inline-slot9)
-    ((= index 10) bsfrg-eval-inline-slot10)
-    ((= index 11) bsfrg-eval-inline-slot11)
-    ((= index 12) bsfrg-eval-inline-slot12)
-    ((= index 13) bsfrg-eval-inline-slot13)
-    ((= index 14) bsfrg-eval-inline-slot14)
-    ((= index 15) bsfrg-eval-inline-slot15)
-    ((= index 16) bsfrg-eval-inline-slot16)
-    ((= index 17) bsfrg-eval-inline-slot17)
-    ((= index 18) bsfrg-eval-inline-slot18)
-    ((= index 19) bsfrg-eval-inline-slot19)
-    ((= index 20) bsfrg-eval-inline-slot20)
-    ((= index 21) bsfrg-eval-inline-slot21)
-    ((= index 22) bsfrg-eval-inline-slot22)
-    ((= index 23) bsfrg-eval-inline-slot23)
-    ((= index 24) bsfrg-eval-inline-slot24)
-    ((= index 25) bsfrg-eval-inline-slot25)
-    ((= index 26) bsfrg-eval-inline-slot26)
-    ((= index 27) bsfrg-eval-inline-slot27)
-    ((= index 28) bsfrg-eval-inline-slot28)
-    ((= index 29) bsfrg-eval-inline-slot29)
-    ((= index 30) bsfrg-eval-inline-slot30)
-    ((= index 31) bsfrg-eval-inline-slot31)
-    (else nil)))
+  (if (or (< index 0) (>= index 64))
+      nil
+      (if (< index 32) (if (< index 16) (if (< index 8) (if (< index 4) (if (< index 2) (if (< index 1) bsfrg-eval-inline-slot0 bsfrg-eval-inline-slot1) (if (< index 3) bsfrg-eval-inline-slot2 bsfrg-eval-inline-slot3)) (if (< index 6) (if (< index 5) bsfrg-eval-inline-slot4 bsfrg-eval-inline-slot5) (if (< index 7) bsfrg-eval-inline-slot6 bsfrg-eval-inline-slot7))) (if (< index 12) (if (< index 10) (if (< index 9) bsfrg-eval-inline-slot8 bsfrg-eval-inline-slot9) (if (< index 11) bsfrg-eval-inline-slot10 bsfrg-eval-inline-slot11)) (if (< index 14) (if (< index 13) bsfrg-eval-inline-slot12 bsfrg-eval-inline-slot13) (if (< index 15) bsfrg-eval-inline-slot14 bsfrg-eval-inline-slot15)))) (if (< index 24) (if (< index 20) (if (< index 18) (if (< index 17) bsfrg-eval-inline-slot16 bsfrg-eval-inline-slot17) (if (< index 19) bsfrg-eval-inline-slot18 bsfrg-eval-inline-slot19)) (if (< index 22) (if (< index 21) bsfrg-eval-inline-slot20 bsfrg-eval-inline-slot21) (if (< index 23) bsfrg-eval-inline-slot22 bsfrg-eval-inline-slot23))) (if (< index 28) (if (< index 26) (if (< index 25) bsfrg-eval-inline-slot24 bsfrg-eval-inline-slot25) (if (< index 27) bsfrg-eval-inline-slot26 bsfrg-eval-inline-slot27)) (if (< index 30) (if (< index 29) bsfrg-eval-inline-slot28 bsfrg-eval-inline-slot29) (if (< index 31) bsfrg-eval-inline-slot30 bsfrg-eval-inline-slot31))))) (if (< index 48) (if (< index 40) (if (< index 36) (if (< index 34) (if (< index 33) bsfrg-eval-inline-slot32 bsfrg-eval-inline-slot33) (if (< index 35) bsfrg-eval-inline-slot34 bsfrg-eval-inline-slot35)) (if (< index 38) (if (< index 37) bsfrg-eval-inline-slot36 bsfrg-eval-inline-slot37) (if (< index 39) bsfrg-eval-inline-slot38 bsfrg-eval-inline-slot39))) (if (< index 44) (if (< index 42) (if (< index 41) bsfrg-eval-inline-slot40 bsfrg-eval-inline-slot41) (if (< index 43) bsfrg-eval-inline-slot42 bsfrg-eval-inline-slot43)) (if (< index 46) (if (< index 45) bsfrg-eval-inline-slot44 bsfrg-eval-inline-slot45) (if (< index 47) bsfrg-eval-inline-slot46 bsfrg-eval-inline-slot47)))) (if (< index 56) (if (< index 52) (if (< index 50) (if (< index 49) bsfrg-eval-inline-slot48 bsfrg-eval-inline-slot49) (if (< index 51) bsfrg-eval-inline-slot50 bsfrg-eval-inline-slot51)) (if (< index 54) (if (< index 53) bsfrg-eval-inline-slot52 bsfrg-eval-inline-slot53) (if (< index 55) bsfrg-eval-inline-slot54 bsfrg-eval-inline-slot55))) (if (< index 60) (if (< index 58) (if (< index 57) bsfrg-eval-inline-slot56 bsfrg-eval-inline-slot57) (if (< index 59) bsfrg-eval-inline-slot58 bsfrg-eval-inline-slot59)) (if (< index 62) (if (< index 61) bsfrg-eval-inline-slot60 bsfrg-eval-inline-slot61) (if (< index 63) bsfrg-eval-inline-slot62 bsfrg-eval-inline-slot63))))))))
 
 (define (bsfrg-eval-inline-slot-set index value)
-  (cond
-    ((= index 0) (set! bsfrg-eval-inline-slot0 value))
-    ((= index 1) (set! bsfrg-eval-inline-slot1 value))
-    ((= index 2) (set! bsfrg-eval-inline-slot2 value))
-    ((= index 3) (set! bsfrg-eval-inline-slot3 value))
-    ((= index 4) (set! bsfrg-eval-inline-slot4 value))
-    ((= index 5) (set! bsfrg-eval-inline-slot5 value))
-    ((= index 6) (set! bsfrg-eval-inline-slot6 value))
-    ((= index 7) (set! bsfrg-eval-inline-slot7 value))
-    ((= index 8) (set! bsfrg-eval-inline-slot8 value))
-    ((= index 9) (set! bsfrg-eval-inline-slot9 value))
-    ((= index 10) (set! bsfrg-eval-inline-slot10 value))
-    ((= index 11) (set! bsfrg-eval-inline-slot11 value))
-    ((= index 12) (set! bsfrg-eval-inline-slot12 value))
-    ((= index 13) (set! bsfrg-eval-inline-slot13 value))
-    ((= index 14) (set! bsfrg-eval-inline-slot14 value))
-    ((= index 15) (set! bsfrg-eval-inline-slot15 value))
-    ((= index 16) (set! bsfrg-eval-inline-slot16 value))
-    ((= index 17) (set! bsfrg-eval-inline-slot17 value))
-    ((= index 18) (set! bsfrg-eval-inline-slot18 value))
-    ((= index 19) (set! bsfrg-eval-inline-slot19 value))
-    ((= index 20) (set! bsfrg-eval-inline-slot20 value))
-    ((= index 21) (set! bsfrg-eval-inline-slot21 value))
-    ((= index 22) (set! bsfrg-eval-inline-slot22 value))
-    ((= index 23) (set! bsfrg-eval-inline-slot23 value))
-    ((= index 24) (set! bsfrg-eval-inline-slot24 value))
-    ((= index 25) (set! bsfrg-eval-inline-slot25 value))
-    ((= index 26) (set! bsfrg-eval-inline-slot26 value))
-    ((= index 27) (set! bsfrg-eval-inline-slot27 value))
-    ((= index 28) (set! bsfrg-eval-inline-slot28 value))
-    ((= index 29) (set! bsfrg-eval-inline-slot29 value))
-    ((= index 30) (set! bsfrg-eval-inline-slot30 value))
-    ((= index 31) (set! bsfrg-eval-inline-slot31 value))
-    (else nil))
+  (if (or (< index 0) (>= index 64))
+      nil
+      (if (< index 32) (if (< index 16) (if (< index 8) (if (< index 4) (if (< index 2) (if (< index 1) (set! bsfrg-eval-inline-slot0 value) (set! bsfrg-eval-inline-slot1 value)) (if (< index 3) (set! bsfrg-eval-inline-slot2 value) (set! bsfrg-eval-inline-slot3 value))) (if (< index 6) (if (< index 5) (set! bsfrg-eval-inline-slot4 value) (set! bsfrg-eval-inline-slot5 value)) (if (< index 7) (set! bsfrg-eval-inline-slot6 value) (set! bsfrg-eval-inline-slot7 value)))) (if (< index 12) (if (< index 10) (if (< index 9) (set! bsfrg-eval-inline-slot8 value) (set! bsfrg-eval-inline-slot9 value)) (if (< index 11) (set! bsfrg-eval-inline-slot10 value) (set! bsfrg-eval-inline-slot11 value))) (if (< index 14) (if (< index 13) (set! bsfrg-eval-inline-slot12 value) (set! bsfrg-eval-inline-slot13 value)) (if (< index 15) (set! bsfrg-eval-inline-slot14 value) (set! bsfrg-eval-inline-slot15 value))))) (if (< index 24) (if (< index 20) (if (< index 18) (if (< index 17) (set! bsfrg-eval-inline-slot16 value) (set! bsfrg-eval-inline-slot17 value)) (if (< index 19) (set! bsfrg-eval-inline-slot18 value) (set! bsfrg-eval-inline-slot19 value))) (if (< index 22) (if (< index 21) (set! bsfrg-eval-inline-slot20 value) (set! bsfrg-eval-inline-slot21 value)) (if (< index 23) (set! bsfrg-eval-inline-slot22 value) (set! bsfrg-eval-inline-slot23 value)))) (if (< index 28) (if (< index 26) (if (< index 25) (set! bsfrg-eval-inline-slot24 value) (set! bsfrg-eval-inline-slot25 value)) (if (< index 27) (set! bsfrg-eval-inline-slot26 value) (set! bsfrg-eval-inline-slot27 value))) (if (< index 30) (if (< index 29) (set! bsfrg-eval-inline-slot28 value) (set! bsfrg-eval-inline-slot29 value)) (if (< index 31) (set! bsfrg-eval-inline-slot30 value) (set! bsfrg-eval-inline-slot31 value)))))) (if (< index 48) (if (< index 40) (if (< index 36) (if (< index 34) (if (< index 33) (set! bsfrg-eval-inline-slot32 value) (set! bsfrg-eval-inline-slot33 value)) (if (< index 35) (set! bsfrg-eval-inline-slot34 value) (set! bsfrg-eval-inline-slot35 value))) (if (< index 38) (if (< index 37) (set! bsfrg-eval-inline-slot36 value) (set! bsfrg-eval-inline-slot37 value)) (if (< index 39) (set! bsfrg-eval-inline-slot38 value) (set! bsfrg-eval-inline-slot39 value)))) (if (< index 44) (if (< index 42) (if (< index 41) (set! bsfrg-eval-inline-slot40 value) (set! bsfrg-eval-inline-slot41 value)) (if (< index 43) (set! bsfrg-eval-inline-slot42 value) (set! bsfrg-eval-inline-slot43 value))) (if (< index 46) (if (< index 45) (set! bsfrg-eval-inline-slot44 value) (set! bsfrg-eval-inline-slot45 value)) (if (< index 47) (set! bsfrg-eval-inline-slot46 value) (set! bsfrg-eval-inline-slot47 value))))) (if (< index 56) (if (< index 52) (if (< index 50) (if (< index 49) (set! bsfrg-eval-inline-slot48 value) (set! bsfrg-eval-inline-slot49 value)) (if (< index 51) (set! bsfrg-eval-inline-slot50 value) (set! bsfrg-eval-inline-slot51 value))) (if (< index 54) (if (< index 53) (set! bsfrg-eval-inline-slot52 value) (set! bsfrg-eval-inline-slot53 value)) (if (< index 55) (set! bsfrg-eval-inline-slot54 value) (set! bsfrg-eval-inline-slot55 value)))) (if (< index 60) (if (< index 58) (if (< index 57) (set! bsfrg-eval-inline-slot56 value) (set! bsfrg-eval-inline-slot57 value)) (if (< index 59) (set! bsfrg-eval-inline-slot58 value) (set! bsfrg-eval-inline-slot59 value))) (if (< index 62) (if (< index 61) (set! bsfrg-eval-inline-slot60 value) (set! bsfrg-eval-inline-slot61 value)) (if (< index 63) (set! bsfrg-eval-inline-slot62 value) (set! bsfrg-eval-inline-slot63 value))))))))
   value)
 
 (define (bsfrg-eval-inline-binding-find name bindings)
@@ -2265,20 +2243,30 @@
     ((pair? items) (bsfrg-eval-inline-proper-list? (cdr items)))
     (else #f)))
 
-(define (bsfrg-eval-inline-compile-bind params bindings)
+(define (bsfrg-eval-inline-compile-bind-at params bindings slot)
   (cond
     ((null? params) bindings)
     ((or (not (symbol? (car params)))
          (eq? (car params) '&optional)
          (eq? (car params) '&rest)
-         (>= bsfrg-eval-inline-compile-next
-             bsfrg-eval-inline-slot-count))
+         (>= slot bsfrg-eval-inline-slot-count))
      bsfrg-eval-inline-unsupported)
     (else
-     (let ((slot bsfrg-eval-inline-compile-next))
-       (set! bsfrg-eval-inline-compile-next (+ slot 1))
-       (bsfrg-eval-inline-compile-bind
-         (cdr params) (cons (cons (car params) slot) bindings))))))
+     (bsfrg-eval-inline-compile-bind-at
+       (cdr params) (cons (cons (car params) slot) bindings)
+       (+ slot 1)))))
+
+(define (bsfrg-eval-inline-compile-bind params bindings)
+  (let ((result
+          (bsfrg-eval-inline-compile-bind-at
+            params bindings bsfrg-eval-inline-compile-next)))
+    (if (eq? result bsfrg-eval-inline-unsupported)
+        bsfrg-eval-inline-unsupported
+        (begin
+          (set! bsfrg-eval-inline-compile-next
+                (+ bsfrg-eval-inline-compile-next
+                   (bsfrg-eval-list-length params)))
+          result))))
 
 (define (bsfrg-eval-inline-variadic-op? op)
   (or (eq? op '+) (eq? op '-) (eq? op '*) (eq? op '/)
@@ -2288,6 +2276,7 @@
 (define (bsfrg-eval-inline-op-supported? op argc)
   (cond
     ((bsfrg-eval-inline-variadic-op? op) #t)
+    ((= argc 0) (eq? op 'random-u32))
     ((= argc 1)
      (or (eq? op 'car) (eq? op 'cdr) (eq? op 'null?) (eq? op 'pair?)
          (eq? op 'not) (eq? op 'length) (eq? op 'floor) (eq? op 'sqrt)
@@ -2313,30 +2302,148 @@
          (eq? op 'string-byte-drop)
          (eq? op 'string-utf8-take) (eq? op 'string-utf8-drop)))
     ((= argc 3)
-     (eq? op 'string-byte-slice))
+     (or (eq? op 'string-byte-slice) (eq? op 'entity-set)))
     (else #f)))
 
 (define (bsfrg-eval-inline-compile-list exprs bindings env acc)
   (cond
     ((null? exprs) (reverse acc))
     (else
-     (let ((plan (bsfrg-eval-inline-compile-expr (car exprs) bindings env)))
+     (let ((plan (bsfrg-eval-inline-compile-expr
+                   (car exprs) bindings env #f)))
        (if (eq? plan bsfrg-eval-inline-unsupported)
            bsfrg-eval-inline-unsupported
            (bsfrg-eval-inline-compile-list
              (cdr exprs) bindings env (cons plan acc)))))))
 
-(define (bsfrg-eval-inline-compile-seq exprs bindings env)
-  (if (null? exprs)
-      nil
-      (let ((plans (bsfrg-eval-inline-compile-list exprs bindings env nil)))
-        (if (eq? plans bsfrg-eval-inline-unsupported)
-            bsfrg-eval-inline-unsupported
-            (if (null? (cdr plans))
-                (car plans)
-                (cons bsfrg-eval-inline-seq-marker plans))))))
+(define (bsfrg-eval-inline-compile-seq exprs bindings env tail?)
+  (cond
+    ((null? exprs) nil)
+    ((null? (cdr exprs))
+     (bsfrg-eval-inline-compile-expr (car exprs) bindings env tail?))
+    (else
+     (let ((first (bsfrg-eval-inline-compile-expr
+                    (car exprs) bindings env #f)))
+       (if (eq? first bsfrg-eval-inline-unsupported)
+           bsfrg-eval-inline-unsupported
+           (let ((rest (bsfrg-eval-inline-compile-seq
+                         (cdr exprs) bindings env tail?)))
+             (if (eq? rest bsfrg-eval-inline-unsupported)
+                 bsfrg-eval-inline-unsupported
+                 (if (and (pair? rest)
+                          (eq? (car rest) bsfrg-eval-inline-seq-marker))
+                     (cons bsfrg-eval-inline-seq-marker (cons first (cdr rest)))
+                     (list bsfrg-eval-inline-seq-marker first rest)))))))))
 
-(define (bsfrg-eval-inline-compile-lambda-call expr bindings env)
+(define (bsfrg-eval-inline-local-fn-find name local-fns)
+  (cond
+    ((null? local-fns) #f)
+    ((eq? name (nth 0 (car local-fns))) (car local-fns))
+    (else (bsfrg-eval-inline-local-fn-find name (cdr local-fns)))))
+
+(define (bsfrg-eval-inline-letrec-loop-extract form loop-name)
+  (if (and (pair? form)
+           (eq? (car form) 'begin)
+           (pair? (cdr form)))
+      (let ((set-form (nth 1 form)))
+        (if (and (pair? set-form)
+                 (eq? (car set-form) 'set!)
+                 (= (length set-form) 3)
+                 (eq? (nth 1 set-form) loop-name)
+                 (pair? (nth 2 set-form))
+                 (eq? (car (nth 2 set-form)) 'lambda)
+                 (pair? (cdr (nth 2 set-form)))
+                 (pair? (cdr (cdr (nth 2 set-form)))))
+            (let* ((lam (nth 2 set-form))
+                   (loop-params (nth 1 lam))
+                   (loop-body (cdr (cdr lam)))
+                   (actual-body (cdr (cdr form))))
+              (if (and (bsfrg-eval-inline-symbol-list? loop-params)
+                       (<= (bsfrg-eval-list-length loop-params) 8)
+                       (pair? actual-body))
+                  (list loop-params loop-body actual-body)
+                  #f))
+            #f))
+      #f))
+
+(define (bsfrg-eval-inline-compile-letrec-loop loop-name extracted bindings env tail?)
+  (let ((saved-local-fns bsfrg-eval-inline-compile-local-fns))
+    (set! bsfrg-eval-inline-compile-local-fns
+          (cons (list loop-name (nth 0 extracted) (nth 1 extracted))
+                saved-local-fns))
+    (let ((plan (bsfrg-eval-inline-compile-seq
+                  (nth 2 extracted) bindings env tail?)))
+      (set! bsfrg-eval-inline-compile-local-fns saved-local-fns)
+      plan)))
+
+(define (bsfrg-eval-inline-compile-local-call
+          head entry arg-exprs argc bindings env)
+  (let ((params (nth 1 entry))
+        (body (nth 2 entry)))
+    (if (or (not (bsfrg-eval-inline-symbol-list? params))
+            (not (= (bsfrg-eval-list-length params) argc))
+            (>= bsfrg-eval-inline-compile-depth
+                bsfrg-eval-inline-compile-depth-limit)
+            (> (+ bsfrg-eval-inline-compile-next argc)
+               bsfrg-eval-inline-slot-count))
+        bsfrg-eval-inline-unsupported
+        (let* ((saved-next bsfrg-eval-inline-compile-next)
+               (start saved-next)
+               (new-bindings
+                 (bsfrg-eval-inline-compile-bind-at
+                   params bindings start)))
+          (if (eq? new-bindings bsfrg-eval-inline-unsupported)
+              bsfrg-eval-inline-unsupported
+              (begin
+                (set! bsfrg-eval-inline-compile-next (+ start argc))
+                (let ((arg-plans
+                        (bsfrg-eval-inline-compile-list
+                          arg-exprs bindings env nil)))
+                  (if (eq? arg-plans bsfrg-eval-inline-unsupported)
+                      (begin
+                        (set! bsfrg-eval-inline-compile-next saved-next)
+                        bsfrg-eval-inline-unsupported)
+                      (begin
+                        (set! bsfrg-eval-inline-compile-stack
+                              (cons head bsfrg-eval-inline-compile-stack))
+                        (set! bsfrg-eval-inline-compile-depth
+                              (+ bsfrg-eval-inline-compile-depth 1))
+                        (let* ((saved-self-name
+                                 bsfrg-eval-inline-compile-self-name)
+                               (saved-self-arity
+                                 bsfrg-eval-inline-compile-self-arity)
+                               (saved-self-start
+                                 bsfrg-eval-inline-compile-self-start)
+                               (saved-self-looped
+                                 bsfrg-eval-inline-compile-self-looped))
+                          (set! bsfrg-eval-inline-compile-self-name head)
+                          (set! bsfrg-eval-inline-compile-self-arity argc)
+                          (set! bsfrg-eval-inline-compile-self-start start)
+                          (set! bsfrg-eval-inline-compile-self-looped #f)
+                          (let* ((body-plan
+                                   (bsfrg-eval-inline-compile-seq
+                                     body new-bindings env #t))
+                                 (looped
+                                   bsfrg-eval-inline-compile-self-looped))
+                            (set! bsfrg-eval-inline-compile-self-name
+                                  saved-self-name)
+                            (set! bsfrg-eval-inline-compile-self-arity
+                                  saved-self-arity)
+                            (set! bsfrg-eval-inline-compile-self-start
+                                  saved-self-start)
+                            (set! bsfrg-eval-inline-compile-self-looped
+                                  saved-self-looped)
+                            (set! bsfrg-eval-inline-compile-stack
+                                  (cdr bsfrg-eval-inline-compile-stack))
+                            (set! bsfrg-eval-inline-compile-depth
+                                  (- bsfrg-eval-inline-compile-depth 1))
+                            (set! bsfrg-eval-inline-compile-next saved-next)
+                            (if (eq? body-plan bsfrg-eval-inline-unsupported)
+                                bsfrg-eval-inline-unsupported
+                                (list bsfrg-eval-inline-lambda-marker
+                                      start argc body-plan arg-plans looped)))))))))))))
+
+(define (bsfrg-eval-inline-compile-lambda-call expr bindings env tail?)
   (let ((op (car expr))
         (arg-exprs (cdr expr)))
     (let ((parts (cdr op)))
@@ -2346,39 +2453,92 @@
         ((not (bsfrg-eval-inline-proper-list? arg-exprs))
          bsfrg-eval-inline-unsupported)
         (else
-         (let ((params (car parts))
-               (body (cdr parts)))
+         (let* ((params (car parts))
+                (body (cdr parts))
+                (letrec-match
+                  (and (pair? params)
+                       (null? (cdr params))
+                       (symbol? (car params))
+                       (pair? arg-exprs)
+                       (null? (car arg-exprs))
+                       (null? (cdr arg-exprs))
+                       (pair? body)
+                       (null? (cdr body))
+                       (bsfrg-eval-inline-letrec-loop-extract
+                         (car body) (car params)))))
            (cond
+             (letrec-match
+              (bsfrg-eval-inline-compile-letrec-loop
+                (car params) letrec-match bindings env tail?))
              ((not (bsfrg-eval-inline-symbol-list? params))
               bsfrg-eval-inline-unsupported)
              ((not (= (bsfrg-eval-list-length params)
                       (bsfrg-eval-list-length arg-exprs)))
               bsfrg-eval-inline-unsupported)
              (else
-              (let ((arg-plans
-                      (bsfrg-eval-inline-compile-list
-                        arg-exprs bindings env nil)))
-                (if (eq? arg-plans bsfrg-eval-inline-unsupported)
+              (let* ((saved-next bsfrg-eval-inline-compile-next)
+                     (start saved-next)
+                     (arity (bsfrg-eval-list-length params))
+                     (new-bindings
+                       (bsfrg-eval-inline-compile-bind-at
+                         params bindings start)))
+                (if (eq? new-bindings bsfrg-eval-inline-unsupported)
                     bsfrg-eval-inline-unsupported
-                    (let ((start bsfrg-eval-inline-compile-next))
-                      (let ((new-bindings
-                              (bsfrg-eval-inline-compile-bind params bindings)))
-                        (if (eq? new-bindings bsfrg-eval-inline-unsupported)
+                    (begin
+                      (set! bsfrg-eval-inline-compile-next (+ start arity))
+                      (let ((arg-plans
+                              (bsfrg-eval-inline-compile-list
+                                arg-exprs bindings env nil)))
+                        (if (eq? arg-plans bsfrg-eval-inline-unsupported)
                             bsfrg-eval-inline-unsupported
                             (let ((body-plan
                                     (bsfrg-eval-inline-compile-seq
-                                      body new-bindings env)))
+                                      body new-bindings env tail?)))
+                              (set! bsfrg-eval-inline-compile-next saved-next)
                               (if (eq? body-plan bsfrg-eval-inline-unsupported)
                                   bsfrg-eval-inline-unsupported
                                   (list bsfrg-eval-inline-lambda-marker
                                         start
-                                        (bsfrg-eval-list-length params)
+                                        arity
                                         body-plan
-                                        arg-plans))))))))))))))))
+                                        arg-plans
+                                        #f))))))))))))))))
 
 (define (bsfrg-eval-inline-compile-global-call
-          head arg-exprs argc bindings env)
+          head arg-exprs argc bindings env tail?)
   (cond
+    ((and bsfrg-eval-inline-compile-self-name
+          (equal? head bsfrg-eval-inline-compile-self-name)
+          (or (null? bsfrg-eval-inline-compile-stack)
+              (equal? (car bsfrg-eval-inline-compile-stack)
+                      bsfrg-eval-inline-compile-self-name)))
+     (if (or (not tail?)
+             (not (= argc bsfrg-eval-inline-compile-self-arity))
+             (> (+ bsfrg-eval-inline-compile-next argc)
+                bsfrg-eval-inline-slot-count))
+         bsfrg-eval-inline-unsupported
+         (let* ((saved-next bsfrg-eval-inline-compile-next)
+                (start saved-next)
+                (arity argc))
+           (set! bsfrg-eval-inline-compile-next (+ start arity))
+           (let ((arg-plans
+                   (bsfrg-eval-inline-compile-list
+                     arg-exprs bindings env nil)))
+             (set! bsfrg-eval-inline-compile-next saved-next)
+             (if (eq? arg-plans bsfrg-eval-inline-unsupported)
+                 bsfrg-eval-inline-unsupported
+                 (begin
+                   (set! bsfrg-eval-inline-compile-self-looped #t)
+                   (list bsfrg-eval-inline-tail-marker
+                         start arity arg-plans
+                         bsfrg-eval-inline-compile-self-start)))))))
+    ((bsfrg-eval-inline-local-fn-find
+       head bsfrg-eval-inline-compile-local-fns)
+     (bsfrg-eval-inline-compile-local-call
+       head
+       (bsfrg-eval-inline-local-fn-find
+         head bsfrg-eval-inline-compile-local-fns)
+       arg-exprs argc bindings env))
     ((bsfrg-eval-member? head bsfrg-eval-inline-compile-stack)
      bsfrg-eval-inline-unsupported)
     ((>= bsfrg-eval-inline-compile-depth
@@ -2398,52 +2558,86 @@
                   (if (or (not (bsfrg-eval-inline-symbol-list? params))
                           (not (= (bsfrg-eval-list-length params) argc)))
                       bsfrg-eval-inline-unsupported
-                      (let ((arg-plans
-                              (bsfrg-eval-inline-compile-list
-                                arg-exprs bindings env nil)))
-                        (if (eq? arg-plans bsfrg-eval-inline-unsupported)
+                      (let* ((saved-next bsfrg-eval-inline-compile-next)
+                             (start saved-next)
+                             (new-bindings
+                               (bsfrg-eval-inline-compile-bind-at
+                                 params nil start)))
+                        (if (eq? new-bindings
+                                 bsfrg-eval-inline-unsupported)
                             bsfrg-eval-inline-unsupported
-                            (let ((start bsfrg-eval-inline-compile-next))
-                              (set! bsfrg-eval-inline-compile-stack
-                                    (cons head bsfrg-eval-inline-compile-stack))
-                              (set! bsfrg-eval-inline-compile-depth
-                                    (+ bsfrg-eval-inline-compile-depth 1))
-                              (bsfrg-eval-inline-record-dep head value)
-                              (let ((new-bindings
-                                      (bsfrg-eval-inline-compile-bind
-                                        params nil)))
-                                (if (eq? new-bindings
+                            (begin
+                              (set! bsfrg-eval-inline-compile-next
+                                    (+ start argc))
+                              (let ((arg-plans
+                                      (bsfrg-eval-inline-compile-list
+                                        arg-exprs bindings env nil)))
+                                (if (eq? arg-plans
                                          bsfrg-eval-inline-unsupported)
+                                    bsfrg-eval-inline-unsupported
                                     (begin
                                       (set! bsfrg-eval-inline-compile-stack
-                                            (cdr bsfrg-eval-inline-compile-stack))
+                                            (cons head bsfrg-eval-inline-compile-stack))
                                       (set! bsfrg-eval-inline-compile-depth
-                                            (- bsfrg-eval-inline-compile-depth 1))
-                                      bsfrg-eval-inline-unsupported)
-                                    (let ((body-plan
-                                            (bsfrg-eval-inline-compile-seq
-                                              (nth 2 value) new-bindings nil)))
-                                      (set! bsfrg-eval-inline-compile-stack
-                                            (cdr bsfrg-eval-inline-compile-stack))
-                                      (set! bsfrg-eval-inline-compile-depth
-                                            (- bsfrg-eval-inline-compile-depth 1))
-                                      (if (eq? body-plan
-                                               bsfrg-eval-inline-unsupported)
-                                          bsfrg-eval-inline-unsupported
-                                          (list
-                                            bsfrg-eval-inline-lambda-marker
-                                            start
-                                            argc
-                                            body-plan
-                                            arg-plans))))))))))))))))))
+                                            (+ bsfrg-eval-inline-compile-depth 1))
+                                      (bsfrg-eval-inline-record-dep head value)
+                                      (let* ((saved-self-name
+                                               bsfrg-eval-inline-compile-self-name)
+                                             (saved-self-arity
+                                               bsfrg-eval-inline-compile-self-arity)
+                                             (saved-self-start
+                                               bsfrg-eval-inline-compile-self-start)
+                                             (saved-self-looped
+                                               bsfrg-eval-inline-compile-self-looped)
+                                             (saved-local-fns
+                                               bsfrg-eval-inline-compile-local-fns))
+                                        (set! bsfrg-eval-inline-compile-local-fns nil)
+                                        (set! bsfrg-eval-inline-compile-self-name head)
+                                        (set! bsfrg-eval-inline-compile-self-arity argc)
+                                        (set! bsfrg-eval-inline-compile-self-start start)
+                                        (set! bsfrg-eval-inline-compile-self-looped #f)
+                                        (let ((body-plan
+                                                (bsfrg-eval-inline-compile-seq
+                                                  (nth 2 value) new-bindings nil #t)))
+                                          (let ((looped
+                                                  bsfrg-eval-inline-compile-self-looped))
+                                            (set! bsfrg-eval-inline-compile-self-name
+                                                  saved-self-name)
+                                            (set! bsfrg-eval-inline-compile-self-arity
+                                                  saved-self-arity)
+                                            (set! bsfrg-eval-inline-compile-self-start
+                                                  saved-self-start)
+                                            (set! bsfrg-eval-inline-compile-self-looped
+                                                  saved-self-looped)
+                                            (set! bsfrg-eval-inline-compile-local-fns
+                                                  saved-local-fns)
+                                            (set! bsfrg-eval-inline-compile-stack
+                                                  (cdr bsfrg-eval-inline-compile-stack))
+                                            (set! bsfrg-eval-inline-compile-depth
+                                                  (- bsfrg-eval-inline-compile-depth 1))
+                                            (set! bsfrg-eval-inline-compile-next
+                                                  saved-next)
+                                            (if (eq? body-plan
+                                                     bsfrg-eval-inline-unsupported)
+                                                bsfrg-eval-inline-unsupported
+                                                (list
+                                                  bsfrg-eval-inline-lambda-marker
+                                                  start
+                                                  argc
+                                                  body-plan
+                                                  arg-plans
+                                                  looped)))))))))))))))))))))
 
-(define (bsfrg-eval-inline-compile-expr expr bindings env)
+(define (bsfrg-eval-inline-compile-expr expr bindings env tail?)
   (cond
     ((symbol? expr)
-     (let ((slot (bsfrg-eval-inline-binding-find expr bindings)))
-       (if slot
-           (cons bsfrg-eval-inline-slot-marker slot)
-           expr)))
+     (if (bsfrg-eval-inline-local-fn-find
+           expr bsfrg-eval-inline-compile-local-fns)
+         bsfrg-eval-inline-unsupported
+         (let ((slot (bsfrg-eval-inline-binding-find expr bindings)))
+           (if slot
+               (cons bsfrg-eval-inline-slot-marker slot)
+               expr))))
     ((not (pair? expr))
      (if (or (number? expr) (string? expr)
              (eq? expr #t) (eq? expr #f) (null? expr))
@@ -2454,7 +2648,8 @@
        (cond
          ((pair? head)
           (if (eq? (car head) 'lambda)
-              (bsfrg-eval-inline-compile-lambda-call expr bindings env)
+              (bsfrg-eval-inline-compile-lambda-call
+                expr bindings env tail?)
               bsfrg-eval-inline-unsupported))
          ((not (symbol? head))
           bsfrg-eval-inline-unsupported)
@@ -2471,14 +2666,14 @@
                 bsfrg-eval-inline-unsupported
                 (let ((test
                         (bsfrg-eval-inline-compile-expr
-                          (car parts) bindings env))
+                          (car parts) bindings env #f))
                       (then
                         (bsfrg-eval-inline-compile-expr
-                          (car (cdr parts)) bindings env))
+                          (car (cdr parts)) bindings env tail?))
                       (otherwise
                         (if (pair? (cdr (cdr parts)))
                             (bsfrg-eval-inline-compile-expr
-                              (car (cdr (cdr parts))) bindings env)
+                              (car (cdr (cdr parts))) bindings env tail?)
                             nil)))
                   (if (or (eq? test bsfrg-eval-inline-unsupported)
                           (eq? then bsfrg-eval-inline-unsupported)
@@ -2487,8 +2682,26 @@
                       (list bsfrg-eval-inline-if-marker
                             test then otherwise))))))
          ((eq? head 'begin)
-          (bsfrg-eval-inline-compile-seq (cdr expr) bindings env))
-         ((or (eq? head 'set!) (eq? head 'define)
+          (bsfrg-eval-inline-compile-seq (cdr expr) bindings env tail?))
+         ((eq? head 'set!)
+          (let ((parts (cdr expr)))
+            (if (not (and (pair? parts)
+                          (pair? (cdr parts))
+                          (null? (cdr (cdr parts)))
+                          (symbol? (car parts))))
+                bsfrg-eval-inline-unsupported
+                (let ((slot (bsfrg-eval-inline-binding-find
+                              (car parts) bindings)))
+                  (if (not slot)
+                      bsfrg-eval-inline-unsupported
+                      (let ((value-plan
+                              (bsfrg-eval-inline-compile-expr
+                                (nth 1 parts) bindings env #f)))
+                        (if (eq? value-plan bsfrg-eval-inline-unsupported)
+                            bsfrg-eval-inline-unsupported
+                            (list bsfrg-eval-inline-set-slot-marker
+                                  slot value-plan))))))))
+         ((or (eq? head 'define)
               (eq? head 'define-persistent) (eq? head 'lambda)
               (eq? head 'quasiquote))
           bsfrg-eval-inline-unsupported)
@@ -2516,9 +2729,9 @@
                            (cons head arg-plans))))
                     (else
                      (bsfrg-eval-inline-compile-global-call
-                       head arg-exprs argc bindings env))))))))))))
+                       head arg-exprs argc bindings env tail?))))))))))))
 
-(define (bsfrg-eval-inline-compile params body env)
+(define (bsfrg-eval-inline-compile params body env self-name)
   (if (or (not (null? env))
           (not (bsfrg-eval-inline-symbol-list? params)))
       #f
@@ -2527,11 +2740,18 @@
         (set! bsfrg-eval-inline-compile-deps nil)
         (set! bsfrg-eval-inline-compile-stack nil)
         (set! bsfrg-eval-inline-compile-depth 0)
+        (set! bsfrg-eval-inline-compile-self-name self-name)
+        (set! bsfrg-eval-inline-compile-self-arity
+              (bsfrg-eval-list-length params))
+        (set! bsfrg-eval-inline-compile-self-start 0)
+        (set! bsfrg-eval-inline-compile-self-looped #f)
+        (set! bsfrg-eval-inline-compile-local-fns nil)
         (let ((bindings (bsfrg-eval-inline-compile-bind params nil)))
           (if (eq? bindings bsfrg-eval-inline-unsupported)
               #f
               (let ((body-plan
-                      (bsfrg-eval-inline-compile-seq body bindings env)))
+                      (bsfrg-eval-inline-compile-seq body bindings env #t)))
+                (set! bsfrg-eval-inline-compile-self-name nil)
                 (if (or (eq? body-plan bsfrg-eval-inline-unsupported)
                         (> bsfrg-eval-inline-compile-next
                            bsfrg-eval-inline-slot-count)
@@ -2550,6 +2770,23 @@
     (else
      (bsfrg-eval-inline-eval (car plans) env)
      (bsfrg-eval-inline-eval-seq (cdr plans) env))))
+
+(define (bsfrg-eval-inline-copy-slots count src dst)
+  (if (<= count 0)
+      nil
+      (begin
+        (bsfrg-eval-inline-slot-set dst (bsfrg-eval-inline-slot-get src))
+        (bsfrg-eval-inline-copy-slots
+          (- count 1) (+ src 1) (+ dst 1)))))
+
+(define (bsfrg-eval-inline-eval-loop body env)
+  (let ((result (bsfrg-eval-inline-eval body env)))
+    (if (eq? result bsfrg-eval-inline-loop-sentinel)
+        (bsfrg-eval-inline-eval-loop body env)
+        result)))
+
+(define (bsfrg-eval-inline-run-root body body-env)
+  (bsfrg-eval-inline-eval-loop body body-env))
 
 (define (bsfrg-eval-inline-eval-args-to-slots plans env slot)
   (cond
@@ -2591,6 +2828,10 @@
      (bsfrg-eval-inline-slot-get (cdr plan)))
     ((eq? (car plan) bsfrg-eval-inline-quote-marker)
      (cdr plan))
+    ((eq? (car plan) bsfrg-eval-inline-set-slot-marker)
+     (let ((value (bsfrg-eval-inline-eval (nth 2 plan) env)))
+       (bsfrg-eval-inline-slot-set (nth 1 plan) value)
+       value))
     ((eq? (car plan) bsfrg-eval-inline-if-marker)
      (if (bsfrg-eval-inline-eval (nth 1 plan) env)
          (bsfrg-eval-inline-eval (nth 2 plan) env)
@@ -2600,7 +2841,18 @@
     ((eq? (car plan) bsfrg-eval-inline-lambda-marker)
      (bsfrg-eval-inline-eval-args-to-slots
        (nth 4 plan) env (nth 1 plan))
-     (bsfrg-eval-inline-eval (nth 3 plan) env))
+     (if (nth 5 plan)
+         (bsfrg-eval-inline-eval-loop (nth 3 plan) env)
+         (bsfrg-eval-inline-eval (nth 3 plan) env)))
+    ((eq? (car plan) bsfrg-eval-inline-tail-marker)
+     (let ((scratch-start (nth 1 plan))
+           (arity (nth 2 plan))
+           (arg-plans (nth 3 plan))
+           (target-start (nth 4 plan)))
+       (bsfrg-eval-inline-eval-args-to-slots
+         arg-plans env scratch-start)
+       (bsfrg-eval-inline-copy-slots arity scratch-start target-start)
+       bsfrg-eval-inline-loop-sentinel))
     (else (bsfrg-eval-fail "invalid inline lambda plan"))))
 
 (define (bsfrg-eval-inline-execute plan arg-exprs env body-env)
@@ -2608,29 +2860,29 @@
         (body (nth 1 plan)))
     (cond
       ((= arity 0)
-       (bsfrg-eval-inline-eval body body-env))
+       (bsfrg-eval-inline-run-root body body-env))
       ((= arity 1)
        (let* ((a0 (bsfrg-eval-expr (nth 0 arg-exprs) env)))
          (bsfrg-eval-inline-slot-set 0 a0)
-         (bsfrg-eval-inline-eval body body-env)))
+         (bsfrg-eval-inline-run-root body body-env)))
       ((= arity 2)
        (let* ((a0 (bsfrg-eval-expr (nth 0 arg-exprs) env)) (a1 (bsfrg-eval-expr (nth 1 arg-exprs) env)))
          (bsfrg-eval-inline-slot-set 0 a0)
          (bsfrg-eval-inline-slot-set 1 a1)
-         (bsfrg-eval-inline-eval body body-env)))
+         (bsfrg-eval-inline-run-root body body-env)))
       ((= arity 3)
        (let* ((a0 (bsfrg-eval-expr (nth 0 arg-exprs) env)) (a1 (bsfrg-eval-expr (nth 1 arg-exprs) env)) (a2 (bsfrg-eval-expr (nth 2 arg-exprs) env)))
          (bsfrg-eval-inline-slot-set 0 a0)
          (bsfrg-eval-inline-slot-set 1 a1)
          (bsfrg-eval-inline-slot-set 2 a2)
-         (bsfrg-eval-inline-eval body body-env)))
+         (bsfrg-eval-inline-run-root body body-env)))
       ((= arity 4)
        (let* ((a0 (bsfrg-eval-expr (nth 0 arg-exprs) env)) (a1 (bsfrg-eval-expr (nth 1 arg-exprs) env)) (a2 (bsfrg-eval-expr (nth 2 arg-exprs) env)) (a3 (bsfrg-eval-expr (nth 3 arg-exprs) env)))
          (bsfrg-eval-inline-slot-set 0 a0)
          (bsfrg-eval-inline-slot-set 1 a1)
          (bsfrg-eval-inline-slot-set 2 a2)
          (bsfrg-eval-inline-slot-set 3 a3)
-         (bsfrg-eval-inline-eval body body-env)))
+         (bsfrg-eval-inline-run-root body body-env)))
       ((= arity 5)
        (let* ((a0 (bsfrg-eval-expr (nth 0 arg-exprs) env)) (a1 (bsfrg-eval-expr (nth 1 arg-exprs) env)) (a2 (bsfrg-eval-expr (nth 2 arg-exprs) env)) (a3 (bsfrg-eval-expr (nth 3 arg-exprs) env)) (a4 (bsfrg-eval-expr (nth 4 arg-exprs) env)))
          (bsfrg-eval-inline-slot-set 0 a0)
@@ -2638,7 +2890,7 @@
          (bsfrg-eval-inline-slot-set 2 a2)
          (bsfrg-eval-inline-slot-set 3 a3)
          (bsfrg-eval-inline-slot-set 4 a4)
-         (bsfrg-eval-inline-eval body body-env)))
+         (bsfrg-eval-inline-run-root body body-env)))
       ((= arity 6)
        (let* ((a0 (bsfrg-eval-expr (nth 0 arg-exprs) env)) (a1 (bsfrg-eval-expr (nth 1 arg-exprs) env)) (a2 (bsfrg-eval-expr (nth 2 arg-exprs) env)) (a3 (bsfrg-eval-expr (nth 3 arg-exprs) env)) (a4 (bsfrg-eval-expr (nth 4 arg-exprs) env)) (a5 (bsfrg-eval-expr (nth 5 arg-exprs) env)))
          (bsfrg-eval-inline-slot-set 0 a0)
@@ -2647,7 +2899,7 @@
          (bsfrg-eval-inline-slot-set 3 a3)
          (bsfrg-eval-inline-slot-set 4 a4)
          (bsfrg-eval-inline-slot-set 5 a5)
-         (bsfrg-eval-inline-eval body body-env)))
+         (bsfrg-eval-inline-run-root body body-env)))
       ((= arity 7)
        (let* ((a0 (bsfrg-eval-expr (nth 0 arg-exprs) env)) (a1 (bsfrg-eval-expr (nth 1 arg-exprs) env)) (a2 (bsfrg-eval-expr (nth 2 arg-exprs) env)) (a3 (bsfrg-eval-expr (nth 3 arg-exprs) env)) (a4 (bsfrg-eval-expr (nth 4 arg-exprs) env)) (a5 (bsfrg-eval-expr (nth 5 arg-exprs) env)) (a6 (bsfrg-eval-expr (nth 6 arg-exprs) env)))
          (bsfrg-eval-inline-slot-set 0 a0)
@@ -2657,7 +2909,7 @@
          (bsfrg-eval-inline-slot-set 4 a4)
          (bsfrg-eval-inline-slot-set 5 a5)
          (bsfrg-eval-inline-slot-set 6 a6)
-         (bsfrg-eval-inline-eval body body-env)))
+         (bsfrg-eval-inline-run-root body body-env)))
       ((= arity 8)
        (let* ((a0 (bsfrg-eval-expr (nth 0 arg-exprs) env)) (a1 (bsfrg-eval-expr (nth 1 arg-exprs) env)) (a2 (bsfrg-eval-expr (nth 2 arg-exprs) env)) (a3 (bsfrg-eval-expr (nth 3 arg-exprs) env)) (a4 (bsfrg-eval-expr (nth 4 arg-exprs) env)) (a5 (bsfrg-eval-expr (nth 5 arg-exprs) env)) (a6 (bsfrg-eval-expr (nth 6 arg-exprs) env)) (a7 (bsfrg-eval-expr (nth 7 arg-exprs) env)))
          (bsfrg-eval-inline-slot-set 0 a0)
@@ -2668,7 +2920,7 @@
          (bsfrg-eval-inline-slot-set 5 a5)
          (bsfrg-eval-inline-slot-set 6 a6)
          (bsfrg-eval-inline-slot-set 7 a7)
-         (bsfrg-eval-inline-eval body body-env)))
+         (bsfrg-eval-inline-run-root body body-env)))
       (else (bsfrg-eval-fail "invalid inline lambda arity")))))
 
 (define (bsfrg-eval-inline-plan-for value)
@@ -2818,10 +3070,10 @@
             (bsfrg-eval-lambda-cache-store
               expr mutated tagged shortcut))))))
 
-(define (bsfrg-eval-make-closure params body env)
+(define (bsfrg-eval-make-closure-named name params body env)
   (let ((mutated (bsfrg-eval-mutation-info params body)))
     (if (null? mutated)
-        (let ((plan (bsfrg-eval-inline-compile params body env)))
+        (let ((plan (bsfrg-eval-inline-compile params body env name)))
           (if plan
               (list bsfrg-eval-inline-closure-marker
                     (cons bsfrg-eval-argframe-marker params)
@@ -2830,6 +3082,9 @@
                     (cons bsfrg-eval-argframe-marker params)
                     body env mutated #f)))
         (list bsfrg-eval-closure-marker params body env mutated #f))))
+
+(define (bsfrg-eval-make-closure params body env)
+  (bsfrg-eval-make-closure-named nil params body env))
 
 (define (bsfrg-eval-arity-check-params params args)
   (cond
@@ -3617,7 +3872,7 @@
            (if (bsfrg-eval-define-skip? name persistent?)
                (bsfrg-eval-define-existing name)
                (bsfrg-eval-define-name name
-                 (bsfrg-eval-make-closure params body nil)
+                 (bsfrg-eval-make-closure-named name params body nil)
                  persistent?))))
         (else
          (bsfrg-eval-fail "define target must be a symbol or signature list"))))))

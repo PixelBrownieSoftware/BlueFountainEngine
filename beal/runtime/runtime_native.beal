@@ -34,10 +34,12 @@
 (define (ceil value) (- 0 (floor (- 0 value))))
 
 (define (read-all text)
-  (let ((read (bsfrg-r-read-all-result text)))
-    (if (nth 0 read)
-        (map bsfrg->datum (nth 1 read))
-        (error (nth 1 read)))))
+  (if (not (string? text))
+      (throw 'runtime-compile-error "Could not read source file")
+      (let ((read (bsfrg-r-read-all-result text)))
+        (if (nth 0 read)
+            (map bsfrg->datum (nth 1 read))
+            (throw 'runtime-compile-error (nth 1 read))))))
 
 (define (runtime-print-join values acc first)
   (if (null? values)
@@ -127,6 +129,11 @@
         'renderer3d-update-batch-cache
         'renderer3d-update-primitive-batch-cache
         'renderer3d-draw-batch-cache
+        'renderer3d-draw-batch-cache-offset
+        'renderer3d-create-draw-plan
+        'renderer3d-batch-cache-opaque?
+        'renderer3d-draw-plan
+        'renderer3d-free-draw-plan
         'renderer3d-free-batch-cache
         'renderer3d-clear-fog
         'renderer3d-clear-sky
@@ -156,6 +163,8 @@
         'renderer3d-set-occlusion-chunk-size
         'renderer3d-set-occlusion-culling
         'renderer3d-set-occlusion-query-cap
+        'renderer3d-visibility-stat
+        'renderer3d-visibility-stats
         'renderer3d-set-light
         'renderer3d-set-model-animation
         'renderer3d-set-shader
@@ -182,6 +191,7 @@
         'renderer-batch-texture
         'renderer-batch-texture-region
         'renderer-draw-batch
+        'renderer-draw-triangle
         'renderer-draw-line
         'renderer-draw-line-fixed
         'renderer-draw-rect
@@ -345,6 +355,7 @@
 
 (define runtime-native-pinned-used #f)
 (define runtime-native-last-launch-error nil)
+(define runtime-native-try-compile-error nil)
 
 (define (runtime-native-format-launch-error message)
   (let ((text (if (string? message) message (write-to-string message)))
@@ -439,6 +450,7 @@
 
 (define (launch-project path)
   (set! runtime-native-last-launch-error nil)
+  (set! runtime-native-try-compile-error nil)
   (let* ((pinned-raw (and (not runtime-native-pinned-used)
                           (string? runtime-native-pinned-manifest)
                           runtime-native-pinned-manifest))
@@ -504,6 +516,11 @@
                       (if (nh-active) (host-profile-project path #t) #t)
                       #t)
                     (begin
+                      (if (string? runtime-native-try-compile-error)
+                          (host-stderr
+                            (string-append runtime-native-try-compile-error
+                                           "\n"))
+                          #t)
                       (let ((message
                               (runtime-native-format-launch-error
                                 (nth 1 result))))
@@ -767,6 +784,7 @@
 (define nh-op-draw-clear 16)
 (define nh-op-draw-rect 17)
 (define nh-op-draw-line 18)
+(define nh-op-draw-triangle 262)
 (define nh-op-draw-text 19)
 (define nh-op-draw-push-clip 20)
 (define nh-op-draw-pop-clip 21)
@@ -908,6 +926,7 @@
 (define nh-op-r3d-create-mesh 162)
 (define nh-op-r3d-draw-model-batch 163)
 (define nh-op-r3d-draw-model-batch-offset 164)
+(define nh-op-r3d-visibility-stat 165)
 (define nh-op-r3d-draw-model-textured-batch 167)
 (define nh-op-r3d-set-shader-uniform 169)
 (define nh-op-r3d-load-model 170)
@@ -948,11 +967,17 @@
 (define nh-op-r3d-set-ignore-unlit 195)
 (define nh-op-r3d-set-clear 196)
 (define nh-op-r3d-set-model-animation-index 197)
+(define nh-op-r3d-set-model-animation-name 266)
 (define nh-op-r3d-end 198)
 (define nh-op-r3d-batch-cache-create 206)
 (define nh-op-r3d-batch-cache-update 207)
 (define nh-op-r3d-batch-cache-draw 208)
 (define nh-op-r3d-batch-cache-free 209)
+(define nh-op-r3d-batch-cache-draw-offset 261)
+(define nh-op-r3d-draw-plan-create 263)
+(define nh-op-r3d-draw-plan-draw 264)
+(define nh-op-r3d-draw-plan-free 265)
+(define nh-op-r3d-batch-cache-opaque 267)
 (define nh-op-vessel-exists 218)
 (define nh-op-vessel-delete 219)
 (define nh-op-profile-open 230)
@@ -1107,7 +1132,13 @@
 (define (host-process-pending-launch) #t)
 
 (define (request-quit)
-  (if (nh-active) (native-host-call nh-op-request-quit) #t)
+  ; Release relative pointer capture immediately on quit so an FPS game can
+  ; never leave the OS cursor grabbed while shutdown/window teardown runs.
+  (if (nh-active)
+      (begin
+        (native-host-call nh-op-mouse-capture 0)
+        (native-host-call nh-op-request-quit))
+      #t)
   #t)
 (define (key-held? key)
   (if (nh-active) (nh-bool (native-host-call nh-op-key-held key)) #f))
@@ -1518,6 +1549,11 @@
   (if (nh-active)
       (nh-bool (native-host-call nh-op-draw-line
                   x1 y1 x2 y2 red green blue alpha thickness))
+      #f))
+(define (renderer-draw-triangle x1 y1 x2 y2 x3 y3 red green blue alpha)
+  (if (nh-active)
+      (nh-bool (native-host-call nh-op-draw-triangle
+                  x1 y1 x2 y2 x3 y3 red green blue alpha))
       #f))
 (define (draw-text text x y red green blue alpha scale)
   (if (nh-active)
@@ -2036,6 +2072,43 @@
         (nh-bool (native-host-call nh-op-r3d-batch-cache-draw
                     cache-id tex (if force-triplanar 1 0))))))
 
+(define (renderer3d-batch-cache-opaque? cache-id texture-id)
+  (if (not (nh-active))
+      #f
+      (let ((tex (if (and (number? texture-id) (> texture-id 0))
+                     texture-id 0)))
+        (nh-bool (native-host-call nh-op-r3d-batch-cache-opaque
+                    cache-id tex)))))
+
+(define (renderer3d-draw-batch-cache-offset
+         cache-id texture-id force-triplanar dx dy dz)
+  (if (not (nh-active))
+      #f
+      (let ((tex (if (and (number? texture-id) (> texture-id 0))
+                     texture-id 0)))
+        (nh-bool (native-host-call nh-op-r3d-batch-cache-draw-offset
+                    cache-id tex (if force-triplanar 1 0) dx dy dz)))))
+
+(define (renderer3d-create-draw-plan entries)
+  (if (not (nh-active))
+      nil
+      (begin
+        (host-r3d-stage-reset)
+        (runtime3d-stage-list entries)
+        (let ((id (native-host-call nh-op-r3d-draw-plan-create)))
+          (if (> id 0) id nil)))))
+
+(define (renderer3d-draw-plan plan-id dx dy dz)
+  (if (not (nh-active))
+      #f
+      (nh-bool (native-host-call nh-op-r3d-draw-plan-draw
+                  plan-id dx dy dz))))
+
+(define (renderer3d-free-draw-plan plan-id)
+  (if (not (nh-active))
+      #f
+      (nh-bool (native-host-call nh-op-r3d-draw-plan-free plan-id))))
+
 (define (renderer3d-free-batch-cache cache-id)
   (if (not (nh-active))
       #f
@@ -2214,6 +2287,17 @@
       (nh-bool (native-host-call nh-op-r3d-set-occlusion-query-cap
                   (if (and (number? cap) (>= cap 0)) (floor cap) 0)))
       #f))
+(define (renderer3d-visibility-stat stat)
+  (if (and (nh-active) (number? stat) (>= stat 0) (< stat 6))
+      (native-host-call nh-op-r3d-visibility-stat (floor stat))
+      0))
+(define (renderer3d-visibility-stats)
+  (list (renderer3d-visibility-stat 0)
+        (renderer3d-visibility-stat 1)
+        (renderer3d-visibility-stat 2)
+        (renderer3d-visibility-stat 3)
+        (renderer3d-visibility-stat 4)
+        (renderer3d-visibility-stat 5)))
 (define (renderer3d-set-clear r g b a)
   (if (nh-active)
       (nh-bool (native-host-call nh-op-r3d-set-clear r g b a))
@@ -2232,26 +2316,8 @@
 (define (renderer3d-set-model-animation id name time)
   (if (not (nh-active))
       #f
-      (if (or (not (string? name)) (= (string-byte-length name) 0))
-          (nh-bool (native-host-call nh-op-r3d-set-model-animation-index
-                      id -1 time))
-          (let* ((names (renderer3d-model-animations id))
-                 (index (runtime3d-animation-index-loop names name 0)))
-            (if (not index)
-                (let ((numeric (string->number name)))
-                  (if (and (number? numeric) (integer? numeric)
-                           (>= numeric 0) (< numeric (length names)))
-                      (begin
-                        (set! index numeric)
-                        #t)
-                      #f)))
-            (if index
-                (let* ((duration (native-host-call-double
-                                   nh-op-model-anim-duration id index))
-                       (wrapped (runtime3d-wrap-animation-time time duration)))
-                  (nh-bool (native-host-call nh-op-r3d-set-model-animation-index
-                              id index wrapped)))
-                #f)))))
+      (nh-bool (native-host-call nh-op-r3d-set-model-animation-name
+                  id (if (string? name) name "") time))))
 (define (renderer3d-end)
   (if (nh-active)
       (nh-bool (native-host-call nh-op-r3d-end))
@@ -2285,15 +2351,27 @@
         #t)
       #t))
 
+; Compiler safe points pump events often but only collect after meaningful
+; heap allocation growth, so large-project RXC/RVASM compilation does not
+; rescan the whole live compiler AST thousands of times.
 (define runtime-native-compiler-gc-counter 0)
+(define runtime-native-compiler-gc-last-alloc 0)
+(define runtime-native-compiler-gc-headroom 67108864)
 (define (runtime-native-compiler-gc-safe-point)
   (set! runtime-native-compiler-gc-counter (+ runtime-native-compiler-gc-counter 1))
   (if (>= runtime-native-compiler-gc-counter 512)
       (begin
         (set! runtime-native-compiler-gc-counter 0)
         (if (nh-active) (native-host-call nh-op-pump-events) nil)
-        (gc-collect)
-        #t)
+        (let ((allocated (heap-allocated)))
+          (if (or (= runtime-native-compiler-gc-last-alloc 0)
+                  (>= (- allocated runtime-native-compiler-gc-last-alloc)
+                      runtime-native-compiler-gc-headroom))
+              (begin
+                (gc-collect)
+                (set! runtime-native-compiler-gc-last-alloc allocated)
+                #t)
+              #t)))
       #t))
 (set! rxc-gc-hook runtime-native-compiler-gc-safe-point)
 (set! rvasm-gc-hook runtime-native-compiler-gc-safe-point)
@@ -2331,17 +2409,33 @@
         #t))
   address)
 
+(define (runtime-native-compile-raise message)
+  (throw 'runtime-compile-error message))
+
+(set! rxc-error-hook runtime-native-compile-raise)
+(set! rvasm-error-hook runtime-native-compile-raise)
+
 (define (runtime-native-try-compile-launch path manifest whole-project)
-  (let* ((paths (if (and (runtime-native-manifest-file? manifest)
-                         whole-project)
-                    (rxc-manifest-files manifest)
-                    (list path)))
-         (bootstrap (list "blue_fountain_pull.beal"))
-         (asm (rxc-compile-source-paths-with-bootstrap paths bootstrap))
-         (bytecode (rvasm-assemble asm)))
-    (set! rxc-world-globals nil)
-    (rvm-world-start bytecode)
-    #t))
+  (let ((caught
+          (catch-result 'runtime-compile-error
+            (lambda ()
+              (let* ((paths (if (and (runtime-native-manifest-file? manifest)
+                                     whole-project)
+                                (rxc-manifest-files manifest)
+                                (list path)))
+                     (bootstrap (list "blue_fountain_pull.beal"))
+                     (asm (rxc-compile-source-paths-with-bootstrap
+                            paths bootstrap))
+                     (bytecode (rvasm-assemble asm)))
+                (set! rxc-world-globals nil)
+                (rvm-world-start bytecode)
+                #t)))))
+    (if (nth 0 caught)
+        (nth 1 caught)
+        (begin
+          (set! rxc-world-globals nil)
+          (set! runtime-native-try-compile-error (nth 1 caught))
+          #f))))
 (define (rxc-global-get name)
   (let ((sym (rxc-global-name name)))
     (let ((cell (bsfrg-eval-lookup-cell nil sym)))

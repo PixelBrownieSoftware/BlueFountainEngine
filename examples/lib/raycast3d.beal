@@ -1,0 +1,179 @@
+; Reusable world / entity / screen raycasting for 3D worlds (BEAL).
+;
+; Requires examples/lib/collision3d.beal, octree3d.beal,
+; spatial-grid3d.beal and camera3d.beal.
+;
+; Hit format: (t item px py pz nx ny nz) or nil
+;   t      world distance along the (normalized) ray
+;   item   entity, raw AABB list, or nil depending on the query
+;   px py pz  world hit point
+;   nx ny nz  surface normal (zero for a ray starting inside a shape)
+;
+; Supported targets:
+;   - raw AABB lists
+;   - entities with "aabb", "collision-size", or x/y/z + radius fields
+;   - octree3d trees (static/uneven AABB worlds)
+;   - spatial-grid3d grids (dynamic spheres/points)
+;
+; Quick start:
+;   (define hit (raycast3d-cast-world origin dir 64 world))
+;   (if hit (print (raycast3d-hit-item hit)))
+;   (define cam-hit
+;     (raycast3d-cast-camera cam mx my 0 0 vw vh 70 64 world))
+
+(require "examples/lib/collision3d.beal")
+(require "examples/lib/octree3d.beal")
+(require "examples/lib/spatial-grid3d.beal")
+(require "examples/lib/camera3d.beal")
+
+(define (raycast3d-epsilon) 0.000001)
+
+(define (raycast3d-hit-t hit) (nth 0 hit))
+(define (raycast3d-hit-item hit) (nth 1 hit))
+(define (raycast3d-hit-point hit) (list (nth 2 hit) (nth 3 hit) (nth 4 hit)))
+(define (raycast3d-hit-normal hit) (list (nth 5 hit) (nth 6 hit) (nth 7 hit)))
+
+; Build a hit with an arbitrary item payload.
+(define (raycast3d-make-hit raw-hit item)
+  (list (nth 0 raw-hit) item
+        (nth 1 raw-hit) (nth 2 raw-hit) (nth 3 raw-hit)
+        (nth 4 raw-hit) (nth 5 raw-hit) (nth 6 raw-hit)))
+
+; True when candidate is closer than best (or best is nil).
+(define (raycast3d-better-hit? candidate best)
+  (if (null? candidate)
+      #f
+      (if (null? best)
+          #t
+          (< (nth 0 candidate) (nth 0 best)))))
+
+; ---------------------------------------------------------------------------
+; Exact single-object casts
+; ---------------------------------------------------------------------------
+
+(define (raycast3d-entity-hit entity origin dir max-distance)
+  (if (collision3d-entity-box? entity)
+      (let ((raw (collision3d-ray-aabb
+                   origin dir max-distance (collision3d-entity-aabb entity))))
+        (if (not (null? raw)) (raycast3d-make-hit raw entity) nil))
+      (let ((raw (collision3d-ray-sphere
+                   origin dir (collision3d-entity-sphere entity) max-distance)))
+        (if (not (null? raw)) (raycast3d-make-hit raw entity) nil))))
+
+(define (raycast3d-octree-item-hit item origin dir max-distance)
+  (let ((raw (collision3d-ray-aabb
+               origin dir max-distance (octree3d-item-aabb item))))
+    (if (not (null? raw)) (raycast3d-make-hit raw item) nil)))
+
+(define (raycast3d-grid-item-hit item origin dir max-distance)
+  (if (collision3d-entity-box? item)
+      (let ((raw (collision3d-ray-aabb
+                   origin dir max-distance (collision3d-entity-aabb item))))
+        (if (not (null? raw)) (raycast3d-make-hit raw item) nil))
+      (let* ((sphere (list (spatial-grid3d-item-x item)
+                           (spatial-grid3d-item-y item)
+                           (spatial-grid3d-item-z item)
+                           (spatial-grid3d-item-radius item)))
+             (raw (collision3d-ray-sphere
+                    origin dir sphere max-distance)))
+        (if (not (null? raw)) (raycast3d-make-hit raw item) nil))))
+
+; ---------------------------------------------------------------------------
+; Collection casts
+; ---------------------------------------------------------------------------
+
+(define (raycast3d-cast-aabbs-loop boxes origin dir max-distance best)
+  (if (null? boxes)
+      best
+      (let* ((box (car boxes))
+             (raw (collision3d-ray-aabb origin dir max-distance box))
+             (hit (if (not (null? raw)) (raycast3d-make-hit raw box) nil)))
+        (raycast3d-cast-aabbs-loop
+          (cdr boxes) origin dir max-distance
+          (if (raycast3d-better-hit? hit best) hit best)))))
+
+(define (raycast3d-cast-aabbs origin dir max-distance boxes)
+  (if (or (null? boxes) (< max-distance 0))
+      nil
+      (raycast3d-cast-aabbs-loop boxes origin dir max-distance nil)))
+
+(define (raycast3d-cast-entities-loop entities origin dir max-distance best)
+  (if (null? entities)
+      best
+      (let ((hit (raycast3d-entity-hit (car entities) origin dir max-distance)))
+        (raycast3d-cast-entities-loop
+          (cdr entities) origin dir max-distance
+          (if (raycast3d-better-hit? hit best) hit best)))))
+
+(define (raycast3d-cast-entities origin dir max-distance entities)
+  (if (or (null? entities) (< max-distance 0))
+      nil
+      (raycast3d-cast-entities-loop entities origin dir max-distance nil)))
+
+(define (raycast3d-cast-octree-loop items origin dir max-distance best)
+  (if (null? items)
+      best
+      (let ((hit (raycast3d-octree-item-hit
+                   (car items) origin dir max-distance)))
+        (raycast3d-cast-octree-loop
+          (cdr items) origin dir max-distance
+          (if (raycast3d-better-hit? hit best) hit best)))))
+
+(define (raycast3d-cast-octree tree origin dir max-distance)
+  (if (< max-distance 0)
+      nil
+      (raycast3d-cast-octree-loop
+        (octree3d-query-ray tree origin dir max-distance)
+        origin dir max-distance nil)))
+
+(define (raycast3d-cast-grid-loop items origin dir max-distance best)
+  (if (null? items)
+      best
+      (let ((hit (raycast3d-grid-item-hit
+                   (car items) origin dir max-distance)))
+        (raycast3d-cast-grid-loop
+          (cdr items) origin dir max-distance
+          (if (raycast3d-better-hit? hit best) hit best)))))
+
+(define (raycast3d-cast-grid grid origin dir max-distance)
+  (if (< max-distance 0)
+      nil
+      (raycast3d-cast-grid-loop
+        (spatial-grid3d-query-ray
+          grid (nth 0 origin) (nth 1 origin) (nth 2 origin)
+          (nth 0 dir) (nth 1 dir) (nth 2 dir) max-distance)
+        origin dir max-distance nil)))
+
+; World can be nil, a list of AABB lists, an octree3d tree or a
+; spatial-grid3d grid.
+(define (raycast3d-cast-world origin dir max-distance world)
+  (if (< max-distance 0)
+      nil
+      (if (or (null? world) (pair? world))
+          (raycast3d-cast-aabbs origin dir max-distance world)
+          (if (entity-get world "root")
+              (raycast3d-cast-octree world origin dir max-distance)
+              (if (entity-get world "buckets")
+                  (raycast3d-cast-grid world origin dir max-distance)
+                  nil)))))
+
+(define (raycast3d-line-of-sight? origin target world)
+  (let* ((dx (- (nth 0 target) (nth 0 origin)))
+         (dy (- (nth 1 target) (nth 1 origin)))
+         (dz (- (nth 2 target) (nth 2 origin)))
+         (distance (sqrt (+ (* dx dx) (* dy dy) (* dz dz)))))
+    (if (<= distance (raycast3d-epsilon))
+        #t
+        (let ((hit (raycast3d-cast-world
+                     origin (list dx dy dz) distance world)))
+          (if (null? hit)
+              #t
+              (< (- distance (raycast3d-epsilon)) (nth 0 hit)))))))
+
+; Screen-space ray from camera3d-orbit/camera3d-ray convention.
+(define (raycast3d-cast-camera cam mx my vx vy vw vh fov max-distance world)
+  (let ((ray (camera3d-ray cam mx my vx vy vw vh fov)))
+    (raycast3d-cast-world
+      (list (nth 0 ray) (nth 1 ray) (nth 2 ray))
+      (list (nth 3 ray) (nth 4 ray) (nth 5 ray))
+      max-distance world)))

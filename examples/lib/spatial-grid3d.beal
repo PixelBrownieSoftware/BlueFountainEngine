@@ -1,0 +1,869 @@
+; Uniform 3D spatial grid / spatial hash for dynamic spheres/points (BEAL).
+;
+; Items are spheres stored by center (x y z) and radius (point items use
+; radius 0). They live on intrusive cell and active linked lists, so moving an
+; item to a new cell is O(1) and same-cell updates allocate no list nodes.
+; Queries visit only cells overlapping the query box expanded by the grid's
+; maximum item radius, then perform exact sphere/box/segment tests.
+;
+; Useful for bullets, enemies, pickups and moving obstacles. Use
+; examples/lib/octree3d.beal for static or uneven AABB worlds, and
+; examples/lib/collision3d.beal for the underlying shape math.
+;
+; Quick start:
+;   (define grid (spatial-grid3d-create "enemies" 8.0))
+;   (spatial-grid3d-insert grid enemy x y z radius)
+;   (spatial-grid3d-update grid enemy new-x new-y new-z radius)
+;   (spatial-grid3d-each-sphere grid px py pz r hit-fn)
+;   (spatial-grid3d-remove grid enemy)
+;
+; One grid membership per item at a time. Reserved fields beginning with
+; "__spatial3-" are managed by this library; do not write them from game code.
+
+(define-persistent spatial-grid3d-id-counter
+  (entity-create "spatial-grid3d-id-counter"))
+(define-persistent spatial-grid3d-id-counter-init
+  (entity-set spatial-grid3d-id-counter "next" 1))
+
+(define (spatial-grid3d-next-id)
+  (let ((id (entity-get spatial-grid3d-id-counter "next")))
+    (entity-set spatial-grid3d-id-counter "next" (+ id 1))
+    id))
+
+(define (spatial-grid3d-finite? value)
+  (and (number? value) (= value value)))
+
+(define (spatial-grid3d-epsilon) 0.000001)
+
+(define (spatial-grid3d-check-grid grid label)
+  (if (or (not grid) (not (number? (entity-get grid "id"))))
+      (error (string-append "Spatial grid 3D: " label
+                            " expects a spatial grid 3D"))
+      #t))
+
+(define (spatial-grid3d-check-number value label)
+  (if (not (spatial-grid3d-finite? value))
+      (error (string-append "Spatial grid 3D: " label
+                            " must be a finite number"))
+      #t))
+
+(define (spatial-grid3d-check-radius radius)
+  (spatial-grid3d-check-number radius "radius")
+  (if (< radius 0)
+      (error "Spatial grid 3D: radius cannot be negative")
+      #t))
+
+; ---------------------------------------------------------------------------
+; Creation / cell helpers
+; ---------------------------------------------------------------------------
+
+(define (spatial-grid3d-create name cell-size)
+  (if (not (string? name))
+      (error "Spatial grid 3D: name must be a string")
+      nil)
+  (if (= (string-byte-length name) 0)
+      (error "Spatial grid 3D: name cannot be empty")
+      nil)
+  (if (not (spatial-grid3d-finite? cell-size))
+      (error "Spatial grid 3D: cell-size must be a finite number")
+      nil)
+  (if (<= cell-size 0)
+      (error "Spatial grid 3D: cell-size must be greater than zero")
+      nil)
+  (let ((grid (entity-create (string-append "spatial-grid3d:" name))))
+    (entity-set grid "name" name)
+    (entity-set grid "id" (spatial-grid3d-next-id))
+    (entity-set grid "cell-size" cell-size)
+    (entity-set grid "buckets"
+      (entity-create (string-append "spatial-grid3d-buckets:" name)))
+    (entity-set grid "active-head" nil)
+    (entity-set grid "count" 0)
+    (entity-set grid "max-radius" 0)
+    (entity-set grid "inserts" 0)
+    (entity-set grid "updates" 0)
+    (entity-set grid "removals" 0)
+    (entity-set grid "queries" 0)
+    (entity-set grid "rejected" 0)
+    grid))
+
+(define (spatial-grid3d-cell-coord grid value)
+  (floor (/ value (entity-get grid "cell-size"))))
+
+(define (spatial-grid3d-cell-key cx cy cz)
+  (string-append (write-to-string cx) ","
+                 (write-to-string cy) ","
+                 (write-to-string cz)))
+
+; ---------------------------------------------------------------------------
+; Intrusive cell/active links
+; ---------------------------------------------------------------------------
+
+(define (spatial-grid3d-link-cell grid item cx cy cz key)
+  (let* ((buckets (entity-get grid "buckets"))
+         (head (entity-get buckets key)))
+    (entity-set item "__spatial3-prev" nil)
+    (entity-set item "__spatial3-next" head)
+    (if head (entity-set head "__spatial3-prev" item) nil)
+    (entity-set buckets key item)
+    (entity-set item "__spatial3-cx" cx)
+    (entity-set item "__spatial3-cy" cy)
+    (entity-set item "__spatial3-cz" cz)
+    (entity-set item "__spatial3-cell-key" key)))
+
+(define (spatial-grid3d-unlink-cell grid item)
+  (let ((prev (entity-get item "__spatial3-prev"))
+        (next (entity-get item "__spatial3-next"))
+        (key (entity-get item "__spatial3-cell-key")))
+    (if prev
+        (entity-set prev "__spatial3-next" next)
+        (entity-set (entity-get grid "buckets") key next))
+    (if next (entity-set next "__spatial3-prev" prev) nil)
+    (entity-set item "__spatial3-prev" nil)
+    (entity-set item "__spatial3-next" nil)
+    (entity-set item "__spatial3-cell-key" nil)))
+
+(define (spatial-grid3d-link-active grid item)
+  (let ((head (entity-get grid "active-head")))
+    (entity-set item "__spatial3-active-prev" nil)
+    (entity-set item "__spatial3-active-next" head)
+    (if head (entity-set head "__spatial3-active-prev" item) nil)
+    (entity-set grid "active-head" item)))
+
+(define (spatial-grid3d-unlink-active grid item)
+  (let ((prev (entity-get item "__spatial3-active-prev"))
+        (next (entity-get item "__spatial3-active-next")))
+    (if prev
+        (entity-set prev "__spatial3-active-next" next)
+        (entity-set grid "active-head" next))
+    (if next (entity-set next "__spatial3-active-prev" prev) nil)
+    (entity-set item "__spatial3-active-prev" nil)
+    (entity-set item "__spatial3-active-next" nil)))
+
+; ---------------------------------------------------------------------------
+; Insert / update / remove
+; ---------------------------------------------------------------------------
+
+(define (spatial-grid3d-insert grid item x y z &optional (radius 0))
+  (spatial-grid3d-check-grid grid "insert")
+  (spatial-grid3d-check-number x "x")
+  (spatial-grid3d-check-number y "y")
+  (spatial-grid3d-check-number z "z")
+  (spatial-grid3d-check-radius radius)
+  (if (entity-get item "__spatial3-active")
+      (if (= (entity-get item "__spatial3-grid-id") (entity-get grid "id"))
+          (spatial-grid3d-update grid item x y z radius)
+          (begin
+            (entity-set grid "rejected"
+              (+ 1 (entity-get grid "rejected")))
+            nil))
+      (let* ((cx (spatial-grid3d-cell-coord grid x))
+             (cy (spatial-grid3d-cell-coord grid y))
+             (cz (spatial-grid3d-cell-coord grid z))
+             (key (spatial-grid3d-cell-key cx cy cz))
+             (max-radius (entity-get grid "max-radius")))
+        (entity-set item "__spatial3-grid-id" (entity-get grid "id"))
+        (entity-set item "__spatial3-active" #t)
+        (entity-set item "__spatial3-x" x)
+        (entity-set item "__spatial3-y" y)
+        (entity-set item "__spatial3-z" z)
+        (entity-set item "__spatial3-radius" radius)
+        (spatial-grid3d-link-cell grid item cx cy cz key)
+        (spatial-grid3d-link-active grid item)
+        (entity-set grid "count" (+ 1 (entity-get grid "count")))
+        (entity-set grid "inserts" (+ 1 (entity-get grid "inserts")))
+        (if (> radius max-radius)
+            (entity-set grid "max-radius" radius)
+            nil)
+        item)))
+
+(define (spatial-grid3d-update grid item x y z &optional (radius 0))
+  (spatial-grid3d-check-grid grid "update")
+  (spatial-grid3d-check-number x "x")
+  (spatial-grid3d-check-number y "y")
+  (spatial-grid3d-check-number z "z")
+  (spatial-grid3d-check-radius radius)
+  (if (not (entity-get item "__spatial3-active"))
+      (spatial-grid3d-insert grid item x y z radius)
+      (if (not (= (entity-get item "__spatial3-grid-id")
+                  (entity-get grid "id")))
+          (begin
+            (entity-set grid "rejected"
+              (+ 1 (entity-get grid "rejected")))
+            nil)
+          (let* ((new-cx (spatial-grid3d-cell-coord grid x))
+                 (new-cy (spatial-grid3d-cell-coord grid y))
+                 (new-cz (spatial-grid3d-cell-coord grid z))
+                 (old-cx (entity-get item "__spatial3-cx"))
+                 (old-cy (entity-get item "__spatial3-cy"))
+                 (old-cz (entity-get item "__spatial3-cz"))
+                 (max-radius (entity-get grid "max-radius")))
+            (entity-set item "__spatial3-x" x)
+            (entity-set item "__spatial3-y" y)
+            (entity-set item "__spatial3-z" z)
+            (entity-set item "__spatial3-radius" radius)
+            (if (or (not (= new-cx old-cx))
+                    (not (= new-cy old-cy))
+                    (not (= new-cz old-cz)))
+                (begin
+                  (spatial-grid3d-unlink-cell grid item)
+                  (spatial-grid3d-link-cell grid item new-cx new-cy new-cz
+                    (spatial-grid3d-cell-key new-cx new-cy new-cz)))
+                nil)
+            (if (> radius max-radius)
+                (entity-set grid "max-radius" radius)
+                nil)
+            (entity-set grid "updates" (+ 1 (entity-get grid "updates")))
+            item))))
+
+(define (spatial-grid3d-remove grid item)
+  (spatial-grid3d-check-grid grid "remove")
+  (if (or (not (entity-get item "__spatial3-active"))
+          (not (= (entity-get item "__spatial3-grid-id")
+                  (entity-get grid "id"))))
+      #f
+      (begin
+        (spatial-grid3d-unlink-cell grid item)
+        (spatial-grid3d-unlink-active grid item)
+        (entity-set item "__spatial3-grid-id" nil)
+        (entity-set item "__spatial3-active" #f)
+        (entity-set item "__spatial3-x" nil)
+        (entity-set item "__spatial3-y" nil)
+        (entity-set item "__spatial3-z" nil)
+        (entity-set item "__spatial3-radius" nil)
+        (entity-set item "__spatial3-cx" nil)
+        (entity-set item "__spatial3-cy" nil)
+        (entity-set item "__spatial3-cz" nil)
+        (entity-set grid "count" (- (entity-get grid "count") 1))
+        (entity-set grid "removals" (+ 1 (entity-get grid "removals")))
+        #t)))
+
+(define (spatial-grid3d-max-radius-loop item maximum)
+  (if (null? item)
+      maximum
+      (let ((radius (entity-get item "__spatial3-radius")))
+        (spatial-grid3d-max-radius-loop
+          (entity-get item "__spatial3-active-next")
+          (if (> radius maximum) radius maximum)))))
+
+(define (spatial-grid3d-recompute-max-radius grid)
+  (spatial-grid3d-check-grid grid "recompute-max-radius")
+  (let ((maximum (spatial-grid3d-max-radius-loop
+                   (entity-get grid "active-head") 0)))
+    (entity-set grid "max-radius" maximum)
+    maximum))
+
+(define (spatial-grid3d-clear-loop item cleared)
+  (if (null? item)
+      cleared
+      (let ((next (entity-get item "__spatial3-active-next")))
+        (entity-set item "__spatial3-grid-id" nil)
+        (entity-set item "__spatial3-active" #f)
+        (entity-set item "__spatial3-x" nil)
+        (entity-set item "__spatial3-y" nil)
+        (entity-set item "__spatial3-z" nil)
+        (entity-set item "__spatial3-radius" nil)
+        (entity-set item "__spatial3-cx" nil)
+        (entity-set item "__spatial3-cy" nil)
+        (entity-set item "__spatial3-cz" nil)
+        (entity-set item "__spatial3-prev" nil)
+        (entity-set item "__spatial3-next" nil)
+        (entity-set item "__spatial3-cell-key" nil)
+        (entity-set item "__spatial3-active-prev" nil)
+        (entity-set item "__spatial3-active-next" nil)
+        (spatial-grid3d-clear-loop next (+ cleared 1)))))
+
+(define (spatial-grid3d-clear grid)
+  (spatial-grid3d-check-grid grid "clear")
+  (let ((cleared (spatial-grid3d-clear-loop
+                   (entity-get grid "active-head") 0)))
+    (entity-set grid "active-head" nil)
+    (entity-set grid "count" 0)
+    (entity-set grid "max-radius" 0)
+    (entity-set grid "buckets"
+      (entity-create
+        (string-append "spatial-grid3d-buckets:"
+                       (entity-get grid "name"))))
+    cleared))
+
+; ---------------------------------------------------------------------------
+; Match tests / query ranges
+; ---------------------------------------------------------------------------
+
+(define (spatial-grid3d-item-aabb-match? item qx qy qz qx2 qy2 qz2)
+  (let* ((r (entity-get item "__spatial3-radius"))
+         (x (entity-get item "__spatial3-x"))
+         (y (entity-get item "__spatial3-y"))
+         (z (entity-get item "__spatial3-z")))
+    (and (>= (+ x r) qx) (<= (- x r) qx2)
+         (>= (+ y r) qy) (<= (- y r) qy2)
+         (>= (+ z r) qz) (<= (- z r) qz2))))
+
+(define (spatial-grid3d-item-sphere-match? item cx cy cz radius)
+  (let* ((ir (entity-get item "__spatial3-radius"))
+         (dx (- (entity-get item "__spatial3-x") cx))
+         (dy (- (entity-get item "__spatial3-y") cy))
+         (dz (- (entity-get item "__spatial3-z") cz))
+         (sum (+ radius ir)))
+    (<= (+ (* dx dx) (* dy dy) (* dz dz)) (* sum sum))))
+
+(define (spatial-grid3d-closest-segment-dist2 px py pz ax ay az bx by bz)
+  (let* ((abx (- bx ax)) (aby (- by ay)) (abz (- bz az))
+         (apx (- px ax)) (apy (- py ay)) (apz (- pz az))
+         (len2 (+ (* abx abx) (* aby aby) (* abz abz))))
+    (if (<= len2 (spatial-grid3d-epsilon))
+        (+ (* apx apx) (* apy apy) (* apz apz))
+        (let* ((t (/ (+ (* apx abx) (* apy aby) (* apz abz)) len2)))
+          (let* ((t (if (< t 0) 0 (if (> t 1) 1 t)))
+                 (dx (- px (+ ax (* abx t))))
+                 (dy (- py (+ ay (* aby t))))
+                 (dz (- pz (+ az (* abz t)))))
+            (+ (* dx dx) (* dy dy) (* dz dz)))))))
+
+(define (spatial-grid3d-item-segment-match? item ax ay az bx by bz)
+  (let* ((ir (entity-get item "__spatial3-radius"))
+         (d2 (spatial-grid3d-closest-segment-dist2
+               (entity-get item "__spatial3-x")
+               (entity-get item "__spatial3-y")
+               (entity-get item "__spatial3-z")
+               ax ay az bx by bz)))
+    (<= d2 (* ir ir))))
+
+(define (spatial-grid3d-cell-range grid qx qy qz qx2 qy2 qz2)
+  (let ((r (entity-get grid "max-radius")))
+    (list
+      (spatial-grid3d-cell-coord grid (- qx r))
+      (spatial-grid3d-cell-coord grid (+ qx2 r))
+      (spatial-grid3d-cell-coord grid (- qy r))
+      (spatial-grid3d-cell-coord grid (+ qy2 r))
+      (spatial-grid3d-cell-coord grid (- qz r))
+      (spatial-grid3d-cell-coord grid (+ qz2 r)))))
+
+; A large query spanning more cells than active items is cheaper as an
+; active-list scan than as a huge cell-grid loop (also guards giant radii).
+(define (spatial-grid3d-range-cell-count range)
+  (let ((nx (+ 1 (- (nth 1 range) (nth 0 range))))
+        (ny (+ 1 (- (nth 3 range) (nth 2 range))))
+        (nz (+ 1 (- (nth 5 range) (nth 4 range)))))
+    (* (* nx ny) nz)))
+
+(define (spatial-grid3d-use-active-scan? grid range)
+  (let ((count (entity-get grid "count")))
+    (if (<= count 0)
+        #t
+        (let ((cells (spatial-grid3d-range-cell-count range))
+              (limit (max 64 (* count 2))))
+          (> cells limit)))))
+
+(define (spatial-grid3d-active-aabb-loop item qx qy qz qx2 qy2 qz2 acc)
+  (if (null? item)
+      acc
+      (let ((next (entity-get item "__spatial3-active-next")))
+        (if (spatial-grid3d-item-aabb-match? item qx qy qz qx2 qy2 qz2)
+            (spatial-grid3d-active-aabb-loop
+              next qx qy qz qx2 qy2 qz2 (cons item acc))
+            (spatial-grid3d-active-aabb-loop
+              next qx qy qz qx2 qy2 qz2 acc)))))
+
+(define (spatial-grid3d-active-sphere-loop item cx cy cz radius acc)
+  (if (null? item)
+      acc
+      (let ((next (entity-get item "__spatial3-active-next")))
+        (if (spatial-grid3d-item-sphere-match? item cx cy cz radius)
+            (spatial-grid3d-active-sphere-loop
+              next cx cy cz radius (cons item acc))
+            (spatial-grid3d-active-sphere-loop next cx cy cz radius acc)))))
+
+(define (spatial-grid3d-active-segment-loop item ax ay az bx by bz acc)
+  (if (null? item)
+      acc
+      (let ((next (entity-get item "__spatial3-active-next")))
+        (if (spatial-grid3d-item-segment-match? item ax ay az bx by bz)
+            (spatial-grid3d-active-segment-loop
+              next ax ay az bx by bz (cons item acc))
+            (spatial-grid3d-active-segment-loop next ax ay az bx by bz acc)))))
+
+(define (spatial-grid3d-active-each-aabb-loop item qx qy qz qx2 qy2 qz2 fn count)
+  (if (null? item)
+      count
+      (let ((next (entity-get item "__spatial3-active-next")))
+        (if (spatial-grid3d-item-aabb-match? item qx qy qz qx2 qy2 qz2)
+            (begin
+              (fn item)
+              (spatial-grid3d-active-each-aabb-loop
+                next qx qy qz qx2 qy2 qz2 fn (+ count 1)))
+            (spatial-grid3d-active-each-aabb-loop
+              next qx qy qz qx2 qy2 qz2 fn count)))))
+
+(define (spatial-grid3d-active-each-sphere-loop item cx cy cz radius fn count)
+  (if (null? item)
+      count
+      (let ((next (entity-get item "__spatial3-active-next")))
+        (if (spatial-grid3d-item-sphere-match? item cx cy cz radius)
+            (begin
+              (fn item)
+              (spatial-grid3d-active-each-sphere-loop
+                next cx cy cz radius fn (+ count 1)))
+            (spatial-grid3d-active-each-sphere-loop
+              next cx cy cz radius fn count)))))
+
+(define (spatial-grid3d-active-each-segment-loop item ax ay az bx by bz fn count)
+  (if (null? item)
+      count
+      (let ((next (entity-get item "__spatial3-active-next")))
+        (if (spatial-grid3d-item-segment-match? item ax ay az bx by bz)
+            (begin
+              (fn item)
+              (spatial-grid3d-active-each-segment-loop
+                next ax ay az bx by bz fn (+ count 1)))
+            (spatial-grid3d-active-each-segment-loop
+              next ax ay az bx by bz fn count)))))
+
+; ---------------------------------------------------------------------------
+; List queries: AABB / sphere / segment
+; ---------------------------------------------------------------------------
+
+(define (spatial-grid3d-aabb-items-loop item qx qy qz qx2 qy2 qz2 acc)
+  (if (null? item)
+      acc
+      (let ((next (entity-get item "__spatial3-next")))
+        (if (spatial-grid3d-item-aabb-match? item qx qy qz qx2 qy2 qz2)
+            (spatial-grid3d-aabb-items-loop
+              next qx qy qz qx2 qy2 qz2 (cons item acc))
+            (spatial-grid3d-aabb-items-loop
+              next qx qy qz qx2 qy2 qz2 acc)))))
+
+(define (spatial-grid3d-aabb-cells-loop grid q cx cx-max cy cy-max cz cz-max
+                                         cy-min cz-min acc)
+  (if (> cx cx-max)
+      acc
+      (if (> cy cy-max)
+          (spatial-grid3d-aabb-cells-loop
+            grid q (+ cx 1) cx-max cy-min cy-max cz-min cz-max cy-min cz-min acc)
+          (if (> cz cz-max)
+              (spatial-grid3d-aabb-cells-loop
+                grid q cx cx-max (+ cy 1) cy-max cz-min cz-max cy-min cz-min acc)
+              (let* ((key (spatial-grid3d-cell-key cx cy cz))
+                     (head (entity-get (entity-get grid "buckets") key))
+                     (next-acc (spatial-grid3d-aabb-items-loop
+                                 head (nth 0 q) (nth 1 q) (nth 2 q)
+                                 (nth 3 q) (nth 4 q) (nth 5 q) acc)))
+                (spatial-grid3d-aabb-cells-loop
+                  grid q cx cx-max cy cy-max (+ cz 1) cz-max cy-min cz-min
+                  next-acc))))))
+
+(define (spatial-grid3d-query-aabb grid min-x min-y min-z max-x max-y max-z)
+  (spatial-grid3d-check-grid grid "query-aabb")
+  (spatial-grid3d-check-number min-x "min-x")
+  (spatial-grid3d-check-number min-y "min-y")
+  (spatial-grid3d-check-number min-z "min-z")
+  (spatial-grid3d-check-number max-x "max-x")
+  (spatial-grid3d-check-number max-y "max-y")
+  (spatial-grid3d-check-number max-z "max-z")
+  (if (or (< max-x min-x) (< max-y min-y) (< max-z min-z))
+      (error "Spatial grid 3D: query max bounds cannot be smaller than min")
+      nil)
+  (entity-set grid "queries" (+ 1 (entity-get grid "queries")))
+  (let* ((range (spatial-grid3d-cell-range
+                  grid min-x min-y min-z max-x max-y max-z))
+         (cx-min (nth 0 range)) (cx-max (nth 1 range))
+         (cy-min (nth 2 range)) (cy-max (nth 3 range))
+         (cz-min (nth 4 range)) (cz-max (nth 5 range))
+         (q (list min-x min-y min-z max-x max-y max-z)))
+    (if (spatial-grid3d-use-active-scan? grid range)
+        (reverse
+          (spatial-grid3d-active-aabb-loop
+            (entity-get grid "active-head")
+            min-x min-y min-z max-x max-y max-z nil))
+        (reverse
+          (spatial-grid3d-aabb-cells-loop
+            grid q cx-min cx-max cy-min cy-max cz-min cz-max
+            cy-min cz-min nil)))))
+
+(define (spatial-grid3d-sphere-items-loop item cx cy cz radius acc)
+  (if (null? item)
+      acc
+      (let ((next (entity-get item "__spatial3-next")))
+        (if (spatial-grid3d-item-sphere-match? item cx cy cz radius)
+            (spatial-grid3d-sphere-items-loop
+              next cx cy cz radius (cons item acc))
+            (spatial-grid3d-sphere-items-loop next cx cy cz radius acc)))))
+
+(define (spatial-grid3d-sphere-cells-loop grid q cx cx-max cy cy-max
+                                           cz cz-max cy-min cz-min acc)
+  (if (> cx cx-max)
+      acc
+      (if (> cy cy-max)
+          (spatial-grid3d-sphere-cells-loop
+            grid q (+ cx 1) cx-max cy-min cy-max cz-min cz-max cy-min cz-min acc)
+          (if (> cz cz-max)
+              (spatial-grid3d-sphere-cells-loop
+                grid q cx cx-max (+ cy 1) cy-max cz-min cz-max cy-min cz-min acc)
+              (let* ((key (spatial-grid3d-cell-key cx cy cz))
+                     (head (entity-get (entity-get grid "buckets") key))
+                     (next-acc (spatial-grid3d-sphere-items-loop
+                                 head (nth 0 q) (nth 1 q) (nth 2 q)
+                                 (nth 3 q) acc)))
+                (spatial-grid3d-sphere-cells-loop
+                  grid q cx cx-max cy cy-max (+ cz 1) cz-max cy-min cz-min
+                  next-acc))))))
+
+(define (spatial-grid3d-query-sphere grid cx cy cz radius)
+  (spatial-grid3d-check-grid grid "query-sphere")
+  (spatial-grid3d-check-number cx "sphere x")
+  (spatial-grid3d-check-number cy "sphere y")
+  (spatial-grid3d-check-number cz "sphere z")
+  (spatial-grid3d-check-radius radius)
+  (let* ((qx (- cx radius)) (qy (- cy radius)) (qz (- cz radius))
+         (qx2 (+ cx radius)) (qy2 (+ cy radius)) (qz2 (+ cz radius))
+         (range (spatial-grid3d-cell-range grid qx qy qz qx2 qy2 qz2))
+         (cx-min (nth 0 range)) (cx-max (nth 1 range))
+         (cy-min (nth 2 range)) (cy-max (nth 3 range))
+         (cz-min (nth 4 range)) (cz-max (nth 5 range))
+         (q (list cx cy cz radius qx qy qz qx2 qy2 qz2)))
+    (entity-set grid "queries" (+ 1 (entity-get grid "queries")))
+    (if (spatial-grid3d-use-active-scan? grid range)
+        (reverse
+          (spatial-grid3d-active-sphere-loop
+            (entity-get grid "active-head") cx cy cz radius nil))
+        (reverse
+          (spatial-grid3d-sphere-cells-loop
+            grid q cx-min cx-max cy-min cy-max cz-min cz-max
+            cy-min cz-min nil)))))
+
+(define (spatial-grid3d-query-point grid x y z)
+  (spatial-grid3d-query-sphere grid x y z 0))
+
+(define (spatial-grid3d-segment-items-loop item ax ay az bx by bz acc)
+  (if (null? item)
+      acc
+      (let ((next (entity-get item "__spatial3-next")))
+        (if (spatial-grid3d-item-segment-match? item ax ay az bx by bz)
+            (spatial-grid3d-segment-items-loop
+              next ax ay az bx by bz (cons item acc))
+            (spatial-grid3d-segment-items-loop next ax ay az bx by bz acc)))))
+
+(define (spatial-grid3d-segment-cells-loop grid q cx cx-max cy cy-max
+                                            cz cz-max cy-min cz-min acc)
+  (if (> cx cx-max)
+      acc
+      (if (> cy cy-max)
+          (spatial-grid3d-segment-cells-loop
+            grid q (+ cx 1) cx-max cy-min cy-max cz-min cz-max cy-min cz-min acc)
+          (if (> cz cz-max)
+              (spatial-grid3d-segment-cells-loop
+                grid q cx cx-max (+ cy 1) cy-max cz-min cz-max cy-min cz-min acc)
+              (let* ((key (spatial-grid3d-cell-key cx cy cz))
+                     (head (entity-get (entity-get grid "buckets") key))
+                     (next-acc (spatial-grid3d-segment-items-loop
+                                 head (nth 0 q) (nth 1 q) (nth 2 q)
+                                 (nth 3 q) (nth 4 q) (nth 5 q) acc)))
+                (spatial-grid3d-segment-cells-loop
+                  grid q cx cx-max cy cy-max (+ cz 1) cz-max cy-min cz-min
+                  next-acc))))))
+
+(define (spatial-grid3d-query-segment grid ax ay az bx by bz)
+  (spatial-grid3d-check-grid grid "query-segment")
+  (spatial-grid3d-check-number ax "a x")
+  (spatial-grid3d-check-number ay "a y")
+  (spatial-grid3d-check-number az "a z")
+  (spatial-grid3d-check-number bx "b x")
+  (spatial-grid3d-check-number by "b y")
+  (spatial-grid3d-check-number bz "b z")
+  (let* ((min-x (min ax bx)) (min-y (min ay by)) (min-z (min az bz))
+         (max-x (max ax bx)) (max-y (max ay by)) (max-z (max az bz))
+         (range (spatial-grid3d-cell-range
+                  grid min-x min-y min-z max-x max-y max-z))
+         (cx-min (nth 0 range)) (cx-max (nth 1 range))
+         (cy-min (nth 2 range)) (cy-max (nth 3 range))
+         (cz-min (nth 4 range)) (cz-max (nth 5 range))
+         (q (list ax ay az bx by bz min-x min-y min-z max-x max-y max-z)))
+    (entity-set grid "queries" (+ 1 (entity-get grid "queries")))
+    (if (spatial-grid3d-use-active-scan? grid range)
+        (reverse
+          (spatial-grid3d-active-segment-loop
+            (entity-get grid "active-head") ax ay az bx by bz nil))
+        (reverse
+          (spatial-grid3d-segment-cells-loop
+            grid q cx-min cx-max cy-min cy-max cz-min cz-max
+            cy-min cz-min nil)))))
+
+(define (spatial-grid3d-query-ray grid ox oy oz dx dy dz max-distance)
+  (spatial-grid3d-check-grid grid "query-ray")
+  (spatial-grid3d-check-number ox "ray origin x")
+  (spatial-grid3d-check-number oy "ray origin y")
+  (spatial-grid3d-check-number oz "ray origin z")
+  (if (< max-distance 0)
+      (error "Spatial grid 3D: ray max-distance cannot be negative")
+      nil)
+  (let* ((length (sqrt (+ (* dx dx) (* dy dy) (* dz dz)))))
+    (if (< length (spatial-grid3d-epsilon))
+        nil
+        (let* ((ux (/ dx length))
+               (uy (/ dy length))
+               (uz (/ dz length))
+               (ex (+ ox (* ux max-distance)))
+               (ey (+ oy (* uy max-distance)))
+               (ez (+ oz (* uz max-distance))))
+          (spatial-grid3d-query-segment grid ox oy oz ex ey ez)))))
+
+(define (spatial-grid3d-without-item-loop items item acc)
+  (if (null? items)
+      (reverse acc)
+      (if (eq? (car items) item)
+          (spatial-grid3d-without-item-loop (cdr items) item acc)
+          (spatial-grid3d-without-item-loop (cdr items) item
+                                            (cons (car items) acc)))))
+
+(define (spatial-grid3d-query-neighbors grid item)
+  (spatial-grid3d-check-grid grid "query-neighbors")
+  (if (not (entity-get item "__spatial3-active"))
+      nil
+      (let ((x (entity-get item "__spatial3-x"))
+            (y (entity-get item "__spatial3-y"))
+            (z (entity-get item "__spatial3-z"))
+            (r (entity-get item "__spatial3-radius")))
+        (spatial-grid3d-without-item-loop
+          (spatial-grid3d-query-sphere grid x y z r) item nil))))
+
+; ---------------------------------------------------------------------------
+; Callback queries
+; ---------------------------------------------------------------------------
+
+(define (spatial-grid3d-each-aabb-items-loop item qx qy qz qx2 qy2 qz2 fn count)
+  (if (null? item)
+      count
+      (let ((next (entity-get item "__spatial3-next")))
+        (if (spatial-grid3d-item-aabb-match? item qx qy qz qx2 qy2 qz2)
+            (begin
+              (fn item)
+              (spatial-grid3d-each-aabb-items-loop
+                next qx qy qz qx2 qy2 qz2 fn (+ count 1)))
+            (spatial-grid3d-each-aabb-items-loop
+              next qx qy qz qx2 qy2 qz2 fn count)))))
+
+(define (spatial-grid3d-each-aabb-cells-loop grid q cx cx-max cy cy-max
+                                              cz cz-max cy-min cz-min fn count)
+  (if (> cx cx-max)
+      count
+      (if (> cy cy-max)
+          (spatial-grid3d-each-aabb-cells-loop
+            grid q (+ cx 1) cx-max cy-min cy-max cz-min cz-max cy-min cz-min
+            fn count)
+          (if (> cz cz-max)
+              (spatial-grid3d-each-aabb-cells-loop
+                grid q cx cx-max (+ cy 1) cy-max cz-min cz-max cy-min cz-min
+                fn count)
+              (let* ((key (spatial-grid3d-cell-key cx cy cz))
+                     (head (entity-get (entity-get grid "buckets") key))
+                     (next-count (spatial-grid3d-each-aabb-items-loop
+                                   head (nth 0 q) (nth 1 q) (nth 2 q)
+                                   (nth 3 q) (nth 4 q) (nth 5 q)
+                                   fn count)))
+                (spatial-grid3d-each-aabb-cells-loop
+                  grid q cx cx-max cy cy-max (+ cz 1) cz-max cy-min cz-min
+                  fn next-count))))))
+
+(define (spatial-grid3d-each-aabb grid min-x min-y min-z max-x max-y max-z fn)
+  (spatial-grid3d-check-grid grid "each-aabb")
+  (if (not (callable? fn))
+      (error "Spatial grid 3D: each-aabb callback must be callable")
+      nil)
+  (if (or (< max-x min-x) (< max-y min-y) (< max-z min-z))
+      (error "Spatial grid 3D: query max bounds cannot be smaller than min")
+      nil)
+  (entity-set grid "queries" (+ 1 (entity-get grid "queries")))
+  (let* ((range (spatial-grid3d-cell-range
+                  grid min-x min-y min-z max-x max-y max-z))
+         (cx-min (nth 0 range)) (cx-max (nth 1 range))
+         (cy-min (nth 2 range)) (cy-max (nth 3 range))
+         (cz-min (nth 4 range)) (cz-max (nth 5 range))
+         (q (list min-x min-y min-z max-x max-y max-z)))
+    (if (spatial-grid3d-use-active-scan? grid range)
+        (spatial-grid3d-active-each-aabb-loop
+          (entity-get grid "active-head")
+          min-x min-y min-z max-x max-y max-z fn 0)
+        (spatial-grid3d-each-aabb-cells-loop
+          grid q cx-min cx-max cy-min cy-max cz-min cz-max
+          cy-min cz-min fn 0))))
+
+(define (spatial-grid3d-each-sphere-items-loop item cx cy cz radius fn count)
+  (if (null? item)
+      count
+      (let ((next (entity-get item "__spatial3-next")))
+        (if (spatial-grid3d-item-sphere-match? item cx cy cz radius)
+            (begin
+              (fn item)
+              (spatial-grid3d-each-sphere-items-loop
+                next cx cy cz radius fn (+ count 1)))
+            (spatial-grid3d-each-sphere-items-loop next cx cy cz radius fn count)))))
+
+(define (spatial-grid3d-each-sphere-cells-loop grid q cx cx-max cy cy-max
+                                               cz cz-max cy-min cz-min fn count)
+  (if (> cx cx-max)
+      count
+      (if (> cy cy-max)
+          (spatial-grid3d-each-sphere-cells-loop
+            grid q (+ cx 1) cx-max cy-min cy-max cz-min cz-max cy-min cz-min
+            fn count)
+          (if (> cz cz-max)
+              (spatial-grid3d-each-sphere-cells-loop
+                grid q cx cx-max (+ cy 1) cy-max cz-min cz-max cy-min cz-min
+                fn count)
+              (let* ((key (spatial-grid3d-cell-key cx cy cz))
+                     (head (entity-get (entity-get grid "buckets") key))
+                     (next-count (spatial-grid3d-each-sphere-items-loop
+                                   head (nth 0 q) (nth 1 q) (nth 2 q)
+                                   (nth 3 q) fn count)))
+                (spatial-grid3d-each-sphere-cells-loop
+                  grid q cx cx-max cy cy-max (+ cz 1) cz-max cy-min cz-min
+                  fn next-count))))))
+
+(define (spatial-grid3d-each-sphere grid cx cy cz radius fn)
+  (spatial-grid3d-check-grid grid "each-sphere")
+  (if (not (callable? fn))
+      (error "Spatial grid 3D: each-sphere callback must be callable")
+      nil)
+  (let* ((qx (- cx radius)) (qy (- cy radius)) (qz (- cz radius))
+         (qx2 (+ cx radius)) (qy2 (+ cy radius)) (qz2 (+ cz radius))
+         (range (spatial-grid3d-cell-range grid qx qy qz qx2 qy2 qz2))
+         (cx-min (nth 0 range)) (cx-max (nth 1 range))
+         (cy-min (nth 2 range)) (cy-max (nth 3 range))
+         (cz-min (nth 4 range)) (cz-max (nth 5 range))
+         (q (list cx cy cz radius qx qy qz qx2 qy2 qz2)))
+    (entity-set grid "queries" (+ 1 (entity-get grid "queries")))
+    (if (spatial-grid3d-use-active-scan? grid range)
+        (spatial-grid3d-active-each-sphere-loop
+          (entity-get grid "active-head") cx cy cz radius fn 0)
+        (spatial-grid3d-each-sphere-cells-loop
+          grid q cx-min cx-max cy-min cy-max cz-min cz-max
+          cy-min cz-min fn 0))))
+
+(define (spatial-grid3d-each-point grid x y z fn)
+  (spatial-grid3d-each-sphere grid x y z 0 fn))
+
+(define (spatial-grid3d-each-segment-items-loop item ax ay az bx by bz fn count)
+  (if (null? item)
+      count
+      (let ((next (entity-get item "__spatial3-next")))
+        (if (spatial-grid3d-item-segment-match? item ax ay az bx by bz)
+            (begin
+              (fn item)
+              (spatial-grid3d-each-segment-items-loop
+                next ax ay az bx by bz fn (+ count 1)))
+            (spatial-grid3d-each-segment-items-loop
+              next ax ay az bx by bz fn count)))))
+
+(define (spatial-grid3d-each-segment-cells-loop grid q cx cx-max cy cy-max
+                                                 cz cz-max cy-min cz-min fn count)
+  (if (> cx cx-max)
+      count
+      (if (> cy cy-max)
+          (spatial-grid3d-each-segment-cells-loop
+            grid q (+ cx 1) cx-max cy-min cy-max cz-min cz-max cy-min cz-min
+            fn count)
+          (if (> cz cz-max)
+              (spatial-grid3d-each-segment-cells-loop
+                grid q cx cx-max (+ cy 1) cy-max cz-min cz-max cy-min cz-min
+                fn count)
+              (let* ((key (spatial-grid3d-cell-key cx cy cz))
+                     (head (entity-get (entity-get grid "buckets") key))
+                     (next-count (spatial-grid3d-each-segment-items-loop
+                                   head (nth 0 q) (nth 1 q) (nth 2 q)
+                                   (nth 3 q) (nth 4 q) (nth 5 q)
+                                   fn count)))
+                (spatial-grid3d-each-segment-cells-loop
+                  grid q cx cx-max cy cy-max (+ cz 1) cz-max cy-min cz-min
+                  fn next-count))))))
+
+(define (spatial-grid3d-each-segment grid ax ay az bx by bz fn)
+  (spatial-grid3d-check-grid grid "each-segment")
+  (if (not (callable? fn))
+      (error "Spatial grid 3D: each-segment callback must be callable")
+      nil)
+  (let* ((min-x (min ax bx)) (min-y (min ay by)) (min-z (min az bz))
+         (max-x (max ax bx)) (max-y (max ay by)) (max-z (max az bz))
+         (range (spatial-grid3d-cell-range
+                  grid min-x min-y min-z max-x max-y max-z))
+         (cx-min (nth 0 range)) (cx-max (nth 1 range))
+         (cy-min (nth 2 range)) (cy-max (nth 3 range))
+         (cz-min (nth 4 range)) (cz-max (nth 5 range))
+         (q (list ax ay az bx by bz min-x min-y min-z max-x max-y max-z)))
+    (entity-set grid "queries" (+ 1 (entity-get grid "queries")))
+    (if (spatial-grid3d-use-active-scan? grid range)
+        (spatial-grid3d-active-each-segment-loop
+          (entity-get grid "active-head") ax ay az bx by bz fn 0)
+        (spatial-grid3d-each-segment-cells-loop
+          grid q cx-min cx-max cy-min cy-max cz-min cz-max
+          cy-min cz-min fn 0))))
+
+(define (spatial-grid3d-each-ray grid ox oy oz dx dy dz max-distance fn)
+  (let* ((length (sqrt (+ (* dx dx) (* dy dy) (* dz dz)))))
+    (if (< length (spatial-grid3d-epsilon))
+        0
+        (let* ((ux (/ dx length)) (uy (/ dy length)) (uz (/ dz length)))
+          (spatial-grid3d-each-segment
+            grid ox oy oz
+            (+ ox (* ux max-distance))
+            (+ oy (* uy max-distance))
+            (+ oz (* uz max-distance))
+            fn)))))
+
+; ---------------------------------------------------------------------------
+; Active iteration / inspection
+; ---------------------------------------------------------------------------
+
+(define (spatial-grid3d-each-loop item fn count)
+  (if (null? item)
+      count
+      (let ((next (entity-get item "__spatial3-active-next")))
+        (fn item)
+        (spatial-grid3d-each-loop next fn (+ count 1)))))
+
+(define (spatial-grid3d-each grid fn)
+  (spatial-grid3d-check-grid grid "each")
+  (if (not (callable? fn))
+      (error "Spatial grid 3D: each callback must be callable")
+      nil)
+  (if (<= (entity-get grid "count") 0)
+      0
+      (spatial-grid3d-each-loop (entity-get grid "active-head") fn 0)))
+
+(define (spatial-grid3d-active-items-loop item acc)
+  (if (null? item)
+      acc
+      (spatial-grid3d-active-items-loop
+        (entity-get item "__spatial3-active-next") (cons item acc))))
+
+(define (spatial-grid3d-active-items grid)
+  (spatial-grid3d-check-grid grid "active-items")
+  (reverse (spatial-grid3d-active-items-loop
+             (entity-get grid "active-head") nil)))
+
+(define (spatial-grid3d-name grid) (entity-get grid "name"))
+(define (spatial-grid3d-cell-size grid) (entity-get grid "cell-size"))
+(define (spatial-grid3d-count grid) (entity-get grid "count"))
+(define (spatial-grid3d-max-radius grid) (entity-get grid "max-radius"))
+(define (spatial-grid3d-query-count grid) (entity-get grid "queries"))
+(define (spatial-grid3d-item-active? item)
+  (if (entity-get item "__spatial3-active") #t #f))
+(define (spatial-grid3d-item-grid-id item)
+  (entity-get item "__spatial3-grid-id"))
+(define (spatial-grid3d-item-x item) (entity-get item "__spatial3-x"))
+(define (spatial-grid3d-item-y item) (entity-get item "__spatial3-y"))
+(define (spatial-grid3d-item-z item) (entity-get item "__spatial3-z"))
+(define (spatial-grid3d-item-radius item) (entity-get item "__spatial3-radius"))
+(define (spatial-grid3d-item-cell-x item) (entity-get item "__spatial3-cx"))
+(define (spatial-grid3d-item-cell-y item) (entity-get item "__spatial3-cy"))
+(define (spatial-grid3d-item-cell-z item) (entity-get item "__spatial3-cz"))
+
+(define (spatial-grid3d-stats grid)
+  (list
+    (list "name" (entity-get grid "name"))
+    (list "cell-size" (entity-get grid "cell-size"))
+    (list "count" (entity-get grid "count"))
+    (list "max-radius" (entity-get grid "max-radius"))
+    (list "inserts" (entity-get grid "inserts"))
+    (list "updates" (entity-get grid "updates"))
+    (list "removals" (entity-get grid "removals"))
+    (list "queries" (entity-get grid "queries"))
+    (list "rejected" (entity-get grid "rejected"))))

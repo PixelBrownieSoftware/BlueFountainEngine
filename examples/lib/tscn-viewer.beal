@@ -1741,6 +1741,9 @@
   (entity-set tscn-viewer-state "loaded" #f)
   (entity-set tscn-viewer-state "actors" nil)
   (entity-set tscn-viewer-state "actor-count" 0)
+  (tscn-viewer-release-plan
+    (entity-get tscn-viewer-state "draw-plan"))
+  (entity-set tscn-viewer-state "draw-plan" nil)
   (tscn-viewer-batch-cache-clear)
   #t)
 
@@ -1779,15 +1782,18 @@
       (if (not (= vertical 0))
           (entity-set cam "ty" (+ (entity-get cam "ty") (* vertical speed dt)))))))
 
-(define (tscn-viewer-update dt)
-  (if (tscn-viewer-camera)
-      (tscn-viewer-pan-camera dt)
-      nil)
+(define (tscn-viewer-update-scroll dt)
   (let ((blocks (entity-get tscn-viewer-state "scroll-blocks")))
     (if (pair? blocks)
         (entity-set tscn-viewer-state "scroll-blocks"
           (tscn-viewer-update-scroll-blocks blocks dt))
         nil)))
+
+(define (tscn-viewer-update dt)
+  (if (tscn-viewer-camera)
+      (tscn-viewer-pan-camera dt)
+      nil)
+  (tscn-viewer-update-scroll dt))
 
 (define (tscn-viewer-on-mouse-button-pressed button mx my)
   (if (or (= button MOUSE-LEFT) (= button MOUSE-RIGHT) (= button MOUSE-MIDDLE))
@@ -2191,42 +2197,310 @@
         (renderer3d-clear-fog))
     #t))
 
+; Static scene draw plan: cache the per-group batch-cache ids, texture ids and
+; draw order once per scene generation so hot frames do not rebuild keys,
+; re-resolve textures/models or repeat string allocations for every group.
+(define (tscn-viewer-plan-entry cache-id tex-id force-tri)
+  (if (and (number? cache-id) (> cache-id 0))
+      (cons cache-id (cons tex-id force-tri))
+      nil))
+
+(define (tscn-viewer-plan-ground acc)
+  (let ((ground (entity-get tscn-viewer-state "ground-batch")))
+    (if (pair? ground)
+        (let* ((model-id (renderer3d-primitive-model-id "plane"))
+               (cache-id (if (and model-id (> model-id 0))
+                             (tscn-viewer-ensure-batch-cache
+                               "prim:plane:ground" model-id ground)
+                             0))
+               (entry (tscn-viewer-plan-entry cache-id 0 #f)))
+          (if entry (cons entry acc) acc))
+        acc)))
+
+(define (tscn-viewer-plan-texture-groups kind groups acc)
+  (if (null? groups)
+      acc
+      (let* ((group (car groups))
+             (path (nth 0 group))
+             (batch (nth 1 group))
+             (id (if (pair? batch) (tscn-viewer-texture-id path) 0))
+             (model-id (if (pair? batch) (renderer3d-primitive-model-id kind) nil))
+             (cache-id (if (and id (> id 0) (pair? batch)
+                                model-id (> model-id 0))
+                           (tscn-viewer-ensure-batch-cache
+                             (string-append "tex:" kind ":" path)
+                             model-id batch)
+                           0))
+             (entry (if (and id (> id 0))
+                        (tscn-viewer-plan-entry cache-id id #t)
+                        nil)))
+        (tscn-viewer-plan-texture-groups kind (cdr groups)
+          (if entry (cons entry acc) acc)))))
+
+(define (tscn-viewer-plan-polygon e index acc)
+  (let ((mesh-id (entity-get e "mesh-id")))
+    (if (not (and (number? mesh-id) (> mesh-id 0)))
+        (let ((created (renderer3d-create-mesh
+                         (entity-get e "vertices")
+                         (entity-get e "indices"))))
+          (set! mesh-id (if (and (number? created) (> created 0)) created 0))
+          (entity-set e "mesh-id" mesh-id))
+        #t)
+    (if (and (number? mesh-id) (> mesh-id 0))
+        (let* ((r (entity-get e "record"))
+               (tex-path (entity-get e "texture"))
+               (textured? (string? tex-path))
+               (tex-id (if textured? (tscn-viewer-texture-id tex-path) 0))
+               (drawable? (or (not textured?) (> tex-id 0)))
+               (cache-id (if drawable?
+                             (tscn-viewer-ensure-batch-cache
+                               (string-append "polygon:" (write-to-string index))
+                               mesh-id r)
+                             0))
+               (entry (if drawable?
+                          (tscn-viewer-plan-entry cache-id tex-id #f)
+                          nil)))
+          (if entry (cons entry acc) acc))
+        acc)))
+
+(define (tscn-viewer-plan-polygons bis index acc)
+  (if (null? bis)
+      acc
+      (tscn-viewer-plan-polygons (cdr bis) (+ index 1)
+        (tscn-viewer-plan-polygon (car bis) index acc))))
+
+(define (tscn-viewer-plan-primitive-batch kind batch key acc)
+  (if (not (pair? batch))
+      acc
+      (let* ((model-id (renderer3d-primitive-model-id kind))
+             (cache-id (if (and model-id (> model-id 0))
+                           (tscn-viewer-ensure-batch-cache key model-id batch)
+                           0))
+             (entry (tscn-viewer-plan-entry cache-id 0 #f)))
+        (if entry (cons entry acc) acc))))
+
+(define (tscn-viewer-plan-model-groups groups acc)
+  (if (null? groups)
+      acc
+      (let* ((group (car groups))
+             (path (nth 0 group))
+             (batch (nth 1 group))
+             (id (if (pair? batch) (tscn-viewer-model-id path) 0))
+             (cache-id (if (and id (> id 0) (pair? batch))
+                           (tscn-viewer-ensure-batch-cache
+                             (string-append "model:" path) id batch)
+                           0))
+             (entry (tscn-viewer-plan-entry cache-id 0 #f)))
+        (tscn-viewer-plan-model-groups (cdr groups)
+          (if entry (cons entry acc) acc)))))
+
+(define (tscn-viewer-plan-scroll-texture-groups kind groups key-prefix acc)
+  (if (null? groups)
+      acc
+      (let* ((group (car groups))
+             (path (nth 0 group))
+             (batch (nth 1 group))
+             (id (if (pair? batch) (tscn-viewer-texture-id path) 0))
+             (model-id (if (pair? batch) (renderer3d-primitive-model-id kind) nil))
+             (cache-id (if (and id (> id 0) (pair? batch)
+                                model-id (> model-id 0))
+                           (tscn-viewer-ensure-batch-cache
+                             (string-append key-prefix ":tex:" kind ":" path)
+                             model-id batch)
+                           0))
+             (entry (if (and id (> id 0))
+                        (tscn-viewer-plan-entry cache-id id #t)
+                        nil)))
+        (tscn-viewer-plan-scroll-texture-groups kind (cdr groups)
+          key-prefix (if entry (cons entry acc) acc)))))
+
+(define (tscn-viewer-plan-scroll-models groups key-prefix acc)
+  (if (null? groups)
+      acc
+      (let* ((group (car groups))
+             (path (nth 0 group))
+             (batch (nth 1 group))
+             (id (if (pair? batch) (tscn-viewer-model-id path) 0))
+             (cache-id (if (and id (> id 0) (pair? batch))
+                           (tscn-viewer-ensure-batch-cache
+                             (string-append key-prefix ":model:" path)
+                             id batch)
+                           0))
+             (entry (tscn-viewer-plan-entry cache-id 0 #f)))
+        (tscn-viewer-plan-scroll-models (cdr groups) key-prefix
+          (if entry (cons entry acc) acc)))))
+
+(define (tscn-viewer-plan-scroll-block block index)
+  (let* ((key-prefix (string-append "scroll:" (write-to-string index)))
+         (models (nth 7 block))
+         (textures (nth 8 block))
+         (cubes (nth 9 block))
+         (spheres (nth 10 block))
+         (sphere-textures (nth 11 block))
+         (acc (reverse
+                (tscn-viewer-plan-scroll-texture-groups
+                  "cube" textures key-prefix nil)))
+         (acc (append acc (reverse
+                            (tscn-viewer-plan-scroll-texture-groups
+                              "sphere" sphere-textures key-prefix nil))))
+         (acc (append acc (reverse
+                            (tscn-viewer-plan-primitive-batch
+                              "cube" cubes
+                              (string-append key-prefix ":prim:cube")
+                              nil))))
+         (acc (append acc (reverse
+                            (tscn-viewer-plan-primitive-batch
+                              "sphere" spheres
+                              (string-append key-prefix ":prim:sphere")
+                              nil))))
+         (acc (append acc (reverse
+                            (tscn-viewer-plan-scroll-models
+                              models key-prefix nil)))))
+    acc))
+
+(define (tscn-viewer-plan-scroll-blocks blocks index acc)
+  (if (null? blocks)
+      (reverse acc)
+      (tscn-viewer-plan-scroll-blocks (cdr blocks) (+ index 1)
+        (cons (tscn-viewer-plan-scroll-block (car blocks) index) acc))))
+
+(define (tscn-viewer-plan-flatten entries)
+  (if (null? entries)
+      nil
+      (let ((entry (car entries)))
+        (cons (car entry)
+          (cons (car (cdr entry))
+            (cons (if (cdr (cdr entry)) 1 0)
+                  (tscn-viewer-plan-flatten (cdr entries))))))))
+
+(define (tscn-viewer-plan-opaque? entry)
+  (if (and (pair? entry) (number? (car entry)) (> (car entry) 0))
+      (renderer3d-batch-cache-opaque? (car entry) (car (cdr entry)))
+      #t))
+
+(define (tscn-viewer-plan-partition entries opaque alpha)
+  (if (null? entries)
+      (append (reverse opaque) (reverse alpha))
+      (if (tscn-viewer-plan-opaque? (car entries))
+          (tscn-viewer-plan-partition (cdr entries)
+            (cons (car entries) opaque) alpha)
+          (tscn-viewer-plan-partition (cdr entries)
+            opaque (cons (car entries) alpha)))))
+
+; Draw opaque batches before alpha batches so the opaque prefix covers all
+; building occluders for the GPU occlusion stage while preserving relative
+; ordering within each class.
+(define (tscn-viewer-order-plan entries)
+  (tscn-viewer-plan-partition entries nil nil))
+
+(define (tscn-viewer-create-native-plan entries)
+  (if (null? entries)
+      0
+      (let ((id (renderer3d-create-draw-plan
+                  (tscn-viewer-plan-flatten
+                    (tscn-viewer-order-plan entries)))))
+        (if (and (number? id) (> id 0)) id 0))))
+
+(define (tscn-viewer-create-scroll-native-plans plans acc)
+  (if (null? plans)
+      (reverse acc)
+      (tscn-viewer-create-scroll-native-plans (cdr plans)
+        (cons (tscn-viewer-create-native-plan (car plans)) acc))))
+
+(define (tscn-viewer-free-plan-ids ids)
+  (if (null? ids)
+      nil
+      (begin
+        (let ((id (car ids)))
+          (if (and (number? id) (> id 0))
+              (renderer3d-free-draw-plan id)
+              nil))
+        (tscn-viewer-free-plan-ids (cdr ids)))))
+
+(define (tscn-viewer-release-plan plan)
+  (if (pair? plan)
+      (begin
+        (let ((static-id (car (cdr plan))))
+          (if (and (number? static-id) (> static-id 0))
+              (renderer3d-free-draw-plan static-id)
+              nil))
+        (let ((scroll-ids (cdr (cdr plan))))
+          (if (pair? scroll-ids)
+              (tscn-viewer-free-plan-ids scroll-ids)
+              nil)))
+      nil))
+
+(define (tscn-viewer-build-draw-plan)
+  (let* ((state tscn-viewer-state)
+         (textures (entity-get state "texture-groups"))
+         (sphere-textures (entity-get state "sphere-texture-groups"))
+         (polygons (entity-get state "polygon-meshes"))
+         (cubes (entity-get state "cube-batch"))
+         (spheres (entity-get state "sphere-batch"))
+         (models (entity-get state "model-groups"))
+         (blocks (entity-get state "scroll-blocks"))
+         (static-acc (tscn-viewer-plan-ground nil))
+         (static-acc (append static-acc (reverse
+                            (tscn-viewer-plan-texture-groups "cube"
+                              textures nil))))
+         (static-acc (append static-acc (reverse
+                            (tscn-viewer-plan-texture-groups "sphere"
+                              sphere-textures nil))))
+         (static-acc (append static-acc (reverse
+                            (tscn-viewer-plan-polygons polygons 0 nil))))
+         (static-acc (append static-acc (reverse
+                            (tscn-viewer-plan-primitive-batch
+                              "cube" cubes "prim:cube" nil))))
+         (static-acc (append static-acc (reverse
+                            (tscn-viewer-plan-primitive-batch
+                              "sphere" spheres "prim:sphere" nil))))
+         (static-acc (append static-acc (reverse
+                            (tscn-viewer-plan-model-groups models nil))))
+         (scroll-plans (if (pair? blocks)
+                           (tscn-viewer-plan-scroll-blocks blocks 0 nil)
+                           nil))
+         (static-id (tscn-viewer-create-native-plan static-acc))
+         (scroll-ids
+           (tscn-viewer-create-scroll-native-plans scroll-plans nil)))
+    (cons static-id scroll-ids)))
+
+(define (tscn-viewer-draw-scroll-plan blocks plans)
+  (if (or (null? blocks) (null? plans))
+      nil
+      (let* ((block (car blocks))
+             (dx (- (nth 2 block) (nth 1 block)))
+             (plan-id (car plans)))
+        (if (and (number? plan-id) (> plan-id 0))
+            (renderer3d-draw-plan plan-id dx 0 0)
+            nil)
+        (tscn-viewer-draw-scroll-plan (cdr blocks) (cdr plans)))))
+
 ; Draw the loaded scene batches inside an active renderer3d-begin/end block.
 (define (tscn-viewer-draw-loaded)
   (if (not (tscn-viewer-loaded?))
       nil
-      (let ((backdrop (tscn-viewer-backdrop-drawer))
-            (cubes (entity-get tscn-viewer-state "cube-batch"))
-            (spheres (entity-get tscn-viewer-state "sphere-batch"))
-            (textures (entity-get tscn-viewer-state "texture-groups"))
-            (sphere-textures
-              (entity-get tscn-viewer-state "sphere-texture-groups"))
-            (models (entity-get tscn-viewer-state "model-groups")))
-        (if backdrop (backdrop) nil)
-        (tscn-viewer-draw-ground)
-        (tscn-viewer-draw-texture-groups textures)
-        (tscn-viewer-draw-primitive-texture-groups
-          "sphere" sphere-textures)
-        (tscn-viewer-draw-polygons (entity-get tscn-viewer-state "polygon-meshes"))
-        (if (pair? cubes)
-            (let* ((model-id (renderer3d-primitive-model-id "cube"))
-                   (cache-id (tscn-viewer-ensure-batch-cache
-                               "prim:cube" model-id cubes)))
-              (if (> cache-id 0)
-                  (renderer3d-draw-batch-cache cache-id 0 #f)
-                  (renderer3d-draw-primitive-batch "cube" cubes)))
-            nil)
-        (if (pair? spheres)
-            (let* ((model-id (renderer3d-primitive-model-id "sphere"))
-                   (cache-id (tscn-viewer-ensure-batch-cache
-                               "prim:sphere" model-id spheres)))
-              (if (> cache-id 0)
-                  (renderer3d-draw-batch-cache cache-id 0 #f)
-                  (renderer3d-draw-primitive-batch "sphere" spheres)))
-            nil)
-        (tscn-viewer-draw-model-groups models)
-        (tscn-viewer-draw-scroll-blocks
-          (entity-get tscn-viewer-state "scroll-blocks"))
+      (let* ((state tscn-viewer-state)
+             (generation (tscn-viewer-batch-cache-generation))
+             (plan (entity-get state "draw-plan")))
+        (if (and (pair? plan) (= (car plan) generation))
+            nil
+            (begin
+              (if (pair? plan)
+                  (tscn-viewer-release-plan plan)
+                  nil)
+              (set! plan
+                (cons generation (tscn-viewer-build-draw-plan)))
+              (entity-set state "draw-plan" plan)))
+        (let ((backdrop (tscn-viewer-backdrop-drawer)))
+          (if backdrop (backdrop) nil))
+        (let ((static-id (car (cdr plan))))
+          (if (and (number? static-id) (> static-id 0))
+              (renderer3d-draw-plan static-id 0 0 0)
+              nil))
+        (let ((blocks (entity-get state "scroll-blocks")))
+          (if (pair? blocks)
+              (tscn-viewer-draw-scroll-plan blocks (cdr (cdr plan)))
+              nil))
         (tscn-viewer-batch-cache-sweep)
         (let ((post (tscn-viewer-post-drawer)))
           (if post (post) nil))

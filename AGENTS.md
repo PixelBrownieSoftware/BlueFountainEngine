@@ -207,6 +207,67 @@ measurements, not guesses.
   Android; `dummy` SDL hides GPU work and can make software rasterization look
   like an engine hang.
 
+### Baseline game optimization checklist
+
+Every game/world should follow these baseline habits; use the referenced
+mechanisms on demand instead of inventing a new engine facility in each game:
+
+- **Follow the BEAL hot-path practices in [BEAL_PRACTICES.md](BEAL_PRACTICES.md).**
+  Avoid allocation churn in BEAL code: no `append` accumulation in loops, no
+  per-frame formatted string keys, pool hot objects (`examples/lib/object-pool.beal`),
+  reuse particle buffers, hoist per-call loop closures, and render static 3D
+  scenery through batch caches/native draw plans. Measure with F6 /
+  `BFE_PROFILE_LOG` before and after.
+- **Measure with the profiler.** Use the visual profiler
+  (`beal/runtime/visual_profiler.beal`, F6) and `BFE_PROFILE_LOG` samples on a
+  Release build to check update/render time, frame spikes, allocations, GC
+  pauses and heap growth. Record the same workload before and after changes.
+- **Pool hot objects and iterate active sets.** Use
+  `examples/lib/object-pool.beal` (`pool-create`, `pool-acquire`/`pool-release`,
+  `pool-each`, `pool-active-items`, `pool-clear`, handles/generations) for
+  bullets, particles, pickups and enemies; reuse buffers/persistent state and
+  avoid per-frame list/string/closure/wrapper allocations in update/render.
+- **Use spatial queries for dense collections.** Use
+  `examples/lib/spatial-grid.beal` for dynamic or evenly distributed 2D
+  points/small circles (`spatial-grid-insert`/`update`/`remove`, `query-*` and
+  `each-*` helpers), `examples/lib/quadtree.beal` for static or uneven 2D AABB
+  worlds (`quadtree-insert`/`update`/`remove`, `query-rect`/`each-rect`), and
+  `camera2d-visible-rect` from `examples/lib/camera2d.beal` for view queries.
+  In 3D use draw-distance and occlusion/frustum culling
+  (`renderer3d-set-draw-distance`, `renderer3d-set-occlusion-culling`, see
+  `docs/RENDERER_3D.md`). Choose grid vs quadtree/BVH from profiling and
+  workload shape; do not mandate quadtrees everywhere or rebuild spatial
+  structures every frame.
+- **Use the 3D gameplay libraries on demand.** Build movement and queries on
+  `examples/lib/collision3d.beal` (AABB/sphere/capsule/ray/sweep primitives),
+  `examples/lib/spatial-grid3d.beal` (dynamic 3D hash) and
+  `examples/lib/octree3d.beal` (static/uneven 3D AABBs),
+  `examples/lib/character-controller3d.beal` for kinematic first/third-person
+  movement, `examples/lib/raycast3d.beal` for picking/line-of-sight and
+  `examples/lib/trigger3d.beal` for volumes/events. Keep per-world gameplay
+  policy in BEAL and avoid per-frame all-world collision scans.
+- **Use the engine rendering and resource paths.** Immediate-mode 2D calls
+  already batch in C, text uses glyph atlases, and loaded textures are
+  deduplicated/cached; do not add per-game batching or texture caches. Prefer
+  `renderer-draw-*` and the fixed-arity hot-path bindings
+  (`renderer-draw-rect-filled`, `renderer-draw-line-fixed`, etc.), group
+  same-texture draws where draw order allows it, and load textures/fonts/models
+  once and reuse handles.
+- **Cache static/derived data and skip irrelevant work.** Precompute transforms,
+  bounds, image regions, collision shapes and reusable strings at setup; keep
+  hot lookups in local bindings/direct fields; skip offscreen, hidden, inactive
+  or zero-alpha objects. Run non-urgent logic at a slower/event-driven tick rate
+  when frame accuracy is not needed, and avoid O(n^2) scans on hot paths.
+- **No per-frame I/O, diagnostics, asset loads or forced GC.** Never put file
+  reads/writes, logging/`printf`-style host calls, parser work, synchronous
+  asset reloads or `(gc-collect)` in per-frame update/render paths. Enable
+  forced-GC diagnostics only for profiling (`BFE_PROFILE_FORCE_GC=1`).
+- **Protect quality and validate.** Do not hide slowness by reducing entity
+  counts, resolution, frame caps or visual quality. Benchmark the identical
+  workload and add a regression test for a fragile fixed hotspot; keep reusable
+  spatial/pooling helpers under `beal/` or `examples/lib/` rather than copying
+  them into worlds.
+
 ### Optimization rules and known lessons
 
 - Fix general engine/runtime causes instead of game-specific hacks: remove
@@ -272,6 +333,17 @@ cmake --build build/android-arm64-v8a --target bfe-android-apk --parallel
   (`/system/fonts/Roboto-Regular.ttf`, `RobotoStatic-Regular.ttf`,
   `DroidSans.ttf`, `NotoSans-Regular.ttf`). Do not rely on the 8x8 bitmap
   fallback for Android UI.
+- **Use larger, phone-readable text.** Making text bigger is the common
+  practice on Android: do not reuse desktop font sizes verbatim. Scale UI
+  text, labels, HUD text and buttons for phone viewing distance and screen
+  density, keep line lengths readable, and verify legibility inside the
+  usable/safe rect on the device/emulator.
+- **Do not port PC-exclusive controls to Android.** Keyboard keys/key
+  prompts, hotkeys, desktop-only shortcuts (for example F1-F6, WASD, mouse
+  capture/hover interactions) and PC-only menus are not Android controls.
+  Replace them with touch-appropriate controls, visible on-screen buttons or
+  gestures, and touch-friendly menus; keep any keyboard/mouse bindings only
+  as optional desktop paths rather than Android requirements.
 - **Mind the Android screen borders and cutouts — they can clip rendered
   content.** Status/navigation bars, rounded display corners and camera
   cutouts can overlap edge-to-edge content, and the unsafe area changes when

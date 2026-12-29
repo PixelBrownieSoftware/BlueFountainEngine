@@ -91,10 +91,22 @@ void renderer_3d_set_shadow_range(Renderer3D *r, float radius);
  * by default when GLES3 occlusion queries are available and the pass covers
  * the full window; falls back to frustum-only culling otherwise. chunk_size is
  * the XZ grid cell size in world units (default 16, clamped 1..512);
- * query_cap is the maximum queries issued per frame (default 256, 0 disables). */
+ * query_cap is the maximum queries issued per frame (default 128, 0 disables). */
 void renderer_3d_set_occlusion_culling(Renderer3D *r, bool enabled);
 void renderer_3d_set_occlusion_chunk_size(Renderer3D *r, float size);
 void renderer_3d_set_occlusion_query_cap(Renderer3D *r, int cap);
+/* Visibility diagnostics for the last GPU 3D frame. Counts are reset at each
+ * renderer_3d_begin and are intended for profiler/debug overlays and tests. */
+typedef enum {
+    R3D_VISIBILITY_MAIN_COMMANDS = 0,
+    R3D_VISIBILITY_SHADOW_COMMANDS = 1,
+    R3D_VISIBILITY_OCCLUSION_QUERIES = 2,
+    R3D_VISIBILITY_CHUNKS_OCCLUDED = 3,
+    R3D_VISIBILITY_CHUNKS_SKIPPED = 4,
+    R3D_VISIBILITY_SHADOW_CHUNKS = 5,
+    R3D_VISIBILITY_STAT_COUNT = 6
+} R3DVisibilityStat;
+int renderer_3d_get_visibility_stat(Renderer3D *r, int stat);
 
 /* Skeletal animation backend: BEAL resolves clip names/indices and loop time,
  * then selects the backend clip index (-1 = bind pose) and samples at time. */
@@ -103,6 +115,8 @@ const char *renderer_3d_model_animation_name(Renderer3D *r, int model_id, int in
 float renderer_3d_model_animation_duration(Renderer3D *r, int model_id, int index);
 bool renderer_3d_set_model_animation_index(Renderer3D *r, int model_id,
                                            int index, float time);
+bool renderer_3d_set_model_animation(Renderer3D *r, int model_id,
+                                     const char *name, float time);
 
 void renderer_3d_draw_model(Renderer3D *r, int model_id,
                             const float pos[3], const float rot_deg[3],
@@ -135,7 +149,19 @@ bool renderer_3d_batch_cache_update(Renderer3D *r, int cache_id, int model_id,
                                     const float offset[3]);
 bool renderer_3d_batch_cache_draw(Renderer3D *r, int cache_id, int texture_id,
                                   bool force_triplanar);
+bool renderer_3d_batch_cache_draw_offset(Renderer3D *r, int cache_id,
+                                         int texture_id, bool force_triplanar,
+                                         const float offset[3]);
+/* True when drawing this cache/texture pair takes the opaque path (matching
+ * the GPU command classification for draw-plan ordering). */
+bool renderer_3d_batch_cache_opaque(Renderer3D *r, int cache_id,
+                                    int texture_id);
 bool renderer_3d_batch_cache_free(Renderer3D *r, int cache_id);
+int renderer_3d_draw_plan_create(Renderer3D *r, const int *entries,
+                                 int entry_count);
+bool renderer_3d_draw_plan_draw(Renderer3D *r, int plan_id,
+                                const float offset[3]);
+bool renderer_3d_draw_plan_free(Renderer3D *r, int plan_id);
 
 /* Runtime PNG texture cache for textured model draws (renderer3d-load-texture). */
 int renderer_3d_load_texture(Renderer3D *r, const char *path);

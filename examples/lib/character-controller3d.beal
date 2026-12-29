@@ -1,0 +1,312 @@
+; Kinematic 3D character controller (vertical capsule) in pure BEAL.
+;
+; State lives on an entity:
+;   x / y / z        feet center position (bottom of the capsule at y)
+;   vx / vy / vz     velocity
+;   yaw / pitch      look angles (radians; yaw matches camera3d)
+;   radius / height  vertical capsule dimensions
+;   eye-height       camera eye height above feet
+;   grounded         #t when standing on a surface
+;   gravity / move-speed / jump-speed / ground-accel / air-accel /
+;   terminal-speed   tuning fields (setters below)
+;
+; Movement resolves a vertical capsule against static AABBs using
+; examples/lib/collision3d.beal. The world argument accepts:
+;   - nil or a list of AABB lists (simple worlds)
+;   - an octree3d tree whose items carry bounds (octree3d-item-aabb)
+;   - a spatial-grid3d grid whose items have x/y/z + radius,
+;     collision-size or aabb fields (collision3d-entity-aabb)
+;
+; Quick start:
+;   (define player (character-controller3d-create 0 0 0 0.35 1.8 1.6))
+;   (character-controller3d-look player dx dy 0.002)
+;   (character-controller3d-update player dt forward strafe jump? world)
+;   (define eye (character-controller3d-eye player))
+;   (mouse-capture! #t)
+;
+; The controller is kinematic (no rigid-body dynamics): it handles gravity,
+; jumping, wall sliding, ceilings and floors against axis-aligned boxes.
+
+(require "examples/lib/collision3d.beal")
+(require "examples/lib/octree3d.beal")
+(require "examples/lib/spatial-grid3d.beal")
+
+(define (character-controller3d-max a b) (if (> a b) a b))
+(define (character-controller3d-min a b) (if (< a b) a b))
+
+(define (character-controller3d-create x y z &optional (radius 0.35)
+                                                      (height 1.8)
+                                                      (eye-height 1.6))
+  (let* ((r (abs radius))
+         (h (character-controller3d-max height (* 2 r)))
+         (controller (entity-create "character-controller3d")))
+    (entity-set controller "x" x)
+    (entity-set controller "y" y)
+    (entity-set controller "z" z)
+    (entity-set controller "vx" 0)
+    (entity-set controller "vy" 0)
+    (entity-set controller "vz" 0)
+    (entity-set controller "yaw" 0)
+    (entity-set controller "pitch" 0)
+    (entity-set controller "radius" r)
+    (entity-set controller "height" h)
+    (entity-set controller "eye-height" eye-height)
+    (entity-set controller "grounded" #f)
+    (entity-set controller "gravity" 24.0)
+    (entity-set controller "move-speed" 6.0)
+    (entity-set controller "jump-speed" 8.0)
+    (entity-set controller "ground-accel" 12.0)
+    (entity-set controller "air-accel" 3.0)
+    (entity-set controller "terminal-speed" 60.0)
+    controller))
+
+; ---------------------------------------------------------------------------
+; Configuration / accessors
+; ---------------------------------------------------------------------------
+
+(define (character-controller3d-position controller)
+  (list (entity-get controller "x")
+        (entity-get controller "y")
+        (entity-get controller "z")))
+
+(define (character-controller3d-velocity controller)
+  (list (entity-get controller "vx")
+        (entity-get controller "vy")
+        (entity-get controller "vz")))
+
+(define (character-controller3d-eye controller)
+  (list (entity-get controller "x")
+        (+ (entity-get controller "y")
+           (entity-get controller "eye-height"))
+        (entity-get controller "z")))
+
+(define (character-controller3d-grounded? controller)
+  (if (entity-get controller "grounded") #t #f))
+
+(define (character-controller3d-teleport controller x y z)
+  (entity-set controller "x" x)
+  (entity-set controller "y" y)
+  (entity-set controller "z" z)
+  (entity-set controller "vx" 0)
+  (entity-set controller "vy" 0)
+  (entity-set controller "vz" 0)
+  (entity-set controller "grounded" #f)
+  controller)
+
+(define (character-controller3d-set-velocity controller vx vy vz)
+  (entity-set controller "vx" vx)
+  (entity-set controller "vy" vy)
+  (entity-set controller "vz" vz)
+  controller)
+
+(define (character-controller3d-set-yaw controller yaw)
+  (entity-set controller "yaw" yaw)
+  controller)
+
+(define (character-controller3d-set-pitch controller pitch)
+  (entity-set controller "pitch"
+    (character-controller3d-max -1.5
+      (character-controller3d-min 1.5 pitch)))
+  controller)
+
+(define (character-controller3d-look controller dx dy sensitivity)
+  (let ((yaw (- (entity-get controller "yaw") (* dx sensitivity)))
+        (pitch (- (entity-get controller "pitch") (* dy sensitivity))))
+    (character-controller3d-set-yaw controller yaw)
+    (character-controller3d-set-pitch controller pitch)
+    controller))
+
+(define (character-controller3d-set-gravity controller gravity)
+  (entity-set controller "gravity" gravity) controller)
+(define (character-controller3d-set-move-speed controller speed)
+  (entity-set controller "move-speed" speed) controller)
+(define (character-controller3d-set-jump-speed controller speed)
+  (entity-set controller "jump-speed" speed) controller)
+(define (character-controller3d-set-acceleration controller ground air)
+  (entity-set controller "ground-accel" ground)
+  (entity-set controller "air-accel" air)
+  controller)
+
+(define (character-controller3d-forward controller)
+  (let ((yaw (entity-get controller "yaw")))
+    (list (- (sin yaw)) 0 (- (cos yaw)))))
+
+(define (character-controller3d-right controller)
+  (let ((yaw (entity-get controller "yaw")))
+    (list (cos yaw) 0 (- (sin yaw)))))
+
+; ---------------------------------------------------------------------------
+; World queries
+; ---------------------------------------------------------------------------
+
+(define (character-controller3d-filter-boxes boxes qmin-x qmin-y qmin-z
+                                           qmax-x qmax-y qmax-z acc)
+  (if (null? boxes)
+      acc
+      (let ((box (car boxes)))
+        (if (collision3d-aabb-overlap?
+              box (list qmin-x qmin-y qmin-z qmax-x qmax-y qmax-z))
+            (character-controller3d-filter-boxes
+              (cdr boxes) qmin-x qmin-y qmin-z qmax-x qmax-y qmax-z
+              (cons box acc))
+            (character-controller3d-filter-boxes
+              (cdr boxes) qmin-x qmin-y qmin-z qmax-x qmax-y qmax-z acc)))))
+
+(define (character-controller3d-octree-boxes items acc)
+  (if (null? items)
+      acc
+      (character-controller3d-octree-boxes
+        (cdr items) (cons (octree3d-item-aabb (car items)) acc))))
+
+(define (character-controller3d-grid-boxes items acc)
+  (if (null? items)
+      acc
+      (character-controller3d-grid-boxes
+        (cdr items) (cons (collision3d-entity-aabb (car items)) acc))))
+
+(define (character-controller3d-world-boxes world qmin-x qmin-y qmin-z
+                                             qmax-x qmax-y qmax-z)
+  (if (or (null? world) (pair? world))
+      (character-controller3d-filter-boxes
+        world qmin-x qmin-y qmin-z qmax-x qmax-y qmax-z nil)
+      (if (entity-get world "root")
+          (character-controller3d-octree-boxes
+            (octree3d-query-aabb
+              world qmin-x qmin-y qmin-z qmax-x qmax-y qmax-z) nil)
+          (if (entity-get world "buckets")
+              (character-controller3d-grid-boxes
+                (spatial-grid3d-query-aabb
+                  world qmin-x qmin-y qmin-z qmax-x qmax-y qmax-z) nil)
+              nil))))
+
+; ---------------------------------------------------------------------------
+; Collision resolution
+; ---------------------------------------------------------------------------
+
+(define (character-controller3d-resolve-box controller box)
+  (let* ((r (entity-get controller "radius"))
+         (h (entity-get controller "height"))
+         (x (entity-get controller "x"))
+         (y (entity-get controller "y"))
+         (z (entity-get controller "z"))
+         (capsule (collision3d-vertical-capsule x y z r h))
+         (pen (collision3d-vertical-capsule-aabb-penetration capsule box)))
+    (if (not pen)
+        #f
+        (let* ((nx (nth 0 pen)) (ny (nth 1 pen)) (nz (nth 2 pen))
+               (depth (+ (nth 3 pen) 0.0001))
+               (vx (entity-get controller "vx"))
+               (vy (entity-get controller "vy"))
+               (vz (entity-get controller "vz"))
+               (into (+ (* vx nx) (* vy ny) (* vz nz))))
+          (entity-set controller "x" (+ x (* nx depth)))
+          (entity-set controller "y" (+ y (* ny depth)))
+          (entity-set controller "z" (+ z (* nz depth)))
+          (if (< into 0)
+              (begin
+                (entity-set controller "vx" (- vx (* nx into)))
+                (entity-set controller "vy" (- vy (* ny into)))
+                (entity-set controller "vz" (- vz (* nz into))))
+              nil)
+          (if (and (> ny 0.5) (<= vy 0.0))
+              (entity-set controller "grounded" #t)
+              nil)
+          #t))))
+
+(define (character-controller3d-resolve-boxes controller boxes collided)
+  (if (null? boxes)
+      collided
+      (let ((hit (character-controller3d-resolve-box controller (car boxes))))
+        (character-controller3d-resolve-boxes
+          controller (cdr boxes) (if hit #t collided)))))
+
+(define (character-controller3d-resolve-loop controller world passes)
+  (if (<= passes 0)
+      #f
+      (let* ((r (entity-get controller "radius"))
+             (x (entity-get controller "x"))
+             (y (entity-get controller "y"))
+             (z (entity-get controller "z"))
+             (margin (character-controller3d-max 0.5 r))
+             (qmin-x (- x r margin))
+             (qmin-y (- y margin))
+             (qmin-z (- z r margin))
+             (qmax-x (+ x r margin))
+             (qmax-y (+ y (entity-get controller "height") margin))
+             (qmax-z (+ z r margin))
+             (boxes (character-controller3d-world-boxes
+                      world qmin-x qmin-y qmin-z qmax-x qmax-y qmax-z))
+             (collided (character-controller3d-resolve-boxes
+                         controller boxes #f)))
+        (if collided
+            (character-controller3d-resolve-loop controller world (- passes 1))
+            #f))))
+
+(define (character-controller3d-substep-loop controller world sx sy sz steps)
+  (if (<= steps 0)
+      #f
+      (begin
+        (entity-set controller "x" (+ (entity-get controller "x") sx))
+        (entity-set controller "y" (+ (entity-get controller "y") sy))
+        (entity-set controller "z" (+ (entity-get controller "z") sz))
+        (character-controller3d-resolve-loop controller world 4)
+        (character-controller3d-substep-loop
+          controller world sx sy sz (- steps 1)))))
+
+; Move the controller for dt seconds. forward-input and strafe-input are
+; normally W/S and D/A in -1..1 (or analog), jump? is a press edge, and world
+; is nil / list of AABBs / octree3d tree / spatial-grid3d grid.
+(define (character-controller3d-update controller dt forward-input strafe-input
+                                       jump? world)
+  (if (<= dt 0)
+      controller
+      (let* ((r (entity-get controller "radius"))
+             (grounded (if (entity-get controller "grounded") #t #f))
+             (jump-speed (entity-get controller "jump-speed"))
+             (gravity (entity-get controller "gravity"))
+             (speed (entity-get controller "move-speed"))
+             (yaw (entity-get controller "yaw"))
+             (fwd (if (number? forward-input) forward-input 0))
+             (side (if (number? strafe-input) strafe-input 0))
+             (yaw-sin (sin yaw))
+             (yaw-cos (cos yaw))
+             (wish-x (+ (* (- yaw-sin) fwd) (* yaw-cos side)))
+             (wish-z (+ (* (- yaw-cos) fwd) (* (- yaw-sin) side)))
+             (wish-len (sqrt (+ (* wish-x wish-x) (* wish-z wish-z))))
+             (scale (if (> wish-len 1.0) (/ 1 wish-len) 1.0))
+             (target-x (* wish-x scale speed))
+             (target-z (* wish-z scale speed))
+             (accel (if grounded
+                        (entity-get controller "ground-accel")
+                        (entity-get controller "air-accel")))
+             (factor (character-controller3d-min 1.0 (* accel dt)))
+             (vx (entity-get controller "vx"))
+             (vz (entity-get controller "vz")))
+    (if (and jump? grounded)
+        (begin
+          (entity-set controller "vy" jump-speed)
+          (entity-set controller "grounded" #f))
+        nil)
+    (let ((vy (- (entity-get controller "vy") (* gravity dt))))
+      (if (< vy (- (entity-get controller "terminal-speed")))
+          (entity-set controller "vy" (- (entity-get controller "terminal-speed")))
+          (entity-set controller "vy" vy)))
+    (entity-set controller "vx"
+      (+ vx (* (- target-x vx) factor)))
+    (entity-set controller "vz"
+      (+ vz (* (- target-z vz) factor)))
+    (if grounded (entity-set controller "grounded" #f) nil)
+    (let* ((vx (entity-get controller "vx"))
+           (vy (entity-get controller "vy"))
+           (vz (entity-get controller "vz"))
+           (dx (* vx dt)) (dy (* vy dt)) (dz (* vz dt))
+           (max-step (character-controller3d-max 0.05 (* r 0.5)))
+           (max-move (character-controller3d-max
+                       (abs dx)
+                       (character-controller3d-max (abs dy) (abs dz))))
+           (needed (if (<= max-move 0.0) 1
+                       (+ 1 (floor (/ max-move max-step)))))
+           (steps (character-controller3d-min 64 needed))
+           (sx (/ dx steps)) (sy (/ dy steps)) (sz (/ dz steps)))
+      (character-controller3d-substep-loop controller world sx sy sz steps)
+      controller))))

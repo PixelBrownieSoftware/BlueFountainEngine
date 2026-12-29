@@ -37,12 +37,42 @@ grep -q 'Project manifest tests passed' "$dir/actual"
 "$game" --headless --ticks 1 --project test/fixtures/project-world > "$dir/other"
 grep -q '^\[TICK 0\]' "$dir/other"
 
+"$game" --headless --ticks 1 test/beal_gc_mark_stack.beal > "$dir/actual"
+grep -q 'GC mark stack tests passed' "$dir/actual"
+
+# A project using a construct RXC's compiled launcher rejects (more than 16
+# fixed parameters) must fall back to the interpreter path cleanly instead of
+# exiting in the compiler.
+mkdir -p "$dir/fallback-world"
+cat >"$dir/fallback-world/manifest.beal" <<'EOF'
+(project
+  (id "fallback-world")
+  (title "Fallback World")
+  (version "0.1.0")
+  (entry "main.beal")
+  (files ("main.beal"))
+  (save (schema 1)))
+EOF
+cat >"$dir/fallback-world/main.beal" <<'EOF'
+(define (many a b c d e f1 g h i j k l m n o p q r)
+  (+ a b c d e f1 g h i j k l m n o p q r))
+(print (many 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1))
+(define (update dt) (print "FALLBACK-UPDATE-RAN"))
+EOF
+"$game" --headless --ticks 1 --project "$dir/fallback-world" > "$dir/actual"
+grep -q '^18$' "$dir/actual"
+grep -q 'FALLBACK-UPDATE-RAN' "$dir/actual"
+! grep -q 'GC error' "$dir/actual"
+! grep -q 'RUNTIME-NATIVE-LAUNCH-ERR' "$dir/actual"
+
 BFE_SAVE_DIR="$dir/saves" "$game" --headless --ticks 1 --project test/fixtures/vessel-world test/beal_vessel.beal > "$dir/actual"
 grep -q 'Vessel save tests passed' "$dir/actual"
 
+fixture_worlds=$(find test/fixtures -mindepth 1 -maxdepth 1 -type d -name '*-world' \
+  -exec test -f '{}/manifest.beal' \; -print | wc -l | tr -d ' ')
 printf '%s\n' '(define (update dt) (print (length (engine-world-project-entries))))' > "$dir/worlds.beal"
 BFE_WORLDS_DIR="$PWD/test/fixtures" "$game" --headless --ticks 1 "$dir/worlds.beal" > "$dir/actual"
-grep -q '^5$' "$dir/actual"
+grep -q "^${fixture_worlds}$" "$dir/actual"
 
 printf '%s\n' '(define (update dt) (print (user-data-path "sub/options.beal")))' > "$dir/userpath.beal"
 BFE_USER_DIR="$dir/userdata" "$game" --headless --ticks 1 "$dir/userpath.beal" > "$dir/actual"
@@ -172,6 +202,30 @@ grep -q 'Options menu tests passed' "$dir/actual"
 
 "$game" --headless --ticks 1 test/beal_object_pool.beal > "$dir/actual"
 grep -q 'Object pool tests passed' "$dir/actual"
+
+"$game" --headless --ticks 1 test/beal_spatial_grid.beal > "$dir/actual"
+grep -q 'Spatial grid tests passed' "$dir/actual"
+
+"$game" --headless --ticks 1 test/beal_quadtree.beal > "$dir/actual"
+grep -q 'Quadtree tests passed' "$dir/actual"
+
+"$game" --headless --ticks 1 test/beal_collision3d.beal > "$dir/actual"
+grep -q '3D collision tests passed' "$dir/actual"
+
+"$game" --headless --ticks 1 test/beal_spatial_grid3d.beal > "$dir/actual"
+grep -q '3D spatial grid tests passed' "$dir/actual"
+
+"$game" --headless --ticks 1 test/beal_octree3d.beal > "$dir/actual"
+grep -q '3D octree tests passed' "$dir/actual"
+
+"$game" --headless --ticks 1 test/beal_character_controller3d.beal > "$dir/actual"
+grep -q '3D character controller tests passed' "$dir/actual"
+
+"$game" --headless --ticks 1 test/beal_raycast3d.beal > "$dir/actual"
+grep -q '3D raycast tests passed' "$dir/actual"
+
+"$game" --headless --ticks 1 test/beal_trigger3d.beal > "$dir/actual"
+grep -q '3D trigger tests passed' "$dir/actual"
 
 "$game" --headless --ticks 1 test/beal_bullet_hell.beal > "$dir/actual"
 grep -q 'Bullet-hell runtime tests passed' "$dir/actual"

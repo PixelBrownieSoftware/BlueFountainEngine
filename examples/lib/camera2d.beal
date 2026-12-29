@@ -76,6 +76,14 @@
           (* ww (entity-get cam "zoom"))
           (* wh (entity-get cam "zoom")))))
 
+; World-space visible rectangle (x y width height) for culling and spatial
+; queries such as spatial-grid-each-rect / quadtree-each-rect.
+(define (camera2d-visible-rect cam)
+  (let ((zoom (entity-get cam "zoom")))
+    (list (entity-get cam "x") (entity-get cam "y")
+          (/ (entity-get cam "view-w") zoom)
+          (/ (entity-get cam "view-h") zoom))))
+
 (define (camera2d-zoom-at cam sx sy new-zoom)
   (let ((old-zoom (entity-get cam "zoom"))
         (world (camera2d-screen-to-world cam sx sy)))

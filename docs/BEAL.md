@@ -62,6 +62,24 @@ BEAL follows Lisp's "language that writes itself" model:
   and supports `"grow"` / `"reject"` policies with optional max capacity,
   generation guards, reset/release hooks and stats.
   `BEAL demos/game/object_pool_demo.beal` recycles a bullet fountain through it.
+- `examples/lib/spatial-grid.beal` — reusable uniform spatial grid/spatial hash
+  for dynamic 2D points and small circles (`spatial-grid-insert`,
+  `spatial-grid-update`, `spatial-grid-remove`, `spatial-grid-query-rect` /
+  `-circle` / `-point` / `-neighbors` and allocation-free `each-*` callback
+  variants). `examples/lib/quadtree.beal` — reusable 2D AABB quadtree for static
+  or uneven worlds (`quadtree-insert`, `quadtree-update`, `quadtree-remove`,
+  `quadtree-query-rect`, `quadtree-each-rect`). Pair with
+  `camera2d-visible-rect` in `examples/lib/camera2d.beal` for on-demand
+  viewport culling and proximity queries; choose the structure from profiling.
+- `examples/lib/collision3d.beal` — 3D collision primitives (AABB, sphere,
+  vertical capsule, ray casts, swept AABB, penetration/resolution and entity
+  shape helpers). `examples/lib/spatial-grid3d.beal` and
+  `examples/lib/octree3d.beal` provide dynamic 3D spatial hashing and static
+  AABB octree queries. `examples/lib/character-controller3d.beal` adds a
+  kinematic vertical-capsule controller (gravity, jump, sliding and floor/wall/
+  ceiling response against AABB lists, octrees or grids).
+  `examples/lib/raycast3d.beal` and `examples/lib/trigger3d.beal` cover world/
+  entity/camera ray hits, line-of-sight and enter/stay/exit trigger volumes.
 - `examples/lib/bullet-hell.beal` — reusable data-driven bullet-hell runtime
   for boss fights: `("bullet-hell-pattern-v1" id name loop? steps)` patterns
   with `wait`, `move` (X and Z may each be a fixed number, a `(min max)`
@@ -188,10 +206,12 @@ input event callbacks (`on-key-pressed`, `on-mouse-move`,
   SVG loading/parsing and shape flattening (`beal/runtime/svg.beal`; C keeps
   only the generic polygon rasterizer),
   `renderer3d-*` (including
-  `renderer3d-set-viewport`, skeleton animation and shader modes; primitive
-  mesh geometry/aliases, built-in GLSL sources in `beal/runtime/shaders/`,
-  shader-mode names, animation clip selection/loop wrapping and
-  render-setting clamps live in BEAL)
+  `renderer3d-set-viewport`, skeleton animation and shader modes;
+  `renderer3d-visibility-stats` exposes per-frame main/shadow command,
+  occlusion-query and chunk counts, also shown in the F6 visual profiler;
+  primitive mesh geometry/aliases, built-in GLSL sources in
+  `beal/runtime/shaders/`, shader-mode names and render-setting clamps live in
+  BEAL; animation clip lookup/loop wrapping calls the renderer3d binding)
 - audio: `sound-*` (software mixer with 64 voices, looping, pitch, panning,
   3D listener/attenuation, fades, master and `"sfx"`/`"music"` bus gains)
 - UI libraries written in BEAL: `examples/lib/text-ui.beal`,

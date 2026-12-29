@@ -1,0 +1,153 @@
+; Headless tests for the reusable BEAL 3D octree library.
+; Run via test/test_headless.sh or:
+;   ./build/game --headless --ticks 1 test/beal_octree3d.beal
+
+(load-file "beal/core.beal")
+(load-file "beal/prelude.beal")
+(load-file "examples/lib/collision3d.beal")
+(load-file "examples/lib/octree3d.beal")
+
+(define (oct3-test-contains? item items)
+  (cond
+    ((null? items) #f)
+    ((eq? item (car items)) #t)
+    (else (oct3-test-contains? item (cdr items)))))
+
+(define (oct3-test-all-contained? items expected)
+  (cond
+    ((null? expected) #t)
+    ((not (oct3-test-contains? (car expected) items)) #f)
+    (else (oct3-test-all-contained? items (cdr expected)))))
+
+(define oct3-test-state (entity-create "oct3-test-state"))
+
+(define (oct3-test-callback item)
+  (entity-set oct3-test-state "count"
+    (+ 1 (entity-get oct3-test-state "count"))))
+
+(define (update dt)
+  (let ((tree (octree3d-create "test-tree" -100 -100 -100 100 100 100 2 4))
+        (tree2 (octree3d-create "other-tree" 0 0 0 50 50 50 2 2)))
+    (assert-equal (octree3d-name tree) "test-tree")
+    (assert-equal (octree3d-capacity tree) 2)
+    (assert-equal (octree3d-max-depth tree) 4)
+    (assert-equal (octree3d-count tree) 0)
+    (assert-equal (octree3d-bounds tree) (list -100 -100 -100 100 100 100))
+
+    (let ((a (entity-create "a"))
+          (b (entity-create "b"))
+          (c (entity-create "c"))
+          (d (entity-create "d"))
+          (e (entity-create "e"))
+          (f (entity-create "f"))
+          (g (entity-create "g"))
+          (outside (entity-create "outside")))
+      (assert (eq? (octree3d-insert tree a 10 10 10 15 15 15) a))
+      (assert (eq? (octree3d-insert tree b 60 10 10 65 15 15) b))
+      (assert (eq? (octree3d-insert tree c 10 60 10 15 65 15) c))
+      (assert (eq? (octree3d-insert tree d 60 60 60 70 70 70) d))
+      (assert (eq? (octree3d-insert tree e -5 -5 -5 -5 -5 -5) e))
+      (assert (eq? (octree3d-insert tree f 90 90 90 95 95 95) f))
+      (assert (eq? (octree3d-insert tree g -5 -5 -5 5 5 5) g))
+      (assert-equal (octree3d-count tree) 7)
+      (assert-equal (octree3d-item-active? a) #t)
+      (assert-equal (octree3d-item-aabb a) (list 10 10 10 15 15 15))
+      ; Splitting created child nodes.
+      (assert (not (null? (entity-get (entity-get tree "root") "c0"))))
+
+      ; Outside bounds are rejected.
+      (assert (null? (octree3d-insert tree outside 150 150 150 155 155 155)))
+      (assert-equal (octree3d-item-active? outside) #f)
+
+      ; AABB queries.
+      (let ((all (octree3d-query-aabb tree -100 -100 -100 100 100 100)))
+        (assert-equal (length all) 7)
+        (assert (oct3-test-all-contained? all (list a b c d e f g))))
+      (assert-equal
+        (length (octree3d-query-aabb tree 150 150 150 160 160 160)) 0)
+      (let ((hits (octree3d-query-aabb tree 0 0 0 20 20 20)))
+        (assert-equal (length hits) 2)
+        (assert (oct3-test-all-contained? hits (list a g))))
+      (let ((hits (octree3d-query-aabb tree 55 5 5 75 75 75)))
+        (assert (oct3-test-contains? b hits))
+        (assert (oct3-test-contains? d hits))
+        (assert (not (oct3-test-contains? a hits))))
+      (let ((hits (octree3d-query-aabb tree -6 -6 -6 -4 -4 -4)))
+        (assert-equal (length hits) 2)
+        (assert (oct3-test-all-contained? hits (list e g))))
+
+      ; Callback queries.
+      (entity-set oct3-test-state "count" 0)
+      (octree3d-each-aabb tree 0 0 0 20 20 20 oct3-test-callback)
+      (assert-equal (entity-get oct3-test-state "count") 2)
+      (entity-set oct3-test-state "count" 0)
+      (assert-equal (octree3d-each tree oct3-test-callback) 7)
+      (assert-equal (entity-get oct3-test-state "count") 7)
+
+      ; Ray query returns boxes intersecting the segment.
+      (let ((hits (octree3d-query-ray
+                   tree (list -20 12 12) (list 1 0 0) 100)))
+        (assert (oct3-test-contains? a hits))
+        (assert (oct3-test-contains? b hits))
+        (assert (not (oct3-test-contains? c hits))))
+      (let ((hits (octree3d-query-ray
+                   tree (list -20 100 100) (list 1 0 0) 100)))
+        (assert-equal (length hits) 0))
+
+      ; Updates move an item between nodes; out-of-bounds update keeps old.
+      (assert (eq? (octree3d-update tree b 20 20 20 25 25 25) b))
+      (assert-equal (length (octree3d-query-aabb tree 59 9 9 66 16 16)) 0)
+      (let ((hits (octree3d-query-aabb tree 9 9 9 26 26 26)))
+        (assert (oct3-test-contains? b hits))
+        (assert (oct3-test-contains? a hits)))
+      (assert (null? (octree3d-update tree b 150 150 150 155 155 155)))
+      (assert-equal (octree3d-item-aabb b) (list 20 20 20 25 25 25))
+      ; Item cannot be active in two trees.
+      (assert (null? (octree3d-insert tree2 b 25 25 25 30 30 30)))
+
+      ; Remove and move to another tree.
+      (assert-equal (octree3d-remove tree a) #t)
+      (assert-equal (octree3d-remove tree a) #f)
+      (assert-equal (octree3d-item-active? a) #f)
+      (assert-equal (octree3d-count tree) 6)
+      (assert-equal (length (octree3d-query-aabb tree -100 -100 -100 100 100 100)) 6)
+      (assert (eq? (octree3d-insert tree2 a 5 5 5 10 10 10) a))
+      (assert-equal (octree3d-count tree2) 1)
+      (assert-equal (octree3d-remove tree2 a) #t)
+
+      ; Clear resets all items and recreates a usable root.
+      (assert-equal (octree3d-clear tree) 6)
+      (assert-equal (octree3d-count tree) 0)
+      (assert-equal (octree3d-items tree) nil)
+      (assert-equal (octree3d-item-active? b) #f)
+      (assert (eq? (octree3d-insert tree a 5 5 5 10 10 10) a))
+      (assert-equal (octree3d-count tree) 1)
+      (assert-equal
+        (length (octree3d-query-aabb tree -100 -100 -100 100 100 100)) 1))
+
+    (assert-equal (octree3d-count tree2) 0)
+    (let ((stats (octree3d-stats tree)))
+      (assert-equal (nth 1 (assoc "min-x" stats)) -100)
+      (assert (> (nth 1 (assoc "queries" stats)) 0)))
+
+    ; Negative-coordinate tree.
+    (let ((tree (octree3d-create "negative" -100 -100 -100 100 100 100 2 3)))
+      (let ((item (entity-create "neg-item")))
+        (assert (eq? (octree3d-insert tree item -60 -20 10 -50 -10 20) item))
+        (assert-equal
+          (length (octree3d-query-aabb tree -60 -20 10 -50 -10 20)) 1)
+        (assert-equal
+          (length (octree3d-query-aabb tree 50 50 50 60 60 60)) 0)
+        (assert-equal (octree3d-remove tree item) #t)))
+
+    ; Validation errors.
+    (guard (lambda (result) (assert-equal (nth 0 result) #f))
+      (octree3d-create "bad-bounds" 0 0 0 0 10 10))
+    (guard (lambda (result) (assert-equal (nth 0 result) #f))
+      (octree3d-create "bad-capacity" 0 0 0 10 10 10 0))
+    (guard (lambda (result) (assert-equal (nth 0 result) #f))
+      (octree3d-create "bad-depth" 0 0 0 10 10 10 4 -1)))
+
+  (print "3D octree tests passed"))
+
+(define (render) nil)

@@ -337,33 +337,194 @@
                                 nil node)))
             (bsfrg-expand-list (cons lambda-node inits) nil node)))))
 
-(define (bsfrg-expand-let*-build node bindings body file)
+(define (bsfrg-expand-node-mentions? node name)
   (cond
-    ((null? bindings) (bsfrg-expand-begin body node))
+    ((not (bsfrg-node? node)) #f)
+    ((bsfrg-node-atom? node)
+     (let ((data (bsfrg-node-data node)))
+       (if (and (symbol? data) (equal? data name)) #t #f)))
+    ((bsfrg-node-list? node)
+     (let ((data (bsfrg-node-data node)))
+       (if (bsfrg-expand-node-list-mentions? (car data) name)
+           #t
+           (if (null? (cdr data))
+               #f
+               (bsfrg-expand-node-mentions? (cdr data) name)))))
+    (else
+     (let ((data (bsfrg-node-data node)))
+       (if (bsfrg-node? data)
+           (bsfrg-expand-node-mentions? data name)
+           #f)))))
+
+(define (bsfrg-expand-node-list-mentions? items name)
+  (cond
+    ((null? items) #f)
+    ((bsfrg-expand-node-mentions? (car items) name) #t)
+    (else (bsfrg-expand-node-list-mentions? (cdr items) name))))
+
+(define (bsfrg-expand-node-mentions-any? node names)
+  (cond
+    ((null? names) #f)
+    ((bsfrg-expand-node-mentions? node (car names)) #t)
+    (else (bsfrg-expand-node-mentions-any? node (cdr names)))))
+
+(define bsfrg-expand-pure-operators
+  (list '+ '- '* '/ '= '< '> '<= '>= 'not 'cons 'list
+        'car 'cdr 'caar 'cadr 'cdar 'cddr 'pair? 'null? 'length 'nth
+        'append 'reverse 'equal? 'eq? 'string? 'symbol? 'number? 'integer?
+        'string-append 'string-byte-length 'string-byte-code
+        'string-byte-take 'string-byte-drop 'string->symbol 'string->number
+        'write-to-string 'floor 'sqrt 'bit-and 'bit-or 'bit-xor 'bit-not
+        'bit-shl 'bit-shr 'string-utf8-length 'string-utf8-first-char
+        'string-utf8-take 'string-utf8-drop 'string-utf8-rest
+        'string-utf8-pop 'string-utf8-codepoints 'callable? 'entity-get
+        'max 'min 'mod 'abs 'atan2 'cos 'sin 'tan 'atan))
+
+(define (bsfrg-expand-symbol-member? name names)
+  (cond
+    ((null? names) #f)
+    ((equal? name (car names)) #t)
+    (else (bsfrg-expand-symbol-member? name (cdr names)))))
+
+(define (bsfrg-expand-node-list-pure? items)
+  (cond
+    ((null? items) #t)
+    ((bsfrg-expand-initializer-pure? (car items))
+     (bsfrg-expand-node-list-pure? (cdr items)))
+    (else #f)))
+
+(define (bsfrg-expand-lambda-node-pure? node)
+  (if (not (bsfrg-node-list? node))
+      #f
+      (let ((items (car (bsfrg-node-data node))))
+        (if (and (pair? items)
+                 (bsfrg-expand-symbol-node? (car items))
+                 (equal? (bsfrg-node-data (car items)) 'lambda)
+                 (pair? (cdr items))
+                 (pair? (cdr (cdr items))))
+            (bsfrg-expand-node-list-pure? (cdr (cdr items)))
+            #f))))
+
+(define (bsfrg-expand-initializer-pure? node)
+  (cond
+    ((not (bsfrg-node? node)) #f)
+    ((bsfrg-node-atom? node) #t)
+    ((equal? (bsfrg-node-kind node) 'quote) #t)
+    ((equal? (bsfrg-node-kind node) 'list)
+     (let ((items (car (bsfrg-node-data node))))
+       (if (null? items)
+           #t
+           (if (bsfrg-expand-symbol-node? (car items))
+               (let ((name (bsfrg-node-data (car items)))
+                     (args (cdr items)))
+                 (cond
+                   ((equal? name 'quote) #t)
+                   ((equal? name 'lambda) #t)
+                   ((equal? name 'if)
+                    (and (bsfrg-expand-node-list-pure? args)
+                         (<= (length args) 3)))
+                   ((equal? name 'begin)
+                    (bsfrg-expand-node-list-pure? args))
+                   ((bsfrg-expand-symbol-member?
+                      name bsfrg-expand-pure-operators)
+                    (bsfrg-expand-node-list-pure? args))
+                   (else #f)))
+               (if (and (bsfrg-node? (car items))
+                        (equal? (bsfrg-node-kind (car items)) 'list))
+                   (and (bsfrg-expand-lambda-node-pure? (car items))
+                        (bsfrg-expand-node-list-pure? (cdr items)))
+                   #f)))))
+    (else #f)))
+
+(define (bsfrg-expand-let*-prepare bindings file depth)
+  (if (null? bindings)
+      nil
+      (let* ((binding (car bindings))
+             (parts (bsfrg-expand-binding-parts binding file))
+             (name (car parts))
+             (init (bsfrg-expand-node (nth 1 parts) file (+ depth 1))))
+        (cons (list name init)
+              (bsfrg-expand-let*-prepare (cdr bindings) file depth)))))
+
+; Group independent consecutive pure let* bindings into multi-binding let frames.
+; The scan uses expanded initializers and is conservative: only provably pure
+; initializers are grouped so argument evaluation order and side effects across
+; initializers cannot change observable behavior. Any mention of a binding or
+; duplicate name from the current group also flushes the group. Groups are
+; capped to keep generated lambdas within small-arity limits.
+(define bsfrg-expand-let*-group-limit 8)
+
+(define (bsfrg-expand-let*-group-loop bindings current current-names current-pure groups)
+  (cond
+    ((null? bindings)
+     (reverse
+       (if (null? current)
+           groups
+           (cons (reverse current) groups))))
     (else
      (let* ((binding (car bindings))
-            (parts (bsfrg-expand-binding-parts binding file))
-            (name (car parts))
-            (init (nth 1 parts))
-            (params-node (bsfrg-expand-list (list name) nil node))
-            (inner-body (if (null? (cdr bindings))
-                            body
-                            (list (bsfrg-expand-let*-build
-                                    node (cdr bindings) body file)))))
-       (let ((lambda-node (bsfrg-expand-list
+            (name (car binding))
+            (init (nth 1 binding))
+            (pure (bsfrg-expand-initializer-pure? init)))
+       (if (and (pair? current)
+                (or (>= (length current) bsfrg-expand-let*-group-limit)
+                    (not current-pure)
+                    (not pure)
+                    (bsfrg-expand-node-mentions-any? init current-names)
+                    (bsfrg-expand-node-mentions-any? name current-names)))
+           (bsfrg-expand-let*-group-loop
+             (cdr bindings)
+             (list binding)
+             (list (bsfrg-node-data name))
+             pure
+             (cons (reverse current) groups))
+           (bsfrg-expand-let*-group-loop
+             (cdr bindings)
+             (cons binding current)
+             (cons (bsfrg-node-data name) current-names)
+             (and current-pure pure)
+             groups))))))
+
+(define (bsfrg-expand-let*-group-names group)
+  (if (null? group)
+      nil
+      (cons (car (car group))
+            (bsfrg-expand-let*-group-names (cdr group)))))
+
+(define (bsfrg-expand-let*-group-inits group)
+  (if (null? group)
+      nil
+      (cons (nth 1 (car group))
+            (bsfrg-expand-let*-group-inits (cdr group)))))
+
+(define (bsfrg-expand-let*-groups-build node groups body)
+  (if (null? groups)
+      (bsfrg-expand-begin body node)
+      (let* ((group (car groups))
+             (params (bsfrg-expand-let*-group-names group))
+             (inits (bsfrg-expand-let*-group-inits group))
+             (params-node (bsfrg-expand-list params nil node))
+             (inner-body (if (null? (cdr groups))
+                             body
+                             (list (bsfrg-expand-let*-groups-build
+                                     node (cdr groups) body))))
+             (lambda-node (bsfrg-expand-list
                             (cons (bsfrg-expand-atom 'lambda node)
                                   (cons params-node inner-body))
                             nil node)))
-         (bsfrg-expand-list (list lambda-node init) nil node))))))
+        (bsfrg-expand-list (cons lambda-node inits) nil node))))
 
-(define (bsfrg-expand-let* node items file)
+(define (bsfrg-expand-let*-form node items file depth)
   (if (< (length items) 3)
       (bsfrg-expand-fail "let* expects bindings and body" node file)
       (if (not (bsfrg-node-list? (nth 1 items)))
           (bsfrg-expand-fail "let* bindings must be a list" node file)
-          (bsfrg-expand-let*-build node
-                                (bsfrg-expand-list-items (nth 1 items) file)
-                                (cdr (cdr items)) file))))
+          (let* ((raw-bindings (bsfrg-expand-list-items (nth 1 items) file))
+                 (prepared (bsfrg-expand-let*-prepare raw-bindings file depth))
+                 (groups (bsfrg-expand-let*-group-loop prepared nil nil #t nil))
+                 (body (bsfrg-expand-local-body-loop
+                         (cdr (cdr items)) file (+ depth 1))))
+            (bsfrg-expand-let*-groups-build node groups body)))))
 
 (define (bsfrg-expand-letrec-build node bindings body file)
   (if (null? bindings)
@@ -555,8 +716,7 @@
      (bsfrg-expand-node (bsfrg-expand-let node items file)
                      file (+ depth 1)))
     ((equal? name 'let*)
-     (bsfrg-expand-node (bsfrg-expand-let* node items file)
-                     file (+ depth 1)))
+     (bsfrg-expand-let*-form node items file depth))
     ((or (equal? name 'letrec) (equal? name 'letrec*))
      (bsfrg-expand-node (bsfrg-expand-letrec node items file)
                      file (+ depth 1)))

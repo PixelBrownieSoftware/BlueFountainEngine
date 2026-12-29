@@ -22,10 +22,110 @@
     (cutscene-player-rebuild player data)
     player))
 
+(define (cutscene-player-compact-key key)
+  (let ((len (length key)))
+    (list (nth 1 key) (nth 2 key) (nth 3 key) (nth 4 key) (nth 5 key)
+          (if (>= len 7) (nth 6 key) #f)
+          (if (>= len 8) (nth 7 key) 'cutscene-key-keep-visible))))
+
+(define (cutscene-player-compact-keys-loop keys acc)
+  (if (null? keys)
+      (reverse acc)
+      (cutscene-player-compact-keys-loop (cdr keys)
+        (cons (cutscene-player-compact-key (car keys)) acc))))
+
+(define (cutscene-player-key-insert key sorted)
+  (if (null? sorted)
+      (list key)
+      (if (< (nth 0 key) (nth 0 (car sorted)))
+          (cons key sorted)
+          (cons (car sorted) (cutscene-player-key-insert key (cdr sorted))))))
+
+(define (cutscene-player-key-sort keys sorted)
+  (if (null? keys)
+      sorted
+      (cutscene-player-key-sort (cdr keys)
+        (cutscene-player-key-insert (car keys) sorted))))
+
+; Fold per-key animation/visibility inheritance into each sorted key so
+; playback can read effective values from the current cursor key directly.
+(define (cutscene-player-keys-effective keys anim vis acc)
+  (if (null? keys)
+      (reverse acc)
+      (let* ((key (car keys))
+             (raw-anim (nth 5 key))
+             (raw-vis (nth 6 key))
+             (anim2 (if raw-anim raw-anim anim))
+             (vis2 (if (eq? raw-vis 'cutscene-key-keep-visible)
+                       vis raw-vis)))
+        (cutscene-player-keys-effective (cdr keys) anim2 vis2
+          (cons (list (nth 0 key) (nth 1 key) (nth 2 key)
+                      (nth 3 key) (nth 4 key) anim2 vis2)
+                acc)))))
+
+; Mark whether each key's pose/animation/visibility equals the following
+; key, so static actors do not recompute and rewrite identical fields every
+; frame inside an unchanged key interval. pose-static keys hold a fixed
+; transform while only animation/visibility change at the next key boundary.
+(define (cutscene-player-keys-annotate keys)
+  (if (null? keys)
+      nil
+      (let* ((key (car keys))
+             (rest (cdr keys))
+             (next (if (pair? rest) (car rest) nil))
+             (pose-static
+               (if (not next)
+                   #t
+                   (and (= (nth 1 key) (nth 1 next))
+                        (= (nth 2 key) (nth 2 next))
+                        (= (nth 3 key) (nth 3 next))
+                        (= (nth 4 key) (nth 4 next)))))
+             (static
+               (if (not next)
+                   #t
+                   (and pose-static
+                        (equal? (nth 5 key) (nth 5 next))
+                        (equal? (nth 6 key) (nth 6 next))))))
+        (cons (list (nth 0 key) (nth 1 key) (nth 2 key)
+                    (nth 3 key) (nth 4 key) (nth 5 key) (nth 6 key)
+                    static pose-static)
+              (cutscene-player-keys-annotate rest)))))
+
+; Prepend a start-of-timeline key matching the legacy pre-first-key pose
+; (first key transform with the actor's base animation and visible #t).
+(define (cutscene-player-keys-prepend-start keys base-anim)
+  (if (null? keys)
+      nil
+      (let ((first (car keys)))
+        (cons (list -1000000.0
+                    (nth 1 first) (nth 2 first) (nth 3 first) (nth 4 first)
+                    base-anim #t)
+              keys))))
+
+(define (cutscene-player-collect-animated actors acc)
+  (if (null? actors)
+      (reverse acc)
+      (let ((actor (car actors)))
+        (if (pair? (entity-get actor "keys"))
+            (cutscene-player-collect-animated (cdr actors) (cons actor acc))
+            (cutscene-player-collect-animated (cdr actors) acc)))))
+
+(define (cutscene-player-shots-sorted-scan shots last)
+  (if (null? shots)
+      #t
+      (let ((start (nth 0 (car shots))))
+        (if (and (number? last) (< start last))
+            #f
+            (cutscene-player-shots-sorted-scan (cdr shots) start)))))
+
+(define (cutscene-player-shots-sorted? data)
+  (cutscene-player-shots-sorted-scan (cutscene-camera data) nil))
+
 (define (cutscene-player-rebuild player data)
   (entity-set player "data" data)
-  ; Actor entities: filter this actor's keys once at build time so playback
-  ; does not scan the whole track for every actor on every frame.
+  (entity-set player "shots-sorted" (cutscene-player-shots-sorted? data))
+  ; Actor entities: filter and compact each actor's keys once at build time so
+  ; playback only updates actors that actually have keyframes.
   (let ((actor-track (cutscene-actor-track data)))
     (letrec
       ((build-actors
@@ -34,7 +134,22 @@
                (reverse acc)
                (let* ((record (car actors))
                       (id (nth 0 record))
-                      (actor (entity-create "cutscene-actor")))
+                      (base-anim (if (>= (length record) 8)
+                                     (nth 7 record)
+                                     "none"))
+                      (actor (entity-create "cutscene-actor"))
+                      (keys (cutscene-player-keys-annotate
+                              (cutscene-player-keys-prepend-start
+                                (cutscene-player-keys-effective
+                                  (cutscene-player-key-sort
+                                    (cutscene-player-compact-keys-loop
+                                      (filter (lambda (key)
+                                                (equal? (nth 0 key) id))
+                                              actor-track)
+                                      nil)
+                                    nil)
+                                  base-anim #t nil)
+                                base-anim))))
                  (entity-set actor "id" id)
                  (entity-set actor "model" (nth 1 record))
                  (entity-set actor "model-raw" (nth 1 record))
@@ -47,17 +162,20 @@
                  (entity-set actor "base-z" (nth 4 record))
                  (entity-set actor "base-yaw" (nth 5 record))
                  (entity-set actor "scale" (nth 6 record))
-                 (entity-set actor "base-animation"
-                   (if (>= (length record) 8) (nth 7 record) "none"))
-                 (entity-set actor "animation"
-                   (if (>= (length record) 8) (nth 7 record) "none"))
+                 (entity-set actor "base-animation" base-anim)
+                 (entity-set actor "animation" base-anim)
                  (entity-set actor "anim-time" 0)
                  (entity-set actor "visible" #t)
-                 (entity-set actor "keys"
-                   (filter (lambda (key) (equal? (nth 0 key) id))
-                           actor-track))
+                 (entity-set actor "draw-info-ready" #f)
+                 (entity-set actor "keys" keys)
+                 (entity-set actor "cursor-key" nil)
+                 (entity-set actor "cursor-rest" keys)
+                 (entity-set actor "applied-key" nil)
                  (build-actors (cdr actors) (cons actor acc)))))))
-      (entity-set player "actors" (build-actors (cutscene-actors data) nil))))
+      (let ((actors (build-actors (cutscene-actors data) nil)))
+        (entity-set player "actors" actors)
+        (entity-set player "animated-actors"
+          (cutscene-player-collect-animated actors nil)))))
   ; Phantom camera per shot
   (let ((mgr (phantom-manager-create)))
     (letrec
@@ -68,13 +186,26 @@
                (let* ((shot (car shots))
                       (cam (phantom-camera-create
                              (nth 3 shot) (nth 4 shot) (nth 5 shot)
-                             (nth 6 shot) (nth 7 shot) (nth 8 shot))))
+                             (nth 6 shot) (nth 7 shot) (nth 8 shot)))
+                      (follow-id (nth 11 shot)))
+                 (entity-set cam "follow-actor"
+                   (if (string? follow-id)
+                       (cutscene-player-actor-entity player follow-id)
+                       nil))
                  (phantom-manager-add mgr cam)
                  (build-cams (cdr shots) (+ index 1) (cons cam acc)))))))
       (entity-set player "shot-cams" (build-cams (cutscene-camera data) 0 nil)))
     (entity-set player "mgr" mgr))
   (entity-set player "active-shot" nil)
-  (entity-set player "synced-data" nil)
+  (entity-set player "cursor-shot" nil)
+  (entity-set player "cursor-shots" nil)
+  (entity-set player "cursor-cam" nil)
+  (entity-set player "cursor-cams" nil)
+  (entity-set player "sample-time" nil)
+  (entity-set player "speech-time" nil)
+  (entity-set player "speech-active" nil)
+  (entity-set player "speech-rest" (cutscene-speech data))
+  (entity-set player "synced-data" data)
   (cutscene-player-sample player (entity-get player "time") 0 #t)
   player)
 
@@ -105,9 +236,109 @@
                                acc)))))))
     (walk (entity-get player "actors") nil)))
 
-; Resolve one actor's pose (x y z yaw) and animation name from the keys cached
-; on its actor entity. Mirrors cutscene-actor-pose / animation-at semantics
-; without re-filtering the cutscene track each frame.
+; Effective compact keys are sorted by time as
+;   (time x y z yaw effective-animation effective-visible static pose-static).
+; Fast playback advances a per-actor cursor monotonically as time moves
+; forward, so each frame only checks the next key instead of rescanning every
+; key in the cutscene track. Static and pose-static actors skip unchanged work.
+(define (cutscene-player-actor-advance-cursor key rest time)
+  (if (and (pair? rest) (<= (nth 0 (car rest)) time))
+      (cutscene-player-actor-advance-cursor (car rest) (cdr rest) time)
+      (list key rest)))
+
+(define (cutscene-player-actor-apply-key ent key)
+  (entity-set ent "applied-key" key)
+  (entity-set ent "x" (nth 1 key))
+  (entity-set ent "y" (nth 2 key))
+  (entity-set ent "z" (nth 3 key))
+  (entity-set ent "yaw" (nth 4 key))
+  (entity-set ent "animation" (nth 5 key))
+  (entity-set ent "visible" (nth 6 key))
+  nil)
+
+(define (cutscene-player-actor-interpolate ent key after time)
+  (let* ((key-time (nth 0 key))
+         (span (- (nth 0 after) key-time))
+         (u (if (> span 0) (/ (- time key-time) span) 0))
+         (kx (nth 1 key)) (ky (nth 2 key)) (kz (nth 3 key))
+         (kyaw (nth 4 key))
+         (ax (nth 1 after)) (ay (nth 2 after)) (az (nth 3 after))
+         (ayaw (nth 4 after)))
+    (if (not (= kx ax))
+        (entity-set ent "x" (+ kx (* (- ax kx) u)))
+        nil)
+    (if (not (= ky ay))
+        (entity-set ent "y" (+ ky (* (- ay ky) u)))
+        nil)
+    (if (not (= kz az))
+        (entity-set ent "z" (+ kz (* (- az kz) u)))
+        nil)
+    (if (not (= kyaw ayaw))
+        (entity-set ent "yaw" (+ kyaw (* (- ayaw kyaw) u)))
+        nil)
+    nil))
+
+(define (cutscene-player-update-actor-fast ent time)
+  (let* ((key (entity-get ent "cursor-key"))
+         (rest (entity-get ent "cursor-rest")))
+    (if (and (pair? rest) (<= (nth 0 (car rest)) time))
+        (let* ((pair (cutscene-player-actor-advance-cursor key rest time))
+               (new-key (nth 0 pair))
+               (new-rest (nth 1 pair)))
+          (if (not (eq? new-key key))
+              (begin
+                (entity-set ent "cursor-key" new-key)
+                (entity-set ent "cursor-rest" new-rest))
+              (if (not (eq? new-rest rest))
+                  (entity-set ent "cursor-rest" new-rest)
+                  nil))
+          (if (pair? new-key)
+              (begin
+                (cutscene-player-actor-apply-key ent new-key)
+                (if (and (not (nth 7 new-key))
+                         (not (nth 8 new-key))
+                         (pair? new-rest))
+                    (cutscene-player-actor-interpolate
+                      ent new-key (car new-rest) time)
+                    nil))
+              nil))
+        (let ((applied (entity-get ent "applied-key")))
+          (if (not (eq? key applied))
+              (if (pair? key)
+                  (begin
+                    (cutscene-player-actor-apply-key ent key)
+                    (if (and (not (nth 7 key))
+                             (not (nth 8 key))
+                             (pair? rest))
+                        (cutscene-player-actor-interpolate
+                          ent key (car rest) time)
+                        nil))
+                  nil)
+              (if (and (pair? key)
+                       (not (nth 7 key))
+                       (not (nth 8 key))
+                       (pair? rest))
+                  (cutscene-player-actor-interpolate ent key (car rest) time)
+                  nil))))))
+
+(define (cutscene-player-reset-actor-cursors actors)
+  (if (null? actors)
+      nil
+      (let ((actor (car actors)))
+        (entity-set actor "cursor-key" nil)
+        (entity-set actor "cursor-rest" (entity-get actor "keys"))
+        (entity-set actor "applied-key" nil)
+        (cutscene-player-reset-actor-cursors (cdr actors)))))
+
+(define (cutscene-player-update-actor-list actors time)
+  (if (null? actors)
+      nil
+      (begin
+        (cutscene-player-update-actor-fast (car actors) time)
+        (cutscene-player-update-actor-list (cdr actors) time))))
+
+; Public state evaluator (arbitrary time, no cursor mutation). Mirrors the
+; actor pose/animation/visibility rules for tools and tests.
 (define (cutscene-player-actor-state ent time)
   (let* ((keys (entity-get ent "keys"))
          (base-x (entity-get ent "base-x"))
@@ -118,136 +349,193 @@
     (if (null? keys)
         (list base-x base-y base-z base-yaw base-anim #t)
         (letrec
-          ((scan (lambda (rest before after latest-time latest-anim
-                            latest-vis-time latest-visible)
-                   (if (null? rest)
-                       (list before after latest-time latest-anim
-                             latest-visible)
-                       (let* ((key (car rest))
-                              (kt (nth 1 key))
-                              (lt (if (and (<= kt time) (>= kt latest-time))
-                                      kt latest-time))
-                              (la (if (and (<= kt time) (>= kt latest-time)
-                                           (>= (length key) 7))
-                                      (nth 6 key) latest-anim))
-                              (lvt (if (and (>= (length key) 8)
-                                            (<= kt time)
-                                            (>= kt latest-vis-time))
-                                       kt latest-vis-time))
-                              (lv (if (and (>= (length key) 8)
-                                           (<= kt time)
-                                           (>= kt latest-vis-time))
-                                      (nth 7 key) latest-visible))
-                              (before2 (if (< kt time)
-                                           (if (or (not before)
-                                                   (> kt (nth 1 before)))
-                                               key before)
-                                           before))
-                              (after2 (if (> kt time)
-                                          (if (or (not after)
-                                                  (< kt (nth 1 after)))
-                                              key after)
-                                          after)))
-                         (scan (cdr rest) before2 after2 lt la lvt lv))))))
-          (let* ((result (scan keys nil nil -1000000 nil -1000000 #t))
-                 (before (nth 0 result))
-                 (after (nth 1 result))
-                 (latest-anim (nth 3 result))
-                 (visible (nth 4 result))
-                 (anim (if (string? latest-anim) latest-anim base-anim)))
+          ((scan
+             (lambda (rest current after)
+               (if (null? rest)
+                   (list current after)
+                   (let ((key (car rest)))
+                     (if (<= (nth 0 key) time)
+                         (scan (cdr rest) key after)
+                         (if (or (not after)
+                                 (< (nth 0 key) (nth 0 after)))
+                             (scan (cdr rest) current key)
+                             (scan (cdr rest) current after))))))))
+          (let* ((pair (scan keys nil nil))
+                 (before (nth 0 pair))
+                 (after (nth 1 pair)))
             (cond
-              ((and before (= (nth 1 before) time))
-               (list (nth 2 before) (nth 3 before) (nth 4 before)
-                     (nth 5 before) anim visible))
               ((not before)
                (if after
-                   (list (nth 2 after) (nth 3 after) (nth 4 after)
-                         (nth 5 after) anim visible)
-                   (list base-x base-y base-z base-yaw anim visible)))
+                   (list (nth 1 after) (nth 2 after) (nth 3 after)
+                         (nth 4 after) base-anim #t)
+                   (list base-x base-y base-z base-yaw base-anim #t)))
               ((not after)
-               (list (nth 2 before) (nth 3 before) (nth 4 before)
-                     (nth 5 before) anim visible))
+               (list (nth 1 before) (nth 2 before) (nth 3 before)
+                     (nth 4 before) (nth 5 before) (nth 6 before)))
+              ((= (nth 0 before) time)
+               (list (nth 1 before) (nth 2 before) (nth 3 before)
+                     (nth 4 before) (nth 5 before) (nth 6 before)))
               (else
-               (let ((span (- (nth 1 after) (nth 1 before))))
-                 (let ((u (if (> span 0)
-                              (/ (- time (nth 1 before)) span)
-                              0)))
-                   (list (+ (nth 2 before)
-                            (* (- (nth 2 after) (nth 2 before)) u))
-                         (+ (nth 3 before)
-                            (* (- (nth 3 after) (nth 3 before)) u))
-                         (+ (nth 4 before)
-                            (* (- (nth 4 after) (nth 4 before)) u))
-                         (+ (nth 5 before)
-                            (* (- (nth 5 after) (nth 5 before)) u))
-                         anim visible))))))))))
+               (let* ((before-time (nth 0 before))
+                      (after-time (nth 0 after))
+                      (span (- after-time before-time))
+                      (u (if (> span 0)
+                             (/ (- time before-time) span)
+                             0)))
+                 (list (+ (nth 1 before)
+                          (* (- (nth 1 after) (nth 1 before)) u))
+                       (+ (nth 2 before)
+                          (* (- (nth 2 after) (nth 2 before)) u))
+                       (+ (nth 3 before)
+                          (* (- (nth 3 after) (nth 3 before)) u))
+                       (+ (nth 4 before)
+                          (* (- (nth 4 after) (nth 4 before)) u))
+                       (nth 5 before) (nth 6 before))))))))))
 
 (define (cutscene-player-sync-shot camera shot player time)
-  ; Apply start/tween state for this shot at the current time.
-  (let* ((state (cutscene-shot-state-at shot time))
-         (yaw (nth 0 state))
-         (pitch (nth 1 state))
-         (distance (nth 2 state))
-         (tx (nth 3 state))
-         (ty (nth 4 state))
-         (tz (nth 5 state))
-         (fov (nth 6 state))
+  ; Apply start/tween state for this shot at the current time. Reads the shot
+  ; and optional tween fields directly to avoid per-update state lists and
+  ; repeated validation on the hot playback path.
+  (let* ((tween (if (>= (length shot) 13) (nth 12 shot) nil))
+         (has-tween (pair? tween))
+         (duration (nth 1 shot))
+         (u (if has-tween
+                (clamp (/ (- time (nth 0 shot)) duration) 0 1)
+                0))
+         (t (if has-tween
+                (let ((ease (nth 8 tween)))
+                  (cond
+                    ((equal? ease "linear") u)
+                    ((equal? ease "in") (* u u))
+                    ((equal? ease "out") (- 1 (* (- 1 u) (- 1 u))))
+                    (else (* u u (- 3 (* 2 u))))))
+                0))
+         (yaw (if has-tween
+                  (+ (nth 3 shot) (* (- (nth 1 tween) (nth 3 shot)) t))
+                  (nth 3 shot)))
+         (pitch (if has-tween
+                    (+ (nth 4 shot) (* (- (nth 2 tween) (nth 4 shot)) t))
+                    (nth 4 shot)))
+         (distance (if has-tween
+                       (+ (nth 5 shot) (* (- (nth 3 tween) (nth 5 shot)) t))
+                       (nth 5 shot)))
+         (tx (if has-tween
+                 (+ (nth 6 shot) (* (- (nth 4 tween) (nth 6 shot)) t))
+                 (nth 6 shot)))
+         (ty (if has-tween
+                 (+ (nth 7 shot) (* (- (nth 5 tween) (nth 7 shot)) t))
+                 (nth 7 shot)))
+         (tz (if has-tween
+                 (+ (nth 8 shot) (* (- (nth 6 tween) (nth 8 shot)) t))
+                 (nth 8 shot)))
+         (fov (if has-tween
+                  (+ (nth 9 shot) (* (- (nth 7 tween) (nth 9 shot)) t))
+                  (nth 9 shot)))
          (follow-id (nth 11 shot)))
     (entity-set camera "yaw" yaw)
     (entity-set camera "pitch" pitch)
     (entity-set camera "distance" distance)
-    (phantom-camera-set-fov camera fov)
+    (entity-set camera "fov" (clamp fov 5 170))
     (if follow-id
-        (let ((actor (cutscene-player-actor-entity player follow-id)))
-          (phantom-camera-set-follow camera actor tx ty tz)
-          (phantom-camera-set-target camera 0 0 0))
+        (let* ((cached (entity-get camera "follow-actor"))
+               (actor (if cached cached
+                          (cutscene-player-actor-entity player follow-id))))
+          (entity-set camera "follow" actor)
+          (entity-set camera "follow-ox" tx)
+          (entity-set camera "follow-oy" ty)
+          (entity-set camera "follow-oz" tz))
         (begin
-          (phantom-camera-set-follow camera nil 0 0 0)
-          (phantom-camera-set-target camera tx ty tz)))))
+          (entity-set camera "follow" nil)
+          (entity-set camera "home-tx" tx)
+          (entity-set camera "home-ty" ty)
+          (entity-set camera "home-tz" tz)
+          (entity-set camera "tx" tx)
+          (entity-set camera "ty" ty)
+          (entity-set camera "tz" tz)))))
+
+(define (cutscene-player-sync-shot-cameras-walk shots cams player time)
+  (if (or (null? shots) (null? cams))
+      nil
+      (begin
+        (cutscene-player-sync-shot (car cams) (car shots) player time)
+        (cutscene-player-sync-shot-cameras-walk
+          (cdr shots) (cdr cams) player time))))
 
 (define (cutscene-player-sync-shot-cameras player time)
-  (let ((shots (cutscene-camera (entity-get player "data")))
-        (cams (entity-get player "shot-cams")))
-    (letrec
-      ((walk (lambda (shots cams)
-               (if (or (null? shots) (null? cams))
-                   nil
-                   (begin
-                     (cutscene-player-sync-shot (car cams) (car shots)
-                                                player time)
-                     (walk (cdr shots) (cdr cams)))))))
-      (walk shots cams))))
+  (cutscene-player-sync-shot-cameras-walk
+    (cutscene-camera (entity-get player "data"))
+    (entity-get player "shot-cams")
+    player time))
+
+(define (cutscene-player-reset-shot-cursor player shots cams)
+  (if (and (pair? shots) (pair? cams))
+      (begin
+        (entity-set player "cursor-shot" (car shots))
+        (entity-set player "cursor-shots" (cdr shots))
+        (entity-set player "cursor-cam" (car cams))
+        (entity-set player "cursor-cams" (cdr cams)))
+      (begin
+        (entity-set player "cursor-shot" nil)
+        (entity-set player "cursor-shots" nil)
+        (entity-set player "cursor-cam" nil)
+        (entity-set player "cursor-cams" nil)))
+  #t)
+
+(define (cutscene-player-advance-shot-cursor player time)
+  (let ((shots (entity-get player "cursor-shots"))
+        (cams (entity-get player "cursor-cams")))
+    (if (and (pair? shots) (pair? cams)
+             (<= (nth 0 (car shots)) time))
+        (begin
+          (entity-set player "cursor-shot" (car shots))
+          (entity-set player "cursor-shots" (cdr shots))
+          (entity-set player "cursor-cam" (car cams))
+          (entity-set player "cursor-cams" (cdr cams))
+          (cutscene-player-advance-shot-cursor player time))
+        nil)))
 
 ; Evaluate actors + active camera at time. snap=#t cuts directly to the shot
 ; camera (used while scrubbing); snap=#f uses each shot's transition time.
+(define (cutscene-player-active-shot-pair player data time)
+  (let ((shots (cutscene-camera data))
+        (cams (entity-get player "shot-cams")))
+    (if (entity-get player "shots-sorted")
+        (let ((last-time (entity-get player "sample-time")))
+          ; Active shot advances monotonically through the sorted shot list;
+          ; only seek/rewind rescans from the start.
+          (if (or (not (number? last-time))
+                  (< time last-time)
+                  (not (entity-get player "cursor-cam")))
+              (cutscene-player-reset-shot-cursor player shots cams)
+              nil)
+          (cutscene-player-advance-shot-cursor player time)
+          (list (entity-get player "cursor-shot")
+                (entity-get player "cursor-cam")))
+        ; Edited timelines may append shots out of order; match
+        ; cutscene-camera-at semantics (last shot whose start <= time).
+        (let ((index (cutscene-camera-index-at data time)))
+          (if (and index (pair? shots) (pair? cams))
+              (list (nth index shots) (nth index cams))
+              (list nil nil))))))
+
 (define (cutscene-player-sample player time dt snap)
   (let* ((data (entity-get player "data"))
-         (actor-entities (entity-get player "actors"))
-         (mgr (entity-get player "mgr")))
-    ; Update actor entity poses directly from their cached key lists.
-    (letrec
-      ((update-actors
-         (lambda (ents)
-           (if (null? ents)
-               nil
-               (let* ((ent (car ents))
-                      (state (cutscene-player-actor-state ent time)))
-                 (entity-set ent "x" (nth 0 state))
-                 (entity-set ent "y" (nth 1 state))
-                 (entity-set ent "z" (nth 2 state))
-                 (entity-set ent "yaw" (nth 3 state))
-                 (entity-set ent "animation" (nth 4 state))
-                 (entity-set ent "visible" (nth 5 state))
-                 (entity-set ent "anim-time" time)
-                 (update-actors (cdr ents)))))))
-      (update-actors actor-entities))
-    (entity-set player "synced-data" data)
-    (let* ((index (cutscene-camera-index-at data time))
-           (shots (cutscene-camera data))
-           (cams (entity-get player "shot-cams"))
-           (cam (if index (nth index cams) nil))
-           (shot (if index (nth index shots) nil))
+         (mgr (entity-get player "mgr"))
+         (last-time (entity-get player "sample-time"))
+         (animated (entity-get player "animated-actors")))
+    ; On rewind/seek reset all actor cursors once instead of tracking a time
+    ; stamp on every actor every frame.
+    (if (or (not (number? last-time)) (< time last-time))
+        (cutscene-player-reset-actor-cursors animated)
+        nil)
+    ; Static actors (no keys) keep their rebuild pose; update only actors
+    ; with keyframes.
+    (cutscene-player-update-actor-list animated time)
+    (let* ((active (cutscene-player-active-shot-pair player data time))
+           (shot (nth 0 active))
+           (cam (nth 1 active))
            (previous (entity-get player "active-shot")))
+    (entity-set player "sample-time" time)
       ; Sync only the active shot camera; inactive cameras are synced when
       ; they become active (syncing all shots was the main playback stall on
       ; long area timelines with dozens of camera shots).
@@ -268,7 +556,10 @@
       (phantom-manager-update-active mgr (if snap 0 dt))))
   player)
 
-(define (cutscene-player-update player dt)
+; Advance only the cutscene clock. Rendering callers can sample actor/camera
+; state once per rendered frame after all fixed update steps have run; update
+; loops that expect immediate pose sync keep using cutscene-player-update.
+(define (cutscene-player-advance-time player dt)
   (let* ((data (entity-get player "data"))
          (duration (cutscene-duration data))
          (playing (entity-get player "playing"))
@@ -288,8 +579,12 @@
                 (entity-set player "time" next)
                 (entity-set player "finished" #f))))
         nil)
-    (cutscene-player-sample player (entity-get player "time") dt #f)
     player))
+
+(define (cutscene-player-update player dt)
+  (cutscene-player-advance-time player dt)
+  (cutscene-player-sample player (entity-get player "time") dt #f)
+  player)
 
 (define (cutscene-player-finished? player)
   (equal? (entity-get player "finished") #t))
@@ -306,30 +601,129 @@
     (if (< next duration)
         (entity-set player "finished" #f)
         nil)
+    ; A seek may follow data edits, so invalidate the monotonic cursors.
+    (entity-set player "sample-time" nil)
+    (entity-set player "cursor-cam" nil)
+    (entity-set player "speech-time" nil)
+    (entity-set player "speech-active" nil)
     (cutscene-player-sample player (entity-get player "time") 0 #t)
     player))
 
 (define (cutscene-player-begin player)
   (phantom-manager-begin (entity-get player "mgr")))
 
+(define (cutscene-player-actor-draw-info actor)
+  (entity-set actor "draw-info-ready" #t)
+  (let ((model (entity-get actor "model")))
+    (if (and (string? model) (> (string-byte-length model) 0)
+             (not (equal? model "none")))
+        (let ((cached (entity-get actor "model-info")))
+          (if (and cached
+                   (equal? (entity-get actor "model-info-path") model))
+              (begin
+                (entity-set actor "draw-info" cached)
+                cached)
+              (let ((info (cutscene-model-info model)))
+                (entity-set actor "model-info-path" model)
+                (entity-set actor "model-info" info)
+                (entity-set actor "draw-info" info)
+                info)))
+        (begin
+          (entity-set actor "draw-info" nil)
+          nil))))
+
+(define (cutscene-player-draw-actor-at actor time)
+  (if (not (equal? (entity-get actor "visible") #f))
+      (let* ((scale (entity-get actor "scale"))
+             (x (entity-get actor "x"))
+             (y (entity-get actor "y"))
+             (z (entity-get actor "z"))
+             (yaw (entity-get actor "yaw"))
+             (info (if (entity-get actor "draw-info-ready")
+                       (entity-get actor "draw-info")
+                       (cutscene-player-actor-draw-info actor))))
+        (if info
+            (let ((animation (entity-get actor "animation")))
+              (if (and (string? animation)
+                       (> (string-byte-length animation) 0)
+                       (not (equal? animation "none")))
+                  (cutscene-set-actor-animation info animation time)
+                  (cutscene-reset-actor-animation info))
+              (renderer3d-draw-model (nth 0 info) x
+                (+ y (* (- (nth 1 info)) scale)) z
+                scale scale scale yaw 0 0 1 1 1 1))
+            (renderer3d-draw-primitive "cube" x (+ y scale) z
+              scale scale scale yaw 0 0 0.55 0.64 0.72 1)))
+      nil))
+
+(define (cutscene-player-draw-actor actor)
+  (cutscene-player-draw-actor-at actor (entity-get actor "anim-time")))
+
+(define (cutscene-player-draw-actor-list items time)
+  (if (null? items)
+      nil
+      (begin
+        (cutscene-player-draw-actor-at (car items) time)
+        (cutscene-player-draw-actor-list (cdr items) time))))
+
 (define (cutscene-player-draw-actors player)
-  (letrec
-    ((walk (lambda (items)
-             (if (null? items)
-                 nil
-                 (let ((actor (car items)))
-                   (if (not (equal? (entity-get actor "visible") #f))
-                       (cutscene-draw-actor-animated
-                         (entity-get actor "id") (entity-get actor "model")
-                         (entity-get actor "x") (entity-get actor "y")
-                         (entity-get actor "z") (entity-get actor "yaw")
-                         (entity-get actor "scale")
-                         (entity-get actor "animation")
-                         (entity-get actor "anim-time"))
-                       nil)
-                   (walk (cdr items)))))))
-    (walk (entity-get player "actors"))))
+  (cutscene-player-draw-actor-list (entity-get player "actors")
+    (entity-get player "time")))
+
+(define (cutscene-player-speech-advance active rest time)
+  (if (and (pair? rest) (<= (nth 0 (car rest)) time))
+      (cutscene-player-speech-advance
+        (append active (list (car rest))) (cdr rest) time)
+      (list active rest)))
+
+(define (cutscene-player-speech-prune events time)
+  (if (null? events)
+      nil
+      (if (null? (cdr events))
+          (let ((event (car events)))
+            (if (< time (+ (nth 0 event) (nth 1 event))) events nil))
+          (let ((event (car events)))
+            (if (< time (+ (nth 0 event) (nth 1 event)))
+                (cons event (cutscene-player-speech-prune (cdr events) time))
+                (cutscene-player-speech-prune (cdr events) time))))))
+
+(define (cutscene-player-speech-draw-list events time x0 y0 w h scale)
+  (if (null? events)
+      nil
+      (let ((event (car events)))
+        (cutscene-draw-speech-event-at event (- time (nth 0 event)) #f
+          x0 y0 w h scale)
+        (cutscene-player-speech-draw-list (cdr events) time x0 y0 w h scale))))
 
 (define (cutscene-player-draw-speech player x0 y0 w h scale)
-  (cutscene-draw-speech (entity-get player "data")
-                        (entity-get player "time") x0 y0 w h scale))
+  (let* ((time (entity-get player "time"))
+         (last (entity-get player "speech-time"))
+         (rewind (or (not (number? last)) (< time last)))
+         (active (if rewind nil (entity-get player "speech-active")))
+         (rest (if rewind
+                   (cutscene-speech (entity-get player "data"))
+                   (entity-get player "speech-rest"))))
+    (if rewind
+        (begin
+          (entity-set player "speech-active" nil)
+          (entity-set player "speech-rest" rest))
+        nil)
+    (if (and (pair? rest) (<= (nth 0 (car rest)) time))
+        (let* ((pair (cutscene-player-speech-advance active rest time))
+               (new-active (nth 0 pair))
+               (new-rest (nth 1 pair)))
+          (set! active new-active)
+          (set! rest new-rest)
+          (entity-set player "speech-active" active)
+          (entity-set player "speech-rest" rest))
+        nil)
+    (if (pair? active)
+        (let ((pruned (cutscene-player-speech-prune active time)))
+          (if (not (eq? pruned active))
+              (begin
+                (set! active pruned)
+                (entity-set player "speech-active" pruned))
+              nil))
+        nil)
+    (entity-set player "speech-time" time)
+    (cutscene-player-speech-draw-list active time x0 y0 w h scale)))

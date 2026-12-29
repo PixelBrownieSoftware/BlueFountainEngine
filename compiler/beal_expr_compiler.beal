@@ -66,8 +66,15 @@
                                    ":" (write-to-string column))
                     (string-append " in " source))))))))
 
+(define rxc-error-hook nil)
+
+(define (rxc-raise message)
+  (if (not (null? rxc-error-hook))
+      (rxc-error-hook message)
+      (error message)))
+
 (define (rxc-error message)
-  (error (string-append "RXC: " message (rxc-location-suffix))))
+  (rxc-raise (string-append "RXC: " message (rxc-location-suffix))))
 
 (define (rxc-name-string name)
   (if (string? name) name (write-to-string name)))
@@ -484,7 +491,9 @@
     ((equal? name 'gensym)
      (if (null? args) (gensym) (gensym (car args))))
     ((equal? name 'error)
-     (error (if (string? (car args)) (car args) (write-to-string (car args)))))
+     (rxc-raise (if (string? (car args))
+                    (car args)
+                    (write-to-string (car args)))))
     ((equal? name 'map)
      (rxc-macro-map-list (car args) (nth 1 args) macros depth))
     ((equal? name 'filter)

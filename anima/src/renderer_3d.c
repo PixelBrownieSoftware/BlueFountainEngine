@@ -1157,7 +1157,7 @@ Renderer3D *renderer_3d_create(void) {
     r->shadow_setup_active = false;
     r->occlusion_culling = true;
     r->occlusion_chunk_size = 16.0f;
-    r->occlusion_query_cap = 256;
+    r->occlusion_query_cap = 128;
     r->shader_mode = R3D_SHADER_DEFAULT;
     float len = sqrtf(r->light_dir[0]*r->light_dir[0] + r->light_dir[1]*r->light_dir[1] + r->light_dir[2]*r->light_dir[2]);
     if (len > 1e-20f) { r->light_dir[0]/=len; r->light_dir[1]/=len; r->light_dir[2]/=len; }
@@ -1191,6 +1191,13 @@ void renderer_3d_shutdown(Renderer3D *r) {
         free(cache->cull_radii);
         memset(cache, 0, sizeof(*cache));
     }
+    for (int i = 0; i < r->draw_plan_count; i++) {
+        free(r->draw_plans[i].entries);
+        memset(&r->draw_plans[i], 0, sizeof(r->draw_plans[i]));
+    }
+    free(r->draw_plans);
+    r->draw_plans = NULL;
+    r->draw_plan_count = r->draw_plan_capacity = 0;
     free(r->batch_caches);
     free(r->occlusion_candidates);
     r->occlusion_candidates = NULL;
@@ -1540,6 +1547,11 @@ void renderer_3d_begin(Renderer3D *r,
         r->width == r->full_width && r->height == r->full_height;
     r->occlusion_candidate_count = 0;
     r->occlusion_queries_issued = 0;
+    r->vis_main_commands = 0;
+    r->vis_shadow_commands = 0;
+    r->vis_chunks_occluded = 0;
+    r->vis_chunks_skipped = 0;
+    r->vis_shadow_chunks = 0;
     float aspect = (float)r->width / (float)(r->height > 0 ? r->height : 1);
     r->proj = mat4_perspective(r->fov_rad, aspect, r->near_z, r->far_z);
     renderer_3d_update_frustum(r);
@@ -1883,6 +1895,20 @@ void renderer_3d_set_occlusion_query_cap(Renderer3D *r, int cap) {
     if (cap == 0) occlusion_clear_all_chunk_state(r);
 }
 
+int renderer_3d_get_visibility_stat(Renderer3D *r, int stat) {
+    if (!r) return 0;
+    switch (stat) {
+        case R3D_VISIBILITY_MAIN_COMMANDS: return r->vis_main_commands;
+        case R3D_VISIBILITY_SHADOW_COMMANDS: return r->vis_shadow_commands;
+        case R3D_VISIBILITY_OCCLUSION_QUERIES:
+            return r->occlusion_queries_issued;
+        case R3D_VISIBILITY_CHUNKS_OCCLUDED: return r->vis_chunks_occluded;
+        case R3D_VISIBILITY_CHUNKS_SKIPPED: return r->vis_chunks_skipped;
+        case R3D_VISIBILITY_SHADOW_CHUNKS: return r->vis_shadow_chunks;
+        default: return 0;
+    }
+}
+
 int renderer_3d_model_animation_count(Renderer3D *r, int model_id) {
     if (!r || model_id < 1 || model_id > r->model_count) return 0;
     return r->models[model_id - 1].animation_count;
@@ -1911,6 +1937,37 @@ bool renderer_3d_set_model_animation_index(Renderer3D *r, int model_id,
     m->active_animation = index;
     if (index < 0) r3d_model_reset_pose(m);
     return true;
+}
+
+bool renderer_3d_set_model_animation(Renderer3D *r, int model_id,
+                                     const char *name, float time) {
+    if (!r || model_id < 1 || model_id > r->model_count) return false;
+    R3DModel *m = &r->models[model_id - 1];
+    if (!name || !*name)
+        return renderer_3d_set_model_animation_index(r, model_id, -1, 0.0f);
+    int index = -1;
+    for (int i = 0; i < m->animation_count; i++) {
+        if (m->animations[i].name &&
+            strcmp(m->animations[i].name, name) == 0) {
+            index = i;
+            break;
+        }
+    }
+    if (index < 0) {
+        char *end = NULL;
+        long numeric = strtol(name, &end, 10);
+        if (end && end != name && *end == '\0' &&
+            numeric >= 0 && numeric < m->animation_count)
+            index = (int)numeric;
+    }
+    if (index < 0) return false;
+    float duration = m->animations[index].duration;
+    float wrapped = time;
+    if (duration > 0.000001f) {
+        wrapped = time - duration * floorf(time / duration);
+        if (wrapped < 0.0f) wrapped += duration;
+    }
+    return renderer_3d_set_model_animation_index(r, model_id, index, wrapped);
 }
 
 static bool tri_reserve(Renderer3D *r, int extra) {
@@ -2066,7 +2123,7 @@ static int shadow_reserve_instances(Renderer3D *r, int count) {
 static bool frame_push_command(Renderer3D *r, int model_index,
                                int texture_id, int force_triplanar,
                                int instance_offset, int instance_count,
-                               int batch_cache) {
+                               int batch_cache, const float offset[3]) {
     if (r->draw_command_count >= r->draw_command_cap) {
         int next_cap = r->draw_command_cap ? r->draw_command_cap * 2 : 64;
         R3DDrawCommand *next = realloc(r->draw_commands,
@@ -2087,13 +2144,16 @@ static bool frame_push_command(Renderer3D *r, int model_index,
     c->shader_invert = r->shader_invert;
     c->scroll_u = r->shader_scroll_u;
     c->scroll_v = r->shader_scroll_v;
+    c->offset[0] = offset ? offset[0] : 0.0f;
+    c->offset[1] = offset ? offset[1] : 0.0f;
+    c->offset[2] = offset ? offset[2] : 0.0f;
     return true;
 }
 
 static bool shadow_push_command(Renderer3D *r, int model_index,
                                 int texture_id, int force_triplanar,
                                 int instance_offset, int instance_count,
-                                int batch_cache) {
+                                int batch_cache, const float offset[3]) {
     if (r->shadow_command_count >= r->shadow_command_cap) {
         int next_cap = r->shadow_command_cap ? r->shadow_command_cap * 2 : 64;
         R3DDrawCommand *next = realloc(r->shadow_commands,
@@ -2115,6 +2175,9 @@ static bool shadow_push_command(Renderer3D *r, int model_index,
     c->shader_invert = r->shader_invert;
     c->scroll_u = r->shader_scroll_u;
     c->scroll_v = r->shader_scroll_v;
+    c->offset[0] = offset ? offset[0] : 0.0f;
+    c->offset[1] = offset ? offset[1] : 0.0f;
+    c->offset[2] = offset ? offset[2] : 0.0f;
     return true;
 }
 
@@ -2142,7 +2205,7 @@ static void frame_queue_single(Renderer3D *r, int model_index,
             memcpy(dst, model_m->m, 16 * sizeof(float));
             for (int i = 0; i < 4; i++) dst[16 + i] = tint ? tint[i] : 1.0f;
             if (!frame_push_command(r, model_index, texture_id,
-                                    force_triplanar, offset, 1, 0))
+                                    force_triplanar, offset, 1, 0, NULL))
                 r->frame_instance_count = offset;
         }
     }
@@ -2153,7 +2216,7 @@ static void frame_queue_single(Renderer3D *r, int model_index,
             memcpy(dst, model_m->m, 16 * sizeof(float));
             for (int i = 0; i < 4; i++) dst[16 + i] = tint ? tint[i] : 1.0f;
             if (!shadow_push_command(r, model_index, texture_id,
-                                     force_triplanar, offset, 1, 0))
+                                     force_triplanar, offset, 1, 0, NULL))
                 r->shadow_instance_count = offset;
         }
     }
@@ -2206,7 +2269,7 @@ static void frame_queue_batch(Renderer3D *r, int model_index,
         if (written > 0) {
             r->frame_instance_count = offset + written * 20;
             if (!frame_push_command(r, model_index, texture_id,
-                                    force_triplanar, offset, written, 0))
+                                    force_triplanar, offset, written, 0, NULL))
                 r->frame_instance_count = offset;
         } else {
             r->frame_instance_count = offset;
@@ -2217,7 +2280,7 @@ static void frame_queue_batch(Renderer3D *r, int model_index,
             r->shadow_instance_count = shadow_offset + shadow_written * 20;
             if (!shadow_push_command(r, model_index, texture_id,
                                      force_triplanar, shadow_offset,
-                                     shadow_written, 0))
+                                     shadow_written, 0, NULL))
                 r->shadow_instance_count = shadow_offset;
         } else {
             r->shadow_instance_count = shadow_offset;
@@ -2357,6 +2420,20 @@ void renderer_3d_draw_model(Renderer3D *r, int model_id,
                             const float scale[3], const float tint[4]) {
     if (!r || model_id < 1 || model_id > r->model_count) return;
     R3DModel *model = &r->models[model_id - 1];
+    Mat4 model_m = model_matrix_from_record(pos, rot_deg, scale);
+    float sx = sqrtf(model_m.m[0]*model_m.m[0] + model_m.m[1]*model_m.m[1] + model_m.m[2]*model_m.m[2]);
+    float sy = sqrtf(model_m.m[4]*model_m.m[4] + model_m.m[5]*model_m.m[5] + model_m.m[6]*model_m.m[6]);
+    float sz = sqrtf(model_m.m[8]*model_m.m[8] + model_m.m[9]*model_m.m[9] + model_m.m[10]*model_m.m[10]);
+    float max_scale = sx > sy ? sx : sy;
+    if (sz > max_scale) max_scale = sz;
+    float radius = model_cull_radius(model) * max_scale;
+    renderer_3d_ensure_shadow_setup(r);
+    bool main_visible = within_cull_volume(r, model_m.m[12], model_m.m[13],
+                                           model_m.m[14], radius);
+    bool shadow_visible = within_shadow_volume(r, model_m.m[12],
+                                               model_m.m[13],
+                                               model_m.m[14], radius);
+    if (!main_visible && !shadow_visible) return;
     if (model->node_count > 0) {
         if (model->active_animation >= 0)
             r3d_model_evaluate_pose(model, model->animation_time);
@@ -2364,13 +2441,11 @@ void renderer_3d_draw_model(Renderer3D *r, int model_id,
             r3d_model_evaluate_pose(model, 0);
     }
     if (r->gpu_available && r->gpu_active) {
-        Mat4 model_m = model_matrix_from_record(pos, rot_deg, scale);
         frame_queue_single(r, model_id - 1, 0, 0, &model_m, tint);
         return;
     }
     draw_model_instance(r, model, pos, rot_deg, scale, tint);
 }
-
 bool renderer_3d_draw_model_textured(Renderer3D *r, int model_id, int texture_id,
                                      const float pos[3], const float rot_deg[3],
                                      const float scale[3], const float tint[4],
@@ -2380,6 +2455,20 @@ bool renderer_3d_draw_model_textured(Renderer3D *r, int model_id, int texture_id
         return false;
     R3DModel *model = &r->models[model_id - 1];
     if (model->prim_count <= 0) return false;
+    Mat4 model_m = model_matrix_from_record(pos, rot_deg, scale);
+    float sx = sqrtf(model_m.m[0]*model_m.m[0] + model_m.m[1]*model_m.m[1] + model_m.m[2]*model_m.m[2]);
+    float sy = sqrtf(model_m.m[4]*model_m.m[4] + model_m.m[5]*model_m.m[5] + model_m.m[6]*model_m.m[6]);
+    float sz = sqrtf(model_m.m[8]*model_m.m[8] + model_m.m[9]*model_m.m[9] + model_m.m[10]*model_m.m[10]);
+    float max_scale = sx > sy ? sx : sy;
+    if (sz > max_scale) max_scale = sz;
+    float radius = model_cull_radius(model) * max_scale;
+    renderer_3d_ensure_shadow_setup(r);
+    bool main_visible = within_cull_volume(r, model_m.m[12], model_m.m[13],
+                                           model_m.m[14], radius);
+    bool shadow_visible = within_shadow_volume(r, model_m.m[12],
+                                               model_m.m[13],
+                                               model_m.m[14], radius);
+    if (!main_visible && !shadow_visible) return true;
     if (model->node_count > 0) {
         if (model->active_animation >= 0)
             r3d_model_evaluate_pose(model, model->animation_time);
@@ -2387,7 +2476,6 @@ bool renderer_3d_draw_model_textured(Renderer3D *r, int model_id, int texture_id
             r3d_model_evaluate_pose(model, 0);
     }
     if (r->gpu_available && r->gpu_active) {
-        Mat4 model_m = model_matrix_from_record(pos, rot_deg, scale);
         frame_queue_single(r, model_id - 1, texture_id,
                            force_triplanar ? 1 : 0, &model_m, tint);
         return true;
@@ -2729,6 +2817,22 @@ static void occlusion_candidate_push(Renderer3D *r, int cache_index,
         &r->occlusion_candidates[r->occlusion_candidate_count++];
     c->cache_index = cache_index;
     c->chunk_index = chunk_index;
+    c->last_query_frame = 0;
+    c->importance = 0.0f;
+    if (cache_index >= 0 && cache_index < r->batch_cache_count) {
+        const R3DBatchCache *cache = &r->batch_caches[cache_index];
+        if (cache->active && chunk_index >= 0 &&
+            chunk_index < cache->chunk_count) {
+            const R3DBatchChunk *chunk = &cache->chunks[chunk_index];
+            c->last_query_frame = chunk->query_frame;
+            float dx = chunk->center[0] - r->cam_eye[0];
+            float dy = chunk->center[1] - r->cam_eye[1];
+            float dz = chunk->center[2] - r->cam_eye[2];
+            float dist = sqrtf(dx*dx + dy*dy + dz*dz);
+            c->importance = chunk->radius /
+                (dist + chunk->radius + 0.001f);
+        }
+    }
 }
 
 static void occlusion_drop_cache_candidates(Renderer3D *r, int cache_index) {
@@ -2836,8 +2940,10 @@ static void cache_queue_shadow_commands(Renderer3D *r, R3DBatchCache *cache,
             if (!within_shadow_volume(r, chunk->center[0], chunk->center[1],
                                       chunk->center[2], chunk->radius))
                 continue;
-            shadow_push_command(r, model_index, texture_id, force_triplanar,
-                                chunk->start * 20, chunk->count, cache_id);
+            if (shadow_push_command(r, model_index, texture_id,
+                                    force_triplanar, chunk->start * 20,
+                                    chunk->count, cache_id, NULL))
+                r->vis_shadow_chunks++;
         }
         return;
     }
@@ -2864,12 +2970,27 @@ static void cache_queue_shadow_commands(Renderer3D *r, R3DBatchCache *cache,
         }
         r->shadow_instance_count = offset + written * 20;
         if (!shadow_push_command(r, model_index, texture_id, force_triplanar,
-                                 offset, written, 0))
+                                 offset, written, 0, NULL))
             r->shadow_instance_count = offset;
     } else {
         shadow_push_command(r, model_index, texture_id, force_triplanar,
-                            0, cache->count, cache_id);
+                            0, cache->count, cache_id, NULL);
     }
+}
+
+bool renderer_3d_batch_cache_opaque(Renderer3D *r, int cache_id,
+                                    int texture_id) {
+    if (!r || cache_id < 1 || cache_id > r->batch_cache_count)
+        return false;
+    if (texture_id < 0 || (texture_id > 0 && texture_id > r->texture_count))
+        return false;
+    if (r->custom_shader_id > 0) return false;
+    const R3DBatchCache *cache = &r->batch_caches[cache_id - 1];
+    if (!cache->active || !cache->opaque_geometry || !cache->tints_opaque)
+        return false;
+    if (texture_id > 0 && r->textures[texture_id - 1].has_alpha)
+        return false;
+    return true;
 }
 
 bool renderer_3d_batch_cache_draw(Renderer3D *r, int cache_id, int texture_id,
@@ -2908,12 +3029,14 @@ bool renderer_3d_batch_cache_draw(Renderer3D *r, int cache_id, int texture_id,
             if (!within_cull_volume(r, chunk->center[0], chunk->center[1],
                                     chunk->center[2], chunk->radius))
                 continue;
-            if (!chunk->occluded) {
+            if (chunk->occluded) {
+                r->vis_chunks_skipped++;
+            } else {
                 if (!frame_push_command(r, cache->model_id - 1,
                                         texture_id > 0 ? texture_id : 0,
                                         force_triplanar ? 1 : 0,
                                         chunk->start * 20, chunk->count,
-                                        cache_id))
+                                        cache_id, NULL))
                     return false;
             }
             occlusion_candidate_push(r, cache_id - 1, ci);
@@ -2944,7 +3067,7 @@ bool renderer_3d_batch_cache_draw(Renderer3D *r, int cache_id, int texture_id,
             if (!frame_push_command(r, cache->model_id - 1,
                                     texture_id > 0 ? texture_id : 0,
                                     force_triplanar ? 1 : 0,
-                                    offset, written, 0)) {
+                                    offset, written, 0, NULL)) {
                 r->frame_instance_count = offset;
                 return false;
             }
@@ -2954,7 +3077,106 @@ bool renderer_3d_batch_cache_draw(Renderer3D *r, int cache_id, int texture_id,
     return frame_push_command(r, cache->model_id - 1,
                               texture_id > 0 ? texture_id : 0,
                               force_triplanar ? 1 : 0,
-                              0, cache->count, cache_id);
+                              0, cache->count, cache_id, NULL);
+}
+
+bool renderer_3d_batch_cache_draw_offset(Renderer3D *r, int cache_id,
+                                         int texture_id, bool force_triplanar,
+                                         const float offset[3]) {
+    if (!r || !r->active || cache_id < 1 || cache_id > r->batch_cache_count)
+        return false;
+    if (!offset || (offset[0] == 0.0f && offset[1] == 0.0f &&
+                    offset[2] == 0.0f))
+        return renderer_3d_batch_cache_draw(r, cache_id, texture_id,
+                                            force_triplanar);
+    if (texture_id < 0 || (texture_id > 0 && texture_id > r->texture_count))
+        return false;
+    R3DBatchCache *cache = &r->batch_caches[cache_id - 1];
+    if (!cache->active || cache->model_id < 1 ||
+        cache->model_id > r->model_count || cache->count <= 0)
+        return false;
+    R3DModel *model = &r->models[cache->model_id - 1];
+    if (model->prim_count <= 0) return false;
+    if (model->node_count > 0) {
+        if (model->active_animation >= 0)
+            r3d_model_evaluate_pose(model, model->animation_time);
+        else if (model->skin_count > 0)
+            r3d_model_evaluate_pose(model, 0);
+    }
+    if (!(r->gpu_available && r->gpu_active)) {
+        return draw_model_batch_translated(r, cache->model_id, texture_id,
+                                           cache->records, cache->count,
+                                           offset, force_triplanar);
+    }
+    renderer_3d_ensure_shadow_setup(r);
+    if (r->shadow_setup_active) {
+        shadow_push_command(r, cache->model_id - 1,
+                            texture_id > 0 ? texture_id : 0,
+                            force_triplanar ? 1 : 0, 0, cache->count,
+                            cache_id, offset);
+    }
+    return frame_push_command(r, cache->model_id - 1,
+                              texture_id > 0 ? texture_id : 0,
+                              force_triplanar ? 1 : 0, 0, cache->count,
+                              cache_id, offset);
+}
+
+int renderer_3d_draw_plan_create(Renderer3D *r, const int *entries,
+                                 int entry_count) {
+    if (!r || !entries || entry_count <= 0) return 0;
+    int index = -1;
+    for (int i = 0; i < r->draw_plan_count; i++) {
+        if (!r->draw_plans[i].active) { index = i; break; }
+    }
+    if (index < 0) {
+        if (r->draw_plan_count >= r->draw_plan_capacity) {
+            int next_cap = r->draw_plan_capacity ? r->draw_plan_capacity * 2 : 8;
+            R3DDrawPlan *next = realloc(r->draw_plans,
+                                        (size_t)next_cap * sizeof(*next));
+            if (!next) return 0;
+            memset(next + r->draw_plan_capacity, 0,
+                   (size_t)(next_cap - r->draw_plan_capacity) * sizeof(*next));
+            r->draw_plans = next;
+            r->draw_plan_capacity = next_cap;
+        }
+        index = r->draw_plan_count++;
+    }
+    R3DDrawPlan *plan = &r->draw_plans[index];
+    plan->entries = calloc((size_t)entry_count, sizeof(*plan->entries));
+    if (!plan->entries) return 0;
+    for (int i = 0; i < entry_count; i++) {
+        plan->entries[i].cache_id = entries[i * 3];
+        plan->entries[i].texture_id = entries[i * 3 + 1];
+        plan->entries[i].force_triplanar = entries[i * 3 + 2] != 0;
+    }
+    plan->count = entry_count;
+    plan->active = true;
+    return index + 1;
+}
+
+bool renderer_3d_draw_plan_draw(Renderer3D *r, int plan_id,
+                                const float offset[3]) {
+    if (!r || plan_id < 1 || plan_id > r->draw_plan_count) return false;
+    R3DDrawPlan *plan = &r->draw_plans[plan_id - 1];
+    if (!plan->active || plan->count <= 0) return false;
+    bool ok = true;
+    for (int i = 0; i < plan->count; i++) {
+        const R3DDrawPlanEntry *e = &plan->entries[i];
+        if (e->cache_id <= 0) continue;
+        if (!renderer_3d_batch_cache_draw_offset(r, e->cache_id,
+                e->texture_id, e->force_triplanar != 0, offset))
+            ok = false;
+    }
+    return ok;
+}
+
+bool renderer_3d_draw_plan_free(Renderer3D *r, int plan_id) {
+    if (!r || plan_id < 1 || plan_id > r->draw_plan_count) return false;
+    R3DDrawPlan *plan = &r->draw_plans[plan_id - 1];
+    if (!plan->active) return false;
+    free(plan->entries);
+    memset(plan, 0, sizeof(*plan));
+    return true;
 }
 
 bool renderer_3d_batch_cache_free(Renderer3D *r, int cache_id) {
@@ -3076,14 +3298,36 @@ static int command_compare_key(const R3DDrawCommand *a,
     R3D_CMP_INT(texture_id);
     R3D_CMP_INT(force_triplanar);
     R3D_CMP_INT(batch_cache);
+    R3D_CMP_FLOAT(offset[0]);
+    R3D_CMP_FLOAT(offset[1]);
+    R3D_CMP_FLOAT(offset[2]);
 #undef R3D_CMP_INT
 #undef R3D_CMP_FLOAT
     return 0;
 }
 
 static int command_qsort_compare(const void *pa, const void *pb) {
-    return command_compare_key((const R3DDrawCommand *)pa,
-                               (const R3DDrawCommand *)pb);
+    const R3DDrawCommand *a = (const R3DDrawCommand *)pa;
+    const R3DDrawCommand *b = (const R3DDrawCommand *)pb;
+    int cmp = command_compare_key(a, b);
+    if (cmp != 0) return cmp;
+    if (a->batch_cache > 0 && b->batch_cache > 0 &&
+        a->instance_offset != b->instance_offset)
+        return a->instance_offset < b->instance_offset ? -1 : 1;
+    return 0;
+}
+
+static bool command_merge_batch_cache(R3DDrawCommand *previous,
+                                      const R3DDrawCommand *cmd) {
+    if (!previous || !cmd || cmd->batch_cache <= 0 ||
+        previous->batch_cache != cmd->batch_cache)
+        return false;
+    if (command_compare_key(previous, cmd) != 0) return false;
+    if (previous->instance_offset + previous->instance_count * 20 !=
+        cmd->instance_offset)
+        return false;
+    previous->instance_count += cmd->instance_count;
+    return true;
 }
 
 static int renderer_3d_build_flush_commands(Renderer3D *r,
@@ -3134,6 +3378,10 @@ static int renderer_3d_build_flush_commands(Renderer3D *r,
                             continue;
                         }
                     }
+                } else if (write_index > out_count &&
+                           command_merge_batch_cache(
+                               &r->flush_commands[write_index - 1], &cmd)) {
+                    continue;
                 }
                 r->flush_commands[write_index++] = cmd;
             }
@@ -3223,6 +3471,10 @@ static int renderer_3d_build_shadow_flush_commands(Renderer3D *r,
                     continue;
                 }
             }
+        } else if (out_count > 0 &&
+                   command_merge_batch_cache(
+                       &r->shadow_flush_commands[out_count - 1], &cmd)) {
+            continue;
         }
         r->shadow_flush_commands[out_count++] = cmd;
     }
@@ -3250,6 +3502,15 @@ static bool command_instance_source(Renderer3D *r, const R3DDrawCommand *c,
 static void renderer_3d_gpu_run_commands(Renderer3D *r) {
     int flush_instance_count = 0;
     int command_count = renderer_3d_build_flush_commands(r, &flush_instance_count);
+    r->vis_main_commands = command_count;
+    int occluded_chunks = 0;
+    for (int ci = 0; ci < r->batch_cache_count; ci++) {
+        const R3DBatchCache *cache = &r->batch_caches[ci];
+        if (!cache->active || cache->chunk_count <= 0) continue;
+        for (int k = 0; k < cache->chunk_count; k++)
+            if (cache->chunks[k].occluded) occluded_chunks++;
+    }
+    r->vis_chunks_occluded = occluded_chunks;
     const R3DDrawCommand *commands = r->flush_commands;
     if (flush_instance_count > 0) {
         r3d_gpu_upload_instances(r, &r->gpu_frame_instance_vbo,
@@ -3266,6 +3527,7 @@ static void renderer_3d_gpu_run_commands(Renderer3D *r) {
     int shadow_flush_instances = 0;
     int shadow_count = renderer_3d_build_shadow_flush_commands(
         r, &shadow_flush_instances);
+    r->vis_shadow_commands = shadow_count;
     if (shadow_flush_instances > 0) {
         r3d_gpu_upload_instances(r, &r->gpu_shadow_instance_vbo,
                                  &r->gpu_shadow_instance_capacity,
@@ -3295,25 +3557,23 @@ static void renderer_3d_gpu_run_commands(Renderer3D *r) {
                     offset = c->instance_offset;
                 }
                 r3d_gpu_shadow_draw_model(r, model, vbo, offset,
-                                          c->instance_count);
+                                          c->instance_count, c->offset);
             }
             r3d_gpu_shadow_end(r);
         }
     }
-    bool any_nonopaque = false;
     int first_nonopaque = command_count;
-    int last_opaque = -1;
     for (int i = 0; i < command_count; i++) {
-        const R3DDrawCommand *c = &commands[i];
-        if (command_is_opaque(r, c)) {
-            last_opaque = i;
-        } else {
-            if (!any_nonopaque) first_nonopaque = i;
-            any_nonopaque = true;
+        if (!command_is_opaque(r, &commands[i])) {
+            first_nonopaque = i;
+            break;
         }
     }
-    bool query_safe = !any_nonopaque ||
-        (last_opaque >= 0 && first_nonopaque > last_opaque);
+    /* Query depth is clean immediately after the opaque prefix, before the
+     * first non-opaque draw. Later draws can only add occluders, so chunks
+     * hidden by the prefix remain hidden for the final frame. */
+    int query_after = first_nonopaque - 1;
+    bool query_safe = query_after >= 0;
     bool query_done = false;
     R3DShaderMode saved_mode = r->shader_mode;
     int saved_custom = r->custom_shader_id;
@@ -3335,8 +3595,8 @@ static void renderer_3d_gpu_run_commands(Renderer3D *r) {
         int offset = 0;
         if (command_instance_source(r, c, &vbo, &offset))
             r3d_gpu_draw_model_instanced(r, model, vbo, offset, c->instance_count,
-                gl_tex, c->force_triplanar);
-        if (r->occlusion_frame_active && query_safe && i == last_opaque) {
+                gl_tex, c->force_triplanar, c->offset);
+        if (r->occlusion_frame_active && query_safe && i == query_after) {
             r3d_gpu_issue_occlusion_queries(r);
             query_done = true;
         }

@@ -1,0 +1,663 @@
+; Uniform spatial grid / spatial hash for dynamic 2D items (BEAL).
+;
+; Use this when many moving or small objects need nearby-object queries
+; (bullets, enemies, pickups, particles, broadphase collisions, visibility
+; queries). Item positions own one grid cell and live on intrusive linked
+; lists, so insert/update/remove are O(1) and do not allocate list cells when
+; an item stays in the same cell. Queries visit only cells overlapping the
+; query box expanded by the grid's maximum item radius.
+;
+; For static or very uneven 2D bounds prefer examples/lib/quadtree.beal.
+; For sparse pools/active iteration prefer examples/lib/object-pool.beal.
+;
+; Quick start:
+;   (define grid (spatial-grid-create "enemies" 64.0))
+;   (spatial-grid-insert grid enemy x y radius)
+;   (spatial-grid-update grid enemy new-x new-y radius) ; same cell = cheap
+;   (spatial-grid-each-rect grid cam-x cam-y cam-w cam-h draw-fn)
+;   (spatial-grid-remove grid enemy)
+;
+; Items are circles (point items use radius 0), stored by center + radius.
+; An item may belong to one spatial grid at a time. Reserved fields beginning
+; with "__spatial-" are managed by this library; do not write them from game
+; code. Query results include exact circle/box overlap checks; spatial cells
+; are only the broadphase acceleration structure.
+;
+; API summary:
+;   spatial-grid-create name cell-size
+;   spatial-grid-insert grid item x y [radius]
+;   spatial-grid-update grid item x y [radius]   ; inserts if not active
+;   spatial-grid-remove grid item
+;   spatial-grid-clear grid
+;   spatial-grid-query-rect grid x y w h
+;   spatial-grid-query-circle grid x y radius
+;   spatial-grid-query-point grid x y
+;   spatial-grid-query-neighbors grid item      ; excludes item itself
+;   spatial-grid-each-rect grid x y w h fn
+;   spatial-grid-each-circle grid x y radius fn
+;   spatial-grid-each-point grid x y fn
+;   spatial-grid-each grid fn                   ; active items
+;   spatial-grid-active-items grid
+;   spatial-grid-recompute-max-radius grid      ; after removing large items
+;   spatial-grid-count / cell-size / max-radius / stats
+;   spatial-grid-item-active? / item-x / item-y / item-radius /
+;   item-cell-x / item-cell-y / item-grid-id
+;
+; Query/list callbacks receive the item entity. Removing the current item
+; from inside spatial-grid-each is safe.
+
+; ---------------------------------------------------------------------------
+; Validation / ids
+; ---------------------------------------------------------------------------
+
+(define-persistent spatial-grid-id-counter
+  (entity-create "spatial-grid-id-counter"))
+(define-persistent spatial-grid-id-counter-init
+  (entity-set spatial-grid-id-counter "next" 1))
+
+(define (spatial-grid-next-id)
+  (let ((id (entity-get spatial-grid-id-counter "next")))
+    (entity-set spatial-grid-id-counter "next" (+ id 1))
+    id))
+
+(define (spatial-grid-finite? value)
+  (and (number? value) (= value value)))
+
+(define (spatial-grid-check-grid grid label)
+  (if (or (not grid) (not (number? (entity-get grid "id"))))
+      (error (string-append "Spatial grid: " label
+                            " expects a spatial grid"))
+      #t))
+
+(define (spatial-grid-check-number value label)
+  (if (not (spatial-grid-finite? value))
+      (error (string-append "Spatial grid: " label
+                            " must be a finite number"))
+      #t))
+
+(define (spatial-grid-check-radius radius)
+  (spatial-grid-check-number radius "radius")
+  (if (< radius 0)
+      (error "Spatial grid: radius cannot be negative")
+      #t))
+
+; ---------------------------------------------------------------------------
+; Creation / cell helpers
+; ---------------------------------------------------------------------------
+
+(define (spatial-grid-create name cell-size)
+  (if (not (string? name))
+      (error "Spatial grid: name must be a string")
+      nil)
+  (if (= (string-byte-length name) 0)
+      (error "Spatial grid: name cannot be empty")
+      nil)
+  (if (not (spatial-grid-finite? cell-size))
+      (error "Spatial grid: cell-size must be a finite number")
+      nil)
+  (if (<= cell-size 0)
+      (error "Spatial grid: cell-size must be greater than zero")
+      nil)
+  (let ((grid (entity-create (string-append "spatial-grid:" name))))
+    (entity-set grid "name" name)
+    (entity-set grid "id" (spatial-grid-next-id))
+    (entity-set grid "cell-size" cell-size)
+    (entity-set grid "buckets"
+      (entity-create (string-append "spatial-grid-buckets:" name)))
+    (entity-set grid "active-head" nil)
+    (entity-set grid "count" 0)
+    (entity-set grid "max-radius" 0)
+    (entity-set grid "inserts" 0)
+    (entity-set grid "updates" 0)
+    (entity-set grid "removals" 0)
+    (entity-set grid "queries" 0)
+    (entity-set grid "rejected" 0)
+    grid))
+
+(define (spatial-grid-cell-coord grid value)
+  (floor (/ value (entity-get grid "cell-size"))))
+
+(define (spatial-grid-cell-key cx cy)
+  (string-append (write-to-string cx) "," (write-to-string cy)))
+
+; ---------------------------------------------------------------------------
+; Intrusive cell and active-list links
+; ---------------------------------------------------------------------------
+
+(define (spatial-grid-link-cell grid item cx cy key)
+  (let* ((buckets (entity-get grid "buckets"))
+         (head (entity-get buckets key)))
+    (entity-set item "__spatial-prev" nil)
+    (entity-set item "__spatial-next" head)
+    (if head (entity-set head "__spatial-prev" item) nil)
+    (entity-set buckets key item)
+    (entity-set item "__spatial-cx" cx)
+    (entity-set item "__spatial-cy" cy)
+    (entity-set item "__spatial-cell-key" key)))
+
+(define (spatial-grid-unlink-cell grid item)
+  (let ((prev (entity-get item "__spatial-prev"))
+        (next (entity-get item "__spatial-next"))
+        (key (entity-get item "__spatial-cell-key")))
+    (if prev
+        (entity-set prev "__spatial-next" next)
+        (entity-set (entity-get grid "buckets") key next))
+    (if next (entity-set next "__spatial-prev" prev) nil)
+    (entity-set item "__spatial-prev" nil)
+    (entity-set item "__spatial-next" nil)
+    (entity-set item "__spatial-cell-key" nil)))
+
+(define (spatial-grid-link-active grid item)
+  (let ((head (entity-get grid "active-head")))
+    (entity-set item "__spatial-active-prev" nil)
+    (entity-set item "__spatial-active-next" head)
+    (if head (entity-set head "__spatial-active-prev" item) nil)
+    (entity-set grid "active-head" item)))
+
+(define (spatial-grid-unlink-active grid item)
+  (let ((prev (entity-get item "__spatial-active-prev"))
+        (next (entity-get item "__spatial-active-next")))
+    (if prev
+        (entity-set prev "__spatial-active-next" next)
+        (entity-set grid "active-head" next))
+    (if next (entity-set next "__spatial-active-prev" prev) nil)
+    (entity-set item "__spatial-active-prev" nil)
+    (entity-set item "__spatial-active-next" nil)))
+
+; ---------------------------------------------------------------------------
+; Insert / update / remove
+; ---------------------------------------------------------------------------
+
+(define (spatial-grid-insert grid item x y &optional (radius 0))
+  (spatial-grid-check-grid grid "insert")
+  (spatial-grid-check-number x "x")
+  (spatial-grid-check-number y "y")
+  (spatial-grid-check-radius radius)
+  (if (entity-get item "__spatial-active")
+      (if (= (entity-get item "__spatial-grid-id") (entity-get grid "id"))
+          (spatial-grid-update grid item x y radius)
+          (begin
+            (entity-set grid "rejected"
+              (+ 1 (entity-get grid "rejected")))
+            nil))
+      (let* ((cx (spatial-grid-cell-coord grid x))
+             (cy (spatial-grid-cell-coord grid y))
+             (key (spatial-grid-cell-key cx cy))
+             (max-radius (entity-get grid "max-radius")))
+        (entity-set item "__spatial-grid-id" (entity-get grid "id"))
+        (entity-set item "__spatial-active" #t)
+        (entity-set item "__spatial-x" x)
+        (entity-set item "__spatial-y" y)
+        (entity-set item "__spatial-radius" radius)
+        (spatial-grid-link-cell grid item cx cy key)
+        (spatial-grid-link-active grid item)
+        (entity-set grid "count" (+ 1 (entity-get grid "count")))
+        (entity-set grid "inserts" (+ 1 (entity-get grid "inserts")))
+        (if (> radius max-radius)
+            (entity-set grid "max-radius" radius)
+            nil)
+        item)))
+
+(define (spatial-grid-update grid item x y &optional (radius 0))
+  (spatial-grid-check-grid grid "update")
+  (spatial-grid-check-number x "x")
+  (spatial-grid-check-number y "y")
+  (spatial-grid-check-radius radius)
+  (if (not (entity-get item "__spatial-active"))
+      (spatial-grid-insert grid item x y radius)
+      (if (not (= (entity-get item "__spatial-grid-id")
+                  (entity-get grid "id")))
+          (begin
+            (entity-set grid "rejected"
+              (+ 1 (entity-get grid "rejected")))
+            nil)
+          (let* ((new-cx (spatial-grid-cell-coord grid x))
+                 (new-cy (spatial-grid-cell-coord grid y))
+                 (old-cx (entity-get item "__spatial-cx"))
+                 (old-cy (entity-get item "__spatial-cy"))
+                 (max-radius (entity-get grid "max-radius")))
+            (entity-set item "__spatial-x" x)
+            (entity-set item "__spatial-y" y)
+            (entity-set item "__spatial-radius" radius)
+            (if (or (not (= new-cx old-cx)) (not (= new-cy old-cy)))
+                (begin
+                  (spatial-grid-unlink-cell grid item)
+                  (spatial-grid-link-cell grid item new-cx new-cy
+                    (spatial-grid-cell-key new-cx new-cy)))
+                nil)
+            (if (> radius max-radius)
+                (entity-set grid "max-radius" radius)
+                nil)
+            (entity-set grid "updates" (+ 1 (entity-get grid "updates")))
+            item))))
+
+(define (spatial-grid-remove grid item)
+  (spatial-grid-check-grid grid "remove")
+  (if (or (not (entity-get item "__spatial-active"))
+          (not (= (entity-get item "__spatial-grid-id")
+                  (entity-get grid "id"))))
+      #f
+      (begin
+        (spatial-grid-unlink-cell grid item)
+        (spatial-grid-unlink-active grid item)
+        (entity-set item "__spatial-grid-id" nil)
+        (entity-set item "__spatial-active" #f)
+        (entity-set item "__spatial-x" nil)
+        (entity-set item "__spatial-y" nil)
+        (entity-set item "__spatial-radius" nil)
+        (entity-set item "__spatial-cx" nil)
+        (entity-set item "__spatial-cy" nil)
+        (entity-set grid "count" (- (entity-get grid "count") 1))
+        (entity-set grid "removals" (+ 1 (entity-get grid "removals")))
+        #t)))
+
+(define (spatial-grid-max-radius-loop item maximum)
+  (if (null? item)
+      maximum
+      (let ((radius (entity-get item "__spatial-radius")))
+        (spatial-grid-max-radius-loop
+          (entity-get item "__spatial-active-next")
+          (if (> radius maximum) radius maximum)))))
+
+(define (spatial-grid-recompute-max-radius grid)
+  (spatial-grid-check-grid grid "recompute-max-radius")
+  (let ((maximum (spatial-grid-max-radius-loop
+                   (entity-get grid "active-head") 0)))
+    (entity-set grid "max-radius" maximum)
+    maximum))
+
+(define (spatial-grid-clear-loop item cleared)
+  (if (null? item)
+      cleared
+      (let ((next (entity-get item "__spatial-active-next")))
+        (entity-set item "__spatial-grid-id" nil)
+        (entity-set item "__spatial-active" #f)
+        (entity-set item "__spatial-x" nil)
+        (entity-set item "__spatial-y" nil)
+        (entity-set item "__spatial-radius" nil)
+        (entity-set item "__spatial-cx" nil)
+        (entity-set item "__spatial-cy" nil)
+        (entity-set item "__spatial-prev" nil)
+        (entity-set item "__spatial-next" nil)
+        (entity-set item "__spatial-cell-key" nil)
+        (entity-set item "__spatial-active-prev" nil)
+        (entity-set item "__spatial-active-next" nil)
+        (spatial-grid-clear-loop next (+ cleared 1)))))
+
+(define (spatial-grid-clear grid)
+  (spatial-grid-check-grid grid "clear")
+  (let ((cleared (spatial-grid-clear-loop
+                   (entity-get grid "active-head") 0)))
+    (entity-set grid "active-head" nil)
+    (entity-set grid "count" 0)
+    (entity-set grid "max-radius" 0)
+    (entity-set grid "buckets"
+      (entity-create
+        (string-append "spatial-grid-buckets:"
+                       (entity-get grid "name"))))
+    cleared))
+
+; ---------------------------------------------------------------------------
+; Query matching / cell traversal
+; ---------------------------------------------------------------------------
+
+(define (spatial-grid-item-rect-match? item qx qy qw qh)
+  (let* ((radius (entity-get item "__spatial-radius"))
+         (x (entity-get item "__spatial-x"))
+         (y (entity-get item "__spatial-y")))
+    (and (>= (+ x radius) qx)
+         (<= (- x radius) (+ qx qw))
+         (>= (+ y radius) qy)
+         (<= (- y radius) (+ qy qh)))))
+
+(define (spatial-grid-item-circle-match? item cx cy radius)
+  (let* ((item-radius (entity-get item "__spatial-radius"))
+         (dx (- (entity-get item "__spatial-x") cx))
+         (dy (- (entity-get item "__spatial-y") cy))
+         (sum (+ radius item-radius)))
+    (<= (+ (* dx dx) (* dy dy)) (* sum sum))))
+
+(define (spatial-grid-cell-range grid qx qy qw qh)
+  (let* ((max-radius (entity-get grid "max-radius")))
+    (list
+      (spatial-grid-cell-coord grid (- qx max-radius))
+      (spatial-grid-cell-coord grid (+ qx qw max-radius))
+      (spatial-grid-cell-coord grid (- qy max-radius))
+      (spatial-grid-cell-coord grid (+ qy qh max-radius)))))
+
+(define (spatial-grid-range-cell-count range)
+  (let ((nx (+ 1 (- (nth 1 range) (nth 0 range))))
+        (ny (+ 1 (- (nth 3 range) (nth 2 range)))))
+    (* nx ny)))
+
+(define (spatial-grid-use-active-scan? grid range)
+  (let ((count (entity-get grid "count")))
+    (if (<= count 0)
+        #t
+        (> (spatial-grid-range-cell-count range)
+           (max 64 (* count 2))))))
+
+(define (spatial-grid-active-rect-loop item qx qy qw qh acc)
+  (if (null? item)
+      acc
+      (let ((next (entity-get item "__spatial-active-next")))
+        (if (spatial-grid-item-rect-match? item qx qy qw qh)
+            (spatial-grid-active-rect-loop next qx qy qw qh
+                                            (cons item acc))
+            (spatial-grid-active-rect-loop next qx qy qw qh acc)))))
+
+(define (spatial-grid-active-circle-loop item cx cy radius acc)
+  (if (null? item)
+      acc
+      (let ((next (entity-get item "__spatial-active-next")))
+        (if (spatial-grid-item-circle-match? item cx cy radius)
+            (spatial-grid-active-circle-loop next cx cy radius
+                                              (cons item acc))
+            (spatial-grid-active-circle-loop next cx cy radius acc)))))
+
+(define (spatial-grid-active-each-rect-loop item qx qy qw qh fn count)
+  (if (null? item)
+      count
+      (let ((next (entity-get item "__spatial-active-next")))
+        (if (spatial-grid-item-rect-match? item qx qy qw qh)
+            (begin
+              (fn item)
+              (spatial-grid-active-each-rect-loop
+                next qx qy qw qh fn (+ count 1)))
+            (spatial-grid-active-each-rect-loop next qx qy qw qh fn count)))))
+
+(define (spatial-grid-active-each-circle-loop item cx cy radius fn count)
+  (if (null? item)
+      count
+      (let ((next (entity-get item "__spatial-active-next")))
+        (if (spatial-grid-item-circle-match? item cx cy radius)
+            (begin
+              (fn item)
+              (spatial-grid-active-each-circle-loop
+                next cx cy radius fn (+ count 1)))
+            (spatial-grid-active-each-circle-loop
+              next cx cy radius fn count)))))
+
+; Collect rect matches from one intrusive bucket list.
+(define (spatial-grid-rect-items-loop item qx qy qw qh acc)
+  (if (null? item)
+      acc
+      (let ((next (entity-get item "__spatial-next")))
+        (if (spatial-grid-item-rect-match? item qx qy qw qh)
+            (spatial-grid-rect-items-loop next qx qy qw qh (cons item acc))
+            (spatial-grid-rect-items-loop next qx qy qw qh acc)))))
+
+(define (spatial-grid-rect-cells-loop grid qx qy qw qh
+                                      cx cx-max cy cy-max cy-min acc)
+  (if (> cx cx-max)
+      acc
+      (if (> cy cy-max)
+          (spatial-grid-rect-cells-loop grid qx qy qw qh
+                                        (+ cx 1) cx-max cy-min cy-max cy-min acc)
+          (let* ((key (spatial-grid-cell-key cx cy))
+                 (head (entity-get (entity-get grid "buckets") key))
+                 (next-acc (spatial-grid-rect-items-loop
+                             head qx qy qw qh acc)))
+            (spatial-grid-rect-cells-loop grid qx qy qw qh
+                                          cx cx-max (+ cy 1) cy-max cy-min
+                                          next-acc)))))
+
+(define (spatial-grid-query-rect grid qx qy qw qh)
+  (spatial-grid-check-grid grid "query-rect")
+  (spatial-grid-check-number qx "query x")
+  (spatial-grid-check-number qy "query y")
+  (spatial-grid-check-number qw "query width")
+  (spatial-grid-check-number qh "query height")
+  (if (or (< qw 0) (< qh 0))
+      (error "Spatial grid: query width/height cannot be negative")
+      nil)
+  (entity-set grid "queries" (+ 1 (entity-get grid "queries")))
+  (let* ((range (spatial-grid-cell-range grid qx qy qw qh))
+         (cmin-x (nth 0 range)) (cmax-x (nth 1 range))
+         (cmin-y (nth 2 range)) (cmax-y (nth 3 range)))
+    (if (spatial-grid-use-active-scan? grid range)
+        (reverse
+          (spatial-grid-active-rect-loop
+            (entity-get grid "active-head") qx qy qw qh nil))
+        (reverse
+          (spatial-grid-rect-cells-loop grid qx qy qw qh
+                                        cmin-x cmax-x cmin-y cmax-y cmin-y nil)))))
+
+(define (spatial-grid-circle-items-loop item cx cy radius acc)
+  (if (null? item)
+      acc
+      (let ((next (entity-get item "__spatial-next")))
+        (if (spatial-grid-item-circle-match? item cx cy radius)
+            (spatial-grid-circle-items-loop next cx cy radius (cons item acc))
+            (spatial-grid-circle-items-loop next cx cy radius acc)))))
+
+(define (spatial-grid-circle-cells-loop grid cx cy radius
+                                        qx qy qw qh
+                                        cell-x cell-x-max cell-y cell-y-max
+                                        cell-y-min acc)
+  (if (> cell-x cell-x-max)
+      acc
+      (if (> cell-y cell-y-max)
+          (spatial-grid-circle-cells-loop grid cx cy radius qx qy qw qh
+                                          (+ cell-x 1) cell-x-max
+                                          cell-y-min cell-y-max cell-y-min acc)
+          (let* ((key (spatial-grid-cell-key cell-x cell-y))
+                 (head (entity-get (entity-get grid "buckets") key))
+                 (next-acc (spatial-grid-circle-items-loop
+                             head cx cy radius acc)))
+            (spatial-grid-circle-cells-loop grid cx cy radius qx qy qw qh
+                                            cell-x cell-x-max
+                                            (+ cell-y 1) cell-y-max cell-y-min
+                                            next-acc)))))
+
+(define (spatial-grid-query-circle grid cx cy radius)
+  (spatial-grid-check-grid grid "query-circle")
+  (spatial-grid-check-number cx "circle x")
+  (spatial-grid-check-number cy "circle y")
+  (spatial-grid-check-radius radius)
+  (let* ((qx (- cx radius))
+         (qy (- cy radius))
+         (qw (* radius 2))
+         (qh (* radius 2))
+         (range (spatial-grid-cell-range grid qx qy qw qh))
+         (cmin-x (nth 0 range)) (cmax-x (nth 1 range))
+         (cmin-y (nth 2 range)) (cmax-y (nth 3 range)))
+    (entity-set grid "queries" (+ 1 (entity-get grid "queries")))
+    (if (spatial-grid-use-active-scan? grid range)
+        (reverse
+          (spatial-grid-active-circle-loop
+            (entity-get grid "active-head") cx cy radius nil))
+        (reverse
+          (spatial-grid-circle-cells-loop grid cx cy radius qx qy qw qh
+                                          cmin-x cmax-x cmin-y cmax-y cmin-y
+                                          nil)))))
+
+(define (spatial-grid-query-point grid x y)
+  (spatial-grid-query-circle grid x y 0))
+
+(define (spatial-grid-without-item-loop items item acc)
+  (if (null? items)
+      (reverse acc)
+      (if (eq? (car items) item)
+          (spatial-grid-without-item-loop (cdr items) item acc)
+          (spatial-grid-without-item-loop (cdr items) item
+                                          (cons (car items) acc)))))
+
+(define (spatial-grid-query-neighbors grid item)
+  (spatial-grid-check-grid grid "query-neighbors")
+  (if (not (entity-get item "__spatial-active"))
+      nil
+      (let ((x (entity-get item "__spatial-x"))
+            (y (entity-get item "__spatial-y"))
+            (radius (entity-get item "__spatial-radius")))
+        (spatial-grid-without-item-loop
+          (spatial-grid-query-circle grid x y radius) item nil))))
+
+; Callback variants avoid allocating a result list in hot paths.
+(define (spatial-grid-each-rect-items-loop item qx qy qw qh fn count)
+  (if (null? item)
+      count
+      (let ((next (entity-get item "__spatial-next")))
+        (if (spatial-grid-item-rect-match? item qx qy qw qh)
+            (begin
+              (fn item)
+              (spatial-grid-each-rect-items-loop next qx qy qw qh fn (+ count 1)))
+            (spatial-grid-each-rect-items-loop next qx qy qw qh fn count)))))
+
+(define (spatial-grid-each-rect-cells-loop grid qx qy qw qh
+                                           cx cx-max cy cy-max cy-min
+                                           fn count)
+  (if (> cx cx-max)
+      count
+      (if (> cy cy-max)
+          (spatial-grid-each-rect-cells-loop grid qx qy qw qh
+                                             (+ cx 1) cx-max
+                                             cy-min cy-max cy-min fn count)
+          (let* ((key (spatial-grid-cell-key cx cy))
+                 (head (entity-get (entity-get grid "buckets") key))
+                 (next-count (spatial-grid-each-rect-items-loop
+                               head qx qy qw qh fn count)))
+            (spatial-grid-each-rect-cells-loop grid qx qy qw qh
+                                               cx cx-max (+ cy 1) cy-max cy-min
+                                               fn next-count)))))
+
+(define (spatial-grid-each-rect grid qx qy qw qh fn)
+  (spatial-grid-check-grid grid "each-rect")
+  (if (not (callable? fn))
+      (error "Spatial grid: each-rect callback must be callable")
+      nil)
+  (spatial-grid-check-number qx "query x")
+  (spatial-grid-check-number qy "query y")
+  (spatial-grid-check-number qw "query width")
+  (spatial-grid-check-number qh "query height")
+  (if (or (< qw 0) (< qh 0))
+      (error "Spatial grid: query width/height cannot be negative")
+      nil)
+  (entity-set grid "queries" (+ 1 (entity-get grid "queries")))
+  (let* ((range (spatial-grid-cell-range grid qx qy qw qh))
+         (cmin-x (nth 0 range)) (cmax-x (nth 1 range))
+         (cmin-y (nth 2 range)) (cmax-y (nth 3 range)))
+    (if (spatial-grid-use-active-scan? grid range)
+        (spatial-grid-active-each-rect-loop
+          (entity-get grid "active-head") qx qy qw qh fn 0)
+        (spatial-grid-each-rect-cells-loop grid qx qy qw qh
+                                           cmin-x cmax-x cmin-y cmax-y cmin-y
+                                           fn 0))))
+
+(define (spatial-grid-each-circle-items-loop item cx cy radius fn count)
+  (if (null? item)
+      count
+      (let ((next (entity-get item "__spatial-next")))
+        (if (spatial-grid-item-circle-match? item cx cy radius)
+            (begin
+              (fn item)
+              (spatial-grid-each-circle-items-loop next cx cy radius fn
+                                                   (+ count 1)))
+            (spatial-grid-each-circle-items-loop next cx cy radius fn count)))))
+
+(define (spatial-grid-each-circle-cells-loop grid cx cy radius
+                                             qx qy qw qh
+                                             cell-x cell-x-max
+                                             cell-y cell-y-max cell-y-min
+                                             fn count)
+  (if (> cell-x cell-x-max)
+      count
+      (if (> cell-y cell-y-max)
+          (spatial-grid-each-circle-cells-loop grid cx cy radius qx qy qw qh
+                                               (+ cell-x 1) cell-x-max
+                                               cell-y-min cell-y-max cell-y-min
+                                               fn count)
+          (let* ((key (spatial-grid-cell-key cell-x cell-y))
+                 (head (entity-get (entity-get grid "buckets") key))
+                 (next-count (spatial-grid-each-circle-items-loop
+                               head cx cy radius fn count)))
+            (spatial-grid-each-circle-cells-loop grid cx cy radius qx qy qw qh
+                                                 cell-x cell-x-max
+                                                 (+ cell-y 1) cell-y-max cell-y-min
+                                                 fn next-count)))))
+
+(define (spatial-grid-each-circle grid cx cy radius fn)
+  (spatial-grid-check-grid grid "each-circle")
+  (if (not (callable? fn))
+      (error "Spatial grid: each-circle callback must be callable")
+      nil)
+  (spatial-grid-check-number cx "circle x")
+  (spatial-grid-check-number cy "circle y")
+  (spatial-grid-check-radius radius)
+  (let* ((qx (- cx radius))
+         (qy (- cy radius))
+         (qw (* radius 2))
+         (qh (* radius 2))
+         (range (spatial-grid-cell-range grid qx qy qw qh))
+         (cmin-x (nth 0 range)) (cmax-x (nth 1 range))
+         (cmin-y (nth 2 range)) (cmax-y (nth 3 range)))
+    (entity-set grid "queries" (+ 1 (entity-get grid "queries")))
+    (if (spatial-grid-use-active-scan? grid range)
+        (spatial-grid-active-each-circle-loop
+          (entity-get grid "active-head") cx cy radius fn 0)
+        (spatial-grid-each-circle-cells-loop grid cx cy radius qx qy qw qh
+                                             cmin-x cmax-x cmin-y cmax-y cmin-y
+                                             fn 0))))
+
+(define (spatial-grid-each-point grid x y fn)
+  (spatial-grid-each-circle grid x y 0 fn))
+
+; ---------------------------------------------------------------------------
+; Active iteration / inspection
+; ---------------------------------------------------------------------------
+
+; Removing the current item inside fn is safe because active-next is captured
+; before fn runs.
+(define (spatial-grid-each-loop item fn count)
+  (if (null? item)
+      count
+      (let ((next (entity-get item "__spatial-active-next")))
+        (fn item)
+        (spatial-grid-each-loop next fn (+ count 1)))))
+
+(define (spatial-grid-each grid fn)
+  (spatial-grid-check-grid grid "each")
+  (if (not (callable? fn))
+      (error "Spatial grid: each callback must be callable")
+      nil)
+  (if (<= (entity-get grid "count") 0)
+      0
+      (spatial-grid-each-loop (entity-get grid "active-head") fn 0)))
+
+(define (spatial-grid-active-items-loop item acc)
+  (if (null? item)
+      acc
+      (spatial-grid-active-items-loop (entity-get item "__spatial-active-next")
+                                      (cons item acc))))
+
+(define (spatial-grid-active-items grid)
+  (spatial-grid-check-grid grid "active-items")
+  (reverse (spatial-grid-active-items-loop
+             (entity-get grid "active-head") nil)))
+
+(define (spatial-grid-name grid) (entity-get grid "name"))
+(define (spatial-grid-cell-size grid) (entity-get grid "cell-size"))
+(define (spatial-grid-count grid) (entity-get grid "count"))
+(define (spatial-grid-max-radius grid) (entity-get grid "max-radius"))
+(define (spatial-grid-query-count grid) (entity-get grid "queries"))
+(define (spatial-grid-item-active? item)
+  (if (entity-get item "__spatial-active") #t #f))
+(define (spatial-grid-item-grid-id item)
+  (entity-get item "__spatial-grid-id"))
+(define (spatial-grid-item-x item) (entity-get item "__spatial-x"))
+(define (spatial-grid-item-y item) (entity-get item "__spatial-y"))
+(define (spatial-grid-item-radius item) (entity-get item "__spatial-radius"))
+(define (spatial-grid-item-cell-x item) (entity-get item "__spatial-cx"))
+(define (spatial-grid-item-cell-y item) (entity-get item "__spatial-cy"))
+
+(define (spatial-grid-stats grid)
+  (list
+    (list "name" (entity-get grid "name"))
+    (list "cell-size" (entity-get grid "cell-size"))
+    (list "count" (entity-get grid "count"))
+    (list "max-radius" (entity-get grid "max-radius"))
+    (list "inserts" (entity-get grid "inserts"))
+    (list "updates" (entity-get grid "updates"))
+    (list "removals" (entity-get grid "removals"))
+    (list "queries" (entity-get grid "queries"))
+    (list "rejected" (entity-get grid "rejected"))))

@@ -1,0 +1,180 @@
+; Headless tests for the reusable BEAL 3D uniform spatial grid library.
+; Run via test/test_headless.sh or:
+;   ./build/game --headless --ticks 1 test/beal_spatial_grid3d.beal
+
+(load-file "beal/core.beal")
+(load-file "beal/prelude.beal")
+(load-file "examples/lib/spatial-grid3d.beal")
+
+(define (sg3-test-contains? item items)
+  (cond
+    ((null? items) #f)
+    ((eq? item (car items)) #t)
+    (else (sg3-test-contains? item (cdr items)))))
+
+(define (sg3-test-all-contained? items expected)
+  (cond
+    ((null? expected) #t)
+    ((not (sg3-test-contains? (car expected) items)) #f)
+    (else (sg3-test-all-contained? items (cdr expected)))))
+
+(define sg3-test-state (entity-create "sg3-test-state"))
+
+(define (sg3-test-count-callback item)
+  (entity-set sg3-test-state "count"
+    (+ 1 (entity-get sg3-test-state "count"))))
+
+(define (update dt)
+  (let ((grid (spatial-grid3d-create "test-grid" 10))
+        (grid2 (spatial-grid3d-create "other-grid" 16)))
+    (assert-equal (spatial-grid3d-name grid) "test-grid")
+    (assert-equal (spatial-grid3d-cell-size grid) 10)
+    (assert-equal (spatial-grid3d-count grid) 0)
+    (assert (null? (spatial-grid3d-active-items grid)))
+
+    (let ((a (entity-create "a"))
+          (b (entity-create "b"))
+          (c (entity-create "c"))
+          (d (entity-create "d"))
+          (e (entity-create "e")))
+      (assert (eq? (spatial-grid3d-insert grid a 1 1 1) a))
+      (assert (eq? (spatial-grid3d-insert grid b 9 9 9 2) b))
+      (assert (eq? (spatial-grid3d-insert grid c 21 21 21 1) c))
+      (assert (eq? (spatial-grid3d-insert grid d -3 -2 -1) d))
+      (assert (eq? (spatial-grid3d-insert grid e 5 5 5 6) e))
+      (assert-equal (spatial-grid3d-count grid) 5)
+      (assert-equal (spatial-grid3d-max-radius grid) 6)
+      (assert-equal (spatial-grid3d-item-cell-x a) 0)
+      (assert-equal (spatial-grid3d-item-cell-z c) 2)
+      (assert-equal (spatial-grid3d-item-cell-x d) -1)
+      (assert-equal (spatial-grid3d-item-cell-y d) -1)
+      (assert-equal (spatial-grid3d-item-cell-z d) -1)
+      (assert-equal (spatial-grid3d-item-active? a) #t)
+      (assert-equal (spatial-grid3d-item-x e) 5)
+      (assert-equal (spatial-grid3d-item-radius e) 6)
+
+      ; Same-grid reinsert updates; another grid rejects ownership.
+      (assert (eq? (spatial-grid3d-insert grid a 2 2 2) a))
+      (assert-equal (spatial-grid3d-count grid) 5)
+      (assert-equal (spatial-grid3d-item-x a) 2)
+      (assert (null? (spatial-grid3d-insert grid2 a 2 2 2)))
+      (assert-equal (length (spatial-grid3d-query-aabb grid2 0 0 0 20 20 20)) 0)
+
+      ; Huge queries fall back to active-list scanning instead of looping
+      ; over millions of cells.
+      (assert-equal
+        (length (spatial-grid3d-query-aabb grid -1000 -1000 -1000 1000 1000 1000)) 5)
+      (assert-equal (length (spatial-grid3d-query-sphere grid 0 0 0 1000)) 5)
+      (entity-set sg3-test-state "count" 0)
+      (spatial-grid3d-each-aabb
+        grid -1000 -1000 -1000 1000 1000 1000 sg3-test-count-callback)
+      (assert-equal (entity-get sg3-test-state "count") 5)
+
+      ; AABB queries.
+      (let ((hits (spatial-grid3d-query-aabb grid 0 0 0 10 10 10)))
+        (assert-equal (length hits) 3)
+        (assert (sg3-test-all-contained? hits (list a b e))))
+      (let ((hits (spatial-grid3d-query-aabb grid 0 0 0 5 5 5)))
+        (assert-equal (length hits) 2)
+        (assert (sg3-test-all-contained? hits (list a e))))
+      (let ((hits (spatial-grid3d-query-aabb grid 20 20 20 22 22 22)))
+        (assert-equal (length hits) 1)
+        (assert (eq? (car hits) c)))
+      (let ((hits (spatial-grid3d-query-aabb grid -4 -3 -2 -2 -1 0)))
+        (assert-equal (length hits) 1)
+        (assert (eq? (car hits) d)))
+      ; Point / sphere / segment / ray queries.
+      (let ((hits (spatial-grid3d-query-point grid 5 5 5)))
+        (assert-equal (length hits) 1)
+        (assert (eq? (car hits) e)))
+      (let ((hits (spatial-grid3d-query-sphere grid 9 9 9 1)))
+        (assert-equal (length hits) 2)
+        (assert (sg3-test-all-contained? hits (list b e))))
+      (let ((hits (spatial-grid3d-query-segment grid 0 9 9 20 9 9)))
+        (assert-equal (length hits) 2)
+        (assert (sg3-test-all-contained? hits (list b e))))
+      (let ((hits (spatial-grid3d-query-ray grid 0 9 9 1 0 0 20)))
+        (assert-equal (length hits) 2)
+        (assert (sg3-test-all-contained? hits (list b e))))
+
+      ; Callback queries.
+      (entity-set sg3-test-state "count" 0)
+      (spatial-grid3d-each-aabb grid 0 0 0 10 10 10 sg3-test-count-callback)
+      (assert-equal (entity-get sg3-test-state "count") 3)
+      (entity-set sg3-test-state "count" 0)
+      (spatial-grid3d-each-sphere grid 5 5 5 0 sg3-test-count-callback)
+      (assert-equal (entity-get sg3-test-state "count") 1)
+      (entity-set sg3-test-state "count" 0)
+      (spatial-grid3d-each-point grid 5 5 5 sg3-test-count-callback)
+      (assert-equal (entity-get sg3-test-state "count") 1)
+      (entity-set sg3-test-state "count" 0)
+      (spatial-grid3d-each-segment grid 0 9 9 20 9 9 sg3-test-count-callback)
+      (assert-equal (entity-get sg3-test-state "count") 2)
+      (entity-set sg3-test-state "count" 0)
+      (spatial-grid3d-each-ray grid 0 9 9 1 0 0 20 sg3-test-count-callback)
+      (assert-equal (entity-get sg3-test-state "count") 2)
+
+      ; Neighbor query excludes itself.
+      (let ((near (spatial-grid3d-query-neighbors grid b)))
+        (assert (not (sg3-test-contains? b near)))
+        (assert (sg3-test-contains? e near)))
+
+      ; Cell movement updates bucket membership.
+      (assert (eq? (spatial-grid3d-update grid b 25 25 25 1) b))
+      (assert-equal (spatial-grid3d-item-cell-x b) 2)
+      (assert-equal (length (spatial-grid3d-query-aabb grid 0 0 0 10 10 10)) 2)
+      (let ((hits (spatial-grid3d-query-aabb grid 24 24 24 26 26 26)))
+        (assert-equal (length hits) 1)
+        (assert (eq? (car hits) b)))
+      (assert (eq? (spatial-grid3d-update grid b 26 26 26 1) b))
+      (assert-equal (spatial-grid3d-item-x b) 26)
+      (assert-equal (length (spatial-grid3d-query-aabb grid 26 26 26 26 26 26)) 1)
+
+      ; Active iteration and removal.
+      (entity-set sg3-test-state "count" 0)
+      (assert-equal (spatial-grid3d-each grid sg3-test-count-callback) 5)
+      (assert-equal (entity-get sg3-test-state "count") 5)
+      (assert-equal (length (spatial-grid3d-active-items grid)) 5)
+      (assert-equal (spatial-grid3d-remove grid c) #t)
+      (assert-equal (spatial-grid3d-count grid) 4)
+      (assert-equal (spatial-grid3d-item-active? c) #f)
+      (assert-equal (length (spatial-grid3d-query-aabb grid 20 20 20 22 22 22)) 0)
+
+      ; Removing frees item fields and allows moving to another grid.
+      (assert-equal (spatial-grid3d-remove grid a) #t)
+      (assert-equal (spatial-grid3d-remove grid a) #f)
+      (assert-equal (spatial-grid3d-item-active? a) #f)
+      (assert-equal (spatial-grid3d-item-grid-id a) nil)
+      (assert (eq? (spatial-grid3d-insert grid2 a 3 3 3) a))
+      (assert-equal (spatial-grid3d-remove grid2 a) #t)
+
+      ; Max radius recompute after removing the large item.
+      (assert-equal (spatial-grid3d-remove grid e) #t)
+      (assert-equal (spatial-grid3d-recompute-max-radius grid) 1)
+      (let ((hits (spatial-grid3d-query-aabb grid 0 0 0 10 10 10)))
+        (assert-equal (length hits) 0))
+      (let ((hits (spatial-grid3d-query-aabb grid -4 -3 -2 -2 -1 0)))
+        (assert-equal (length hits) 1)
+        (assert (eq? (car hits) d)))
+
+      ; Clear resets every active item.
+      (assert-equal (spatial-grid3d-clear grid) 2)
+      (assert-equal (spatial-grid3d-count grid) 0)
+      (assert (null? (spatial-grid3d-active-items grid)))
+      (assert-equal (spatial-grid3d-item-active? b) #f)
+      (assert (eq? (spatial-grid3d-insert grid b 5 5 5 1) b))
+      (assert-equal (spatial-grid3d-count grid) 1))
+
+    (assert-equal (spatial-grid3d-count grid2) 0)
+    (let ((stats (spatial-grid3d-stats grid)))
+      (assert-equal (nth 1 (assoc "cell-size" stats)) 10)
+      (assert (> (nth 1 (assoc "queries" stats)) 0)))
+
+    (guard (lambda (result) (assert-equal (nth 0 result) #f))
+      (spatial-grid3d-create "bad-size" 0))
+    (guard (lambda (result) (assert-equal (nth 0 result) #f))
+      (spatial-grid3d-create "bad-size" -4)))
+
+  (print "3D spatial grid tests passed"))
+
+(define (render) nil)

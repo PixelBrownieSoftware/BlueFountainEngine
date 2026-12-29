@@ -159,6 +159,14 @@ cat >"$dir/gc.beal" <<'BEAL'
 (gc-collect)
 (check (= (counter) 42) 31)
 (check (arg-root (list 1 2 3)) 40)
+(define (gc-fill-long n acc)
+  (if (= n 0)
+      acc
+      (gc-fill-long (- n 1) (cons (list n n) acc))))
+(define gc-long-items (gc-fill-long 300000 nil))
+(gc-collect)
+(check (= (length gc-long-items) 300000) 80)
+(check (= (car (car gc-long-items)) 1) 81)
 (if (= failures 0) (print "WIN64-GC-OK") (exit 1))
 BEAL
 "$bluestone" --elf --target x86_64-windows-win64 "$dir/gc.beal" "$dir/gc.exe" >"$dir/gc.compile.out"

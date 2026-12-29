@@ -851,6 +851,15 @@ static bool sdl_pop_font(Renderer2D *r) {
 
 static void sdl_shutdown(Renderer2D *r) {
     if (!r) return;
+    /* Always surrender pointer capture before tearing down the window so
+     * closing a game (or ESC/Quit while an FPS has the mouse locked) never
+     * leaves the OS pointer grabbed/invisible. */
+    if (r->window) {
+        SDL_SetWindowRelativeMouseMode(r->window, false);
+        SDL_SetWindowMouseGrab(r->window, false);
+        SDL_SetWindowMouseRect(r->window, NULL);
+        SDL_ShowCursor();
+    }
     clear_image_pixel_cache();
 #ifdef BFE_HAVE_TTF
     sdl_clear_text_cache(r);
@@ -2984,35 +2993,25 @@ bool renderer_2d_set_cursor(Renderer2D *r, Renderer2DCursor cursor) {
 #endif
 }
 
+#ifdef BFE_HAVE_SDL3
 static bool sdl_set_mouse_capture(Renderer2D *r, bool capture) {
     if (!r || !r->available || !r->window) return false;
     if (capture) {
-        int ww = 0, hh = 0, wx = 0, wy = 0;
-        SDL_GetWindowSize(r->window, &ww, &hh);
-        if (ww < 1) ww = 1;
-        if (hh < 1) hh = 1;
-        SDL_Rect lock_rect;
-        lock_rect.x = ww / 2;
-        lock_rect.y = hh / 2;
-        lock_rect.w = 1;
-        lock_rect.h = 1;
+        /* Relative mouse mode already hides/recenters the cursor and reports
+         * raw relative motion deltas. Do not confine the pointer to a 1x1
+         * mouse rect or warp it manually: doing so clamps motion on several
+         * backends (notably X11/Wayland) and makes FPS look nearly
+         * unresponsive. */
         if (!SDL_SetWindowRelativeMouseMode(r->window, true)) return false;
         SDL_SetWindowMouseGrab(r->window, true);
-        /* Confine and park the OS cursor at the window centre; relative mode
-         * still feeds raw motion deltas while the pointer stays centred. */
-        SDL_SetWindowMouseRect(r->window, &lock_rect);
-        SDL_GetWindowPosition(r->window, &wx, &wy);
-        SDL_WarpMouseGlobal((float)wx + (float)ww * 0.5f,
-                            (float)wy + (float)hh * 0.5f);
-        SDL_WarpMouseInWindow(r->window, (float)ww * 0.5f,
-                              (float)hh * 0.5f);
     } else {
-        SDL_SetWindowMouseRect(r->window, NULL);
         SDL_SetWindowMouseGrab(r->window, false);
         if (!SDL_SetWindowRelativeMouseMode(r->window, false)) return false;
+        SDL_ShowCursor();
     }
     return true;
 }
+#endif
 
 bool renderer_2d_set_mouse_capture(Renderer2D *r, bool capture) {
 #ifndef BFE_HAVE_SDL3

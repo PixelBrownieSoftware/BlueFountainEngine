@@ -220,6 +220,11 @@ BFE_ANDROID_SERIAL=<adb-serial> sh test/android_touch_screen_test.sh \
   Android-allowed `*at` syscalls (`faccessat`, `fchmodat`, `unlinkat`,
   `mkdirat`, plus `openat`, `fstat`, `read`, `write`, `close`, `getdents64`)
   instead of legacy Linux syscalls blocked by Android's seccomp filter.
+- The AArch64 compiler registers quoted-symbol constants at runtime startup so
+  parser-created symbols compare `eq?` with quoted symbols, treats `car`/`cdr`
+  of `nil` as `nil`, and maps token `nil` in `read-data-file` to the nil value
+  instead of a symbol, matching x86_64/runtime semantics needed to load real
+  BEAL worlds on arm64-v8a devices.
 
 ## Current limitations
 

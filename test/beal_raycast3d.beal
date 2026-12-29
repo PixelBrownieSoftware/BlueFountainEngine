@@ -1,0 +1,117 @@
+; Headless tests for the reusable BEAL 3D raycast library.
+; Run via test/test_headless.sh or:
+;   ./build/game --headless --ticks 1 test/beal_raycast3d.beal
+
+(load-file "beal/core.beal")
+(load-file "beal/prelude.beal")
+(load-file "examples/lib/math3d.beal")
+(load-file "examples/lib/collision3d.beal")
+(load-file "examples/lib/spatial-grid3d.beal")
+(load-file "examples/lib/octree3d.beal")
+(load-file "examples/lib/camera3d.beal")
+(load-file "examples/lib/raycast3d.beal")
+
+(define (ray3-test-close? a b)
+  (< (abs (- a b)) 0.0001))
+
+(define (update dt)
+  (let* ((box1 (collision3d-aabb -1 -1 -1 1 1 1))
+         (box2 (collision3d-aabb 4 -1 -1 6 1 1))
+         (boxes (list box1 box2)))
+    ; --- raw AABB list --------------------------------------------------
+    (let ((hit (raycast3d-cast-aabbs (list 0 0 -5) (list 0 0 1) 20 boxes)))
+      (assert (not (null? hit)))
+      (assert (ray3-test-close? (raycast3d-hit-t hit) 4))
+      (assert (equal? (raycast3d-hit-item hit) box1))
+      (assert (equal? (raycast3d-hit-point hit) (list 0 0 -1)))
+      (assert (equal? (raycast3d-hit-normal hit) (list 0 0 -1))))
+    (let ((hit (raycast3d-cast-aabbs (list 5 0 -5) (list 0 0 1) 20 boxes)))
+      (assert (not (null? hit)))
+      (assert (ray3-test-close? (raycast3d-hit-t hit) 4))
+      (assert (equal? (raycast3d-hit-item hit) box2)))
+    (assert (null? (raycast3d-cast-aabbs (list 0 0 -5) (list 0 0 1) 3 boxes)))
+    (assert (null? (raycast3d-cast-aabbs (list 0 0 -5) (list 0 0 1) 20 nil)))
+
+    ; --- entities -------------------------------------------------------
+    (let ((box-ent (entity-create "box-ent"))
+          (sphere-ent (entity-create "sphere-ent")))
+      (entity-set box-ent "collision-size" (list 2 2 2))
+      (entity-set sphere-ent "x" 5)
+      (entity-set sphere-ent "y" 0)
+      (entity-set sphere-ent "z" 0)
+      (entity-set sphere-ent "radius" 1)
+      (let ((hit (raycast3d-cast-entities
+                   (list 0 0 -5) (list 0 0 1) 20
+                   (list sphere-ent box-ent))))
+        (assert (not (null? hit)))
+        (assert (eq? (raycast3d-hit-item hit) box-ent))
+        (assert (ray3-test-close? (raycast3d-hit-t hit) 4)))
+      (let ((hit (raycast3d-cast-entities
+                   (list 5 0 -5) (list 0 0 1) 20
+                   (list sphere-ent box-ent))))
+        (assert (not (null? hit)))
+        (assert (eq? (raycast3d-hit-item hit) sphere-ent))
+        (assert (ray3-test-close? (raycast3d-hit-t hit) 4)))
+
+      ; --- octree world ------------------------------------------------
+      (let ((tree (octree3d-create "ray-tree" -10 -10 -10 10 10 10 2 4))
+            (box2-ent (entity-create "box2-ent")))
+        (octree3d-insert tree box-ent -1 -1 -1 1 1 1)
+        (octree3d-insert tree box2-ent 4 -1 -1 6 1 1)
+        (let ((hit (raycast3d-cast-octree
+                     tree (list 0 0 -5) (list 0 0 1) 20)))
+          (assert (not (null? hit)))
+          (assert (eq? (raycast3d-hit-item hit) box-ent))
+          (assert (ray3-test-close? (raycast3d-hit-t hit) 4)))
+        (let ((hit (raycast3d-cast-octree
+                     tree (list 5 0 -5) (list 0 0 1) 20)))
+          (assert (not (null? hit)))
+          (assert (eq? (raycast3d-hit-item hit) box2-ent)))
+        (let ((hit (raycast3d-cast-world
+                     (list 5 0 -5) (list 0 0 1) 20 tree)))
+          (assert (not (null? hit)))
+          (assert (eq? (raycast3d-hit-item hit) box2-ent))))
+
+      ; --- spatial-grid3d world ---------------------------------------
+      (let ((grid (spatial-grid3d-create "ray-grid" 4))
+            (grid-box (entity-create "grid-box"))
+            (grid-sphere (entity-create "grid-sphere")))
+        (entity-set grid-box "collision-size" (list 2 2 2))
+        (entity-set grid-box "x" 0)
+        (entity-set grid-box "y" 0)
+        (entity-set grid-box "z" 0)
+        (entity-set grid-sphere "x" 5)
+        (entity-set grid-sphere "y" 0)
+        (entity-set grid-sphere "z" 0)
+        (entity-set grid-sphere "radius" 1)
+        (spatial-grid3d-insert grid grid-box 0 0 0 2)
+        (spatial-grid3d-insert grid grid-sphere 5 0 0 1)
+        (let ((hit (raycast3d-cast-grid
+                     grid (list 0 0 -5) (list 0 0 1) 20)))
+          (assert (not (null? hit)))
+          (assert (eq? (raycast3d-hit-item hit) grid-box))
+          (assert (ray3-test-close? (raycast3d-hit-t hit) 4)))
+        (let ((hit (raycast3d-cast-world
+                     (list 5 0 -5) (list 0 0 1) 20 grid)))
+          (assert (not (null? hit)))
+          (assert (eq? (raycast3d-hit-item hit) grid-sphere))))
+      )
+
+    ; --- line of sight --------------------------------------------------
+    (assert (raycast3d-line-of-sight? (list 0 0 -5) (list 0 0 -3) boxes))
+    (assert (not (raycast3d-line-of-sight?
+                   (list 0 0 -5) (list 0 0 5) boxes)))
+    (assert (raycast3d-line-of-sight? (list 9 0 -5) (list 9 0 5) boxes))
+    (assert (raycast3d-line-of-sight? (list 0 0 0) (list 0 0 0) boxes))
+
+    ; --- camera ray helper ---------------------------------------------
+    (let* ((cam (camera3d-create 0 0 5 0 0 0))
+           (hit (raycast3d-cast-camera
+                  cam 50 50 0 0 100 100 90 20 boxes)))
+      (assert (not (null? hit)))
+      (assert (equal? (raycast3d-hit-item hit) box1))
+      (assert (ray3-test-close? (raycast3d-hit-t hit) 4))))
+
+  (print "3D raycast tests passed"))
+
+(define (render) nil)

@@ -52,6 +52,12 @@
               (speech-lines-accumulate (cdr raw) max-width scale
                                        (append (reverse wrapped) acc)))))))
 
+(define (speech-lines-char-total lines total)
+  (if (null? lines)
+      total
+      (speech-lines-char-total (cdr lines)
+        (+ total (string-char-length (car lines))))))
+
 (define (speech-layout-uncached text max-width scale)
   (let* ((inner (max 24 (- max-width (* 2 sb-pad-x))))
          (raw (split-lines-helper text (list) ""))
@@ -66,8 +72,9 @@
       (let* ((text-w (max-w lines 0))
              (w (max sb-min-width (+ text-w (* 2 sb-pad-x))))
              (w (min max-width w))
-             (h (+ (* (length lines) line-h) (* 2 sb-pad-y))))
-        (list w h lines line-h)))))
+             (h (+ (* (length lines) line-h) (* 2 sb-pad-y)))
+             (char-total (speech-lines-char-total lines 0)))
+        (list w h lines line-h char-total)))))
 
 (define-persistent speech-bubble-layout-cache
   (entity-create "speech-bubble-layout-cache"))
@@ -83,7 +90,7 @@
 (define (speech-layout text max-width scale)
   (let ((entries (entity-get speech-bubble-layout-cache text)))
     (let ((hit (speech-layout-find entries max-width scale)))
-      (if hit
+      (if (and hit (>= (length hit) 5))
           hit
           (let ((layout (speech-layout-uncached text max-width scale)))
             (entity-set speech-bubble-layout-cache text
@@ -107,59 +114,52 @@
                         (max 0 (- sb-chamfer sb-border))
                         sb-fill-r sb-fill-g sb-fill-b 255))
 
-; Scanline triangle for the tail. base-x/base-y is the centre of the base
-; (on the bubble edge); tip-x/tip-y is the pointed tip.
+; Triangle for the tail. base-x/base-y is the centre of the base (on the
+; bubble edge); tip-x/tip-y is the pointed tip. Two filled triangles (dark
+; outline + light inset) replace the old scanline rect stack.
 (define (speech-triangle-vertical base-x base-y tip-x tip-y half)
-  (let* ((lo (min base-y tip-y))
-         (hi (max base-y tip-y))
-         (span (- hi lo))
-         (dy (- base-y tip-y)))
-    (if (or (<= span 0) (= dy 0))
+  (let ((dy (- base-y tip-y)))
+    (if (= dy 0)
         nil
-        (letrec
-          ((row (lambda (y)
-                  (if (>= y hi)
-                      nil
-                      (let* ((u (clamp (/ (- y tip-y) dy) 0 1))
-                             (outer (+ 0.6 (* (+ half sb-border) u)))
-                             (inner (max 0 (- (* half u) sb-border)))
-                             (cx (+ tip-x (* (- base-x tip-x) u))))
-                        (renderer-draw-rect
-                          (- cx outer) y (+ outer outer) 2
-                          sb-border-r sb-border-g sb-border-b 255 1)
-                        (if (> inner 0.4)
-                            (renderer-draw-rect
-                              (- cx inner) y (+ inner inner) 2
-                              sb-fill-r sb-fill-g sb-fill-b 255 1)
-                            nil)
-                        (row (+ y 2)))))))
-          (row lo)))))
+        (let* ((outer (+ half sb-border))
+               (inner (max 0 (- half sb-border)))
+               (u (if (> half 0) (clamp (/ sb-border half) 0 1) 0))
+               (itip-x (+ tip-x (* (- base-x tip-x) u)))
+               (itip-y (+ tip-y (* dy u))))
+          (renderer-draw-triangle
+            tip-x tip-y
+            (- base-x outer) base-y
+            (+ base-x outer) base-y
+            sb-border-r sb-border-g sb-border-b 255)
+          (if (> inner 0.4)
+              (renderer-draw-triangle
+                itip-x itip-y
+                (- base-x inner) base-y
+                (+ base-x inner) base-y
+                sb-fill-r sb-fill-g sb-fill-b 255)
+              nil)))))
 
 (define (speech-triangle-horizontal base-x base-y tip-x tip-y half)
-  (let* ((lo (min base-x tip-x))
-         (hi (max base-x tip-x))
-         (span (- hi lo))
-         (dx (- base-x tip-x)))
-    (if (or (<= span 0) (= dx 0))
+  (let ((dx (- base-x tip-x)))
+    (if (= dx 0)
         nil
-        (letrec
-          ((col (lambda (x)
-                  (if (>= x hi)
-                      nil
-                      (let* ((u (clamp (/ (- x tip-x) dx) 0 1))
-                             (outer (+ 0.6 (* (+ half sb-border) u)))
-                             (inner (max 0 (- (* half u) sb-border)))
-                             (cy (+ tip-y (* (- base-y tip-y) u))))
-                        (renderer-draw-rect
-                          x (- cy outer) 2 (+ outer outer)
-                          sb-border-r sb-border-g sb-border-b 255 1)
-                        (if (> inner 0.4)
-                            (renderer-draw-rect
-                              x (- cy inner) 2 (+ inner inner)
-                              sb-fill-r sb-fill-g sb-fill-b 255 1)
-                            nil)
-                        (col (+ x 2)))))))
-          (col lo)))))
+        (let* ((outer (+ half sb-border))
+               (inner (max 0 (- half sb-border)))
+               (u (if (> half 0) (clamp (/ sb-border half) 0 1) 0))
+               (itip-x (+ tip-x (* dx u)))
+               (itip-y (+ tip-y (* (- base-y tip-y) u))))
+          (renderer-draw-triangle
+            tip-x tip-y
+            base-x (- base-y outer)
+            base-x (+ base-y outer)
+            sb-border-r sb-border-g sb-border-b 255)
+          (if (> inner 0.4)
+              (renderer-draw-triangle
+                itip-x itip-y
+                base-x (- base-y inner)
+                base-x (+ base-y inner)
+                sb-fill-r sb-fill-g sb-fill-b 255)
+              nil)))))
 
 (define (speech-draw-tail side tip-x tip-y base-x base-y ratio skew)
   (cond
@@ -217,18 +217,11 @@
          (base-y (nth 3 box)))
     (speech-draw-tail side ax ay base-x base-y ratio skew)
     (speech-draw-panel bx by w h)
-    (let* ((total (length lines))
-           (full-chars 0))
-      (letrec
-        ((count-chars (lambda (rest total)
-                        (if (null? rest) total
-                            (count-chars (cdr rest)
-                                         (+ total (string-char-length (car rest))))))))
-        (let* ((char-total (count-chars lines 0))
-               (visible (clamp (floor (* char-total (clamp reveal 0 1))) 0 char-total)))
-          (speech-draw-lines lines (+ bx sb-pad-x) (+ by sb-pad-y)
-                             line-h visible scale)))
-      (list bx by w h))))
+    (let* ((char-total (nth 4 layout))
+           (visible (clamp (floor (* char-total (clamp reveal 0 1))) 0 char-total)))
+      (speech-draw-lines lines (+ bx sb-pad-x) (+ by sb-pad-y)
+                         line-h visible scale))
+    (list bx by w h)))
 
 (define (speech-bubble-draw text ax ay max-width)
   (speech-bubble-draw-anchored text ax ay max-width 0.78 "top" 0.35 1 -6))
@@ -261,16 +254,11 @@
                                 (- (+ y h) sb-tail-half))))))
     (speech-draw-tail side ax ay base-x base-y 0.5 0)
     (speech-draw-panel x y w h)
-    (letrec
-      ((count-chars (lambda (rest total)
-                      (if (null? rest) total
-                          (count-chars (cdr rest)
-                                       (+ total (string-char-length (car rest))))))))
-      (let* ((char-total (count-chars lines 0))
-             (visible (clamp (floor (* char-total (clamp reveal 0 1)))
-                             0 char-total)))
-        (speech-draw-lines lines (+ x sb-pad-x) (+ y sb-pad-y)
-                           line-h visible scale)))
+    (let* ((char-total (nth 4 layout))
+           (visible (clamp (floor (* char-total (clamp reveal 0 1)))
+                           0 char-total)))
+      (speech-draw-lines lines (+ x sb-pad-x) (+ y sb-pad-y)
+                         line-h visible scale))
     (list x y w h)))
 
 ; Styled drawing used by cutscene word-sockets (waits reduce visible chars,
@@ -297,23 +285,87 @@
             #t
             (speech-shake-relevant? index count (cdr spans))))))
 
-(define (speech-draw-chars-styled chunk x y scale time spans char-index i n)
-  (if (>= i n)
-      nil
-      (let* ((ch (string-utf8-first-char (string-drop chunk i)))
-             (prefix (string-take chunk i))
-             (px (+ x (string-width prefix scale)))
-             (amp (speech-shake-amp-at (+ char-index i) spans))
-             (jx (if (> amp 0)
-                     (* amp (sin (+ (* time 22) (* (+ char-index i) 1.7))))
-                     0))
-             (jy (if (> amp 0)
-                     (* amp (cos (+ (* time 17) (* (+ char-index i) 2.3))))
-                     0)))
-        (renderer-draw-text ch (+ px jx) (+ y jy)
-                            sb-text-r sb-text-g sb-text-b 255 scale)
-        (speech-draw-chars-styled chunk x y scale time spans
-                                   char-index (+ i 1) n))))
+(define (speech-draw-chars-jittered line start count amp x y scale time
+                                     base-index)
+  (letrec
+    ((loop
+       (lambda (i)
+         (if (>= i count)
+             nil
+             (let* ((rel (+ start i))
+                    (ch (string-utf8-first-char (string-drop line rel)))
+                    (prefix (string-take line rel))
+                    (px (+ x (string-width prefix scale)))
+                    (index (+ base-index rel))
+                    (jx (* amp (sin (+ (* time 22) (* index 1.7)))))
+                    (jy (* amp (cos (+ (* time 17) (* index 2.3))))))
+               (renderer-draw-text ch (+ px jx) (+ y jy)
+                                   sb-text-r sb-text-g sb-text-b 255 scale)
+               (loop (+ i 1)))))))
+    (loop 0)))
+
+(define (speech-draw-styled-chunk line start count x y scale)
+  (if (> count 0)
+      (let* ((prefix (string-take line start))
+             (chunk (string-drop prefix 0)))
+        (if (> (string-byte-length chunk) 0)
+            (let ((sx (+ x (string-width prefix scale)))
+                  (shown (string-take chunk count)))
+              (if (> (string-byte-length shown) 0)
+                  (renderer-draw-text shown sx y
+                    sb-text-r sb-text-g sb-text-b 255 scale)
+                  nil))
+            nil))
+      nil))
+
+; Draw one styled line by splitting it into unshaken runs (whole-string draw)
+; and shaken runs (per-character jitter) instead of drawing every character
+; individually whenever any word on the line shakes.
+(define (speech-draw-line-styled line shown x y scale time spans base-index)
+  (letrec
+    ((draw-gap
+       (lambda (start count xs)
+         (if (> count 0)
+             (let* ((prefix (string-take line start))
+                    (chunk (string-take (string-drop line start) count))
+                    (sx (+ x (string-width prefix scale))))
+               (if (> (string-byte-length chunk) 0)
+                   (renderer-draw-text chunk sx y
+                     sb-text-r sb-text-g sb-text-b 255 scale)
+                   xs))
+             xs)))
+     (walk
+       (lambda (remaining pos)
+         (if (>= pos shown)
+             nil
+             (if (null? remaining)
+                 (draw-gap pos (- shown pos) x)
+                 (let* ((span (car remaining))
+                        (span-start (nth 0 span))
+                        (span-end (+ span-start (nth 1 span)))
+                        (amp (nth 2 span))
+                        (line-end (+ base-index shown)))
+                   (cond
+                     ((<= span-end (+ base-index pos))
+                      (walk (cdr remaining) pos))
+                     ((>= span-start line-end)
+                      (draw-gap pos (- shown pos) x))
+                     (else
+                      (let* ((rel-start (max pos (- span-start base-index)))
+                             (gap (- rel-start pos)))
+                        (draw-gap pos gap x)
+                        (let* ((rel-end (min shown (- span-end base-index)))
+                               (count (- rel-end rel-start)))
+                          (if (> count 0)
+                              (let* ((prefix (string-take line rel-start))
+                                     (sx (+ x (string-width prefix scale))))
+                                (speech-draw-chars-jittered
+                                  line rel-start count amp sx y scale time
+                                  base-index))
+                              nil)
+                          (walk (cdr remaining)
+                                (if (> rel-end rel-start) rel-end rel-start))))))))))))
+    (walk spans 0)))
 
 (define (speech-draw-lines-styled lines x y line-h remaining scale
                                    time spans char-index)
@@ -321,14 +373,16 @@
       nil
       (let* ((line (car lines))
              (len (string-char-length line))
-             (shown (clamp (floor remaining) 0 len))
-             (chunk (string-take line shown)))
+             (shown (clamp (floor remaining) 0 len)))
         (if (> shown 0)
             (if (speech-shake-relevant? char-index shown spans)
-                (speech-draw-chars-styled chunk x y scale time spans
-                                          char-index 0 shown)
-                (renderer-draw-text chunk x y sb-text-r sb-text-g sb-text-b
-                                    255 scale))
+                (speech-draw-line-styled line shown x y scale time spans
+                                         char-index)
+                (let ((chunk (string-take line shown)))
+                  (if (> (string-byte-length chunk) 0)
+                      (renderer-draw-text chunk x y
+                        sb-text-r sb-text-g sb-text-b 255 scale)
+                      nil)))
             nil)
         (speech-draw-lines-styled (cdr lines) x (+ y line-h) line-h
           (- remaining shown) scale time spans (+ char-index shown)))))
@@ -369,15 +423,10 @@
          (w (nth 0 layout))
          (h (nth 1 layout))
          (lines (nth 2 layout))
-         (line-h (nth 3 layout)))
+         (line-h (nth 3 layout))
+         (char-total (nth 4 layout)))
     (speech-draw-panel x y w h)
-    (letrec
-      ((count-chars (lambda (rest total)
-                      (if (null? rest) total
-                          (count-chars (cdr rest)
-                                       (+ total (string-char-length (car rest))))))))
-      (let* ((char-total (count-chars lines 0))
-             (visible (clamp (floor (* char-total (clamp reveal 0 1))) 0 char-total)))
-        (speech-draw-lines lines (+ x sb-pad-x) (+ y sb-pad-y)
-                           line-h visible scale)))
+    (let* ((visible (clamp (floor (* char-total (clamp reveal 0 1))) 0 char-total)))
+      (speech-draw-lines lines (+ x sb-pad-x) (+ y sb-pad-y)
+                         line-h visible scale))
     (list x y w h)))

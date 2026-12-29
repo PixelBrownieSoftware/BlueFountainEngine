@@ -1,0 +1,167 @@
+; Headless tests for the reusable BEAL 3D collision primitives.
+; Run via test/test_headless.sh or:
+;   ./build/game --headless --ticks 1 test/beal_collision3d.beal
+
+(load-file "beal/core.beal")
+(load-file "beal/prelude.beal")
+(load-file "examples/lib/collision3d.beal")
+
+(define (c3-test-close? a b)
+  (< (abs (- a b)) 0.0001))
+
+(define (c3-test-vec3-close? actual expected)
+  (and (c3-test-close? (nth 0 actual) (nth 0 expected))
+       (c3-test-close? (nth 1 actual) (nth 1 expected))
+       (c3-test-close? (nth 2 actual) (nth 2 expected))))
+
+(define (update dt)
+  ; --- AABB helpers -------------------------------------------------------
+  (let ((box (collision3d-aabb -1 -2 -3 4 5 6)))
+    (assert (c3-test-vec3-close? (collision3d-aabb-center box)
+                                 (list 1.5 1.5 1.5)))
+    (assert (c3-test-vec3-close? (collision3d-aabb-size box)
+                                 (list 5 7 9)))
+    (assert (c3-test-vec3-close? (collision3d-aabb-half-extents box)
+                                 (list 2.5 3.5 4.5)))
+    (assert (collision3d-aabb-overlap? box (collision3d-aabb 0 0 0 2 2 2)))
+    (assert (collision3d-aabb-overlap? box (collision3d-aabb 4 0 0 8 2 2)))
+    (assert (not (collision3d-aabb-overlap? box (collision3d-aabb 5 0 0 8 2 2))))
+    (assert (collision3d-aabb-contains? box (collision3d-aabb 0 0 0 2 2 2)))
+    (assert (not (collision3d-aabb-contains? box (collision3d-aabb -5 0 0 2 2 2))))
+    (assert (collision3d-point-in-aabb? 0 0 0 box))
+    (assert (not (collision3d-point-in-aabb? 5 0 0 box)))
+    (assert (c3-test-vec3-close?
+              (collision3d-closest-point-aabb 5 0 -4 box)
+              (list 4 0 -3)))
+    (assert (equal? (collision3d-aabb-translate box 1 2 3)
+                    (list 0 0 0 5 7 9)))
+    (assert (c3-test-vec3-close?
+              (collision3d-aabb-center (collision3d-aabb-expand box 1))
+              (list 1.5 1.5 1.5))))
+
+  (let ((centered (collision3d-aabb-from-center-size 2 4 6 4 8 12)))
+    (assert (c3-test-vec3-close? centered (list 0 0 0 4 8 12)))
+    (assert (c3-test-vec3-close?
+              (collision3d-aabb-union centered (collision3d-aabb -1 -1 -1 1 1 1))
+              (list -1 -1 -1 4 8 12))))
+
+  ; --- Spheres and AABB/sphere contact -----------------------------------
+  (assert (collision3d-sphere-sphere-overlap?
+            (collision3d-sphere 0 0 0 1) (collision3d-sphere 2 0 0 1)))
+  (assert (not (collision3d-sphere-sphere-overlap?
+                 (collision3d-sphere 0 0 0 1) (collision3d-sphere 2.1 0 0 1))))
+  (let ((box (collision3d-aabb -1 -1 -1 1 1 1)))
+    (assert (collision3d-aabb-sphere-overlap?
+              box (collision3d-sphere 1.2 0 0 0.5)))
+    (assert (not (collision3d-aabb-sphere-overlap?
+                   box (collision3d-sphere 2 0 0 0.5))))
+    (assert (null? (collision3d-aabb-sphere-penetration
+                     box (collision3d-sphere 1.5 0 0 0.5))))
+    (let ((pen (collision3d-aabb-sphere-penetration
+                 box (collision3d-sphere 1.2 0 0 0.5))))
+      (assert (c3-test-close? (nth 0 pen) 1))
+      (assert (c3-test-close? (nth 1 pen) 0))
+      (assert (c3-test-close? (nth 2 pen) 0))
+      (assert (c3-test-close? (nth 3 pen) 0.3)))
+    ; Sphere center inside the box: push out through the nearest face.
+    (let ((pen (collision3d-aabb-sphere-penetration
+                 box (collision3d-sphere 0.5 0 0 0.5))))
+      (assert (c3-test-close? (nth 0 pen) 1))
+      (assert (c3-test-close? (nth 3 pen) 1))))
+
+  ; --- Capsules -----------------------------------------------------------
+  (let* ((cap (collision3d-vertical-capsule 0 0 0 0.5 2.0))
+         (floor-box (collision3d-aabb -10 -1 -10 10 0 10))
+         (wall-box (collision3d-aabb 1 -1 -10 2 3 10)))
+    (assert (c3-test-close? (nth 1 cap) 0.5))
+    (assert (c3-test-close? (nth 4 cap) 1.5))
+    (assert (collision3d-capsule-sphere-overlap?
+              cap (collision3d-sphere 0 0 0 0.5)))
+    (assert (not (collision3d-capsule-sphere-overlap?
+                   cap (collision3d-sphere 2 0 0 0.5))))
+    (assert (null? (collision3d-vertical-capsule-aabb-penetration cap floor-box)))
+    ; Slight floor penetration from above.
+    (let* ((falling (collision3d-vertical-capsule 0 -0.1 0 0.5 2.0))
+           (pen (collision3d-vertical-capsule-aabb-penetration
+                  falling floor-box)))
+      (assert (not (null? pen)))
+      (assert (c3-test-close? (nth 1 pen) 1))
+      (assert (c3-test-close? (nth 3 pen) 0.1)))
+    ; Side wall penetration pushes horizontally.
+    (let* ((side (collision3d-vertical-capsule 0.8 0 0 0.5 2.0))
+           (pen (collision3d-vertical-capsule-aabb-penetration side wall-box)))
+      (assert (not (null? pen)))
+      (assert (c3-test-close? (nth 0 pen) -1))
+      (assert (c3-test-close? (nth 3 pen) 0.3))))
+
+  ; --- Ray casts ----------------------------------------------------------
+  (let ((box (collision3d-aabb -1 -1 -1 1 1 1))
+        (sphere (collision3d-sphere 0 0 0 1)))
+    (let ((hit (collision3d-ray-aabb '(0 0 -5) '(0 0 1) 20 box)))
+      (assert (not (null? hit)))
+      (assert (c3-test-close? (nth 0 hit) 4))
+      (assert (c3-test-vec3-close? (list (nth 1 hit) (nth 2 hit) (nth 3 hit))
+                                   (list 0 0 -1)))
+      (assert (c3-test-vec3-close? (list (nth 4 hit) (nth 5 hit) (nth 6 hit))
+                                   (list 0 0 -1))))
+    (let ((hit (collision3d-ray-aabb '(5 0 0) '(-1 0 0) 20 box)))
+      (assert (not (null? hit)))
+      (assert (c3-test-close? (nth 0 hit) 4))
+      (assert (c3-test-vec3-close? (list (nth 4 hit) (nth 5 hit) (nth 6 hit))
+                                   (list 1 0 0))))
+    (assert (null? (collision3d-ray-aabb '(0 0 -5) '(0 0 1) 3 box)))
+    ; A box entirely behind the ray's origin must not report t=0.
+    (assert (null? (collision3d-ray-aabb '(0 5 0) '(0 1 0) 20 box)))
+    (let ((hit (collision3d-ray-aabb '(0 0 0) '(0 0 1) 20 box)))
+      (assert (not (null? hit)))
+      (assert (c3-test-close? (nth 0 hit) 0))
+      (assert (c3-test-close? (nth 6 hit) 0)))
+    (let ((hit (collision3d-ray-sphere '(0 0 -5) '(0 0 1) sphere 20)))
+      (assert (not (null? hit)))
+      (assert (c3-test-close? (nth 0 hit) 4))
+      (assert (c3-test-vec3-close? (list (nth 1 hit) (nth 2 hit) (nth 3 hit))
+                                   (list 0 0 -1)))
+      (assert (c3-test-vec3-close? (list (nth 4 hit) (nth 5 hit) (nth 6 hit))
+                                   (list 0 0 -1))))
+    (let ((hit (collision3d-ray-sphere '(0 0 0) '(0 0 1) sphere 20)))
+      (assert (not (null? hit)))
+      (assert (c3-test-close? (nth 0 hit) 0))
+      (assert (c3-test-close? (nth 5 hit) 0)))
+    (assert (null? (collision3d-ray-sphere '(0 0 -5) '(1 0 0) sphere 20))))
+  ; Swept AABB against static box.
+  (let ((mover (collision3d-aabb -0.5 -0.5 -0.5 0.5 0.5 0.5))
+        (target (collision3d-aabb 5 -1 -1 7 1 1)))
+    (let ((hit (collision3d-sweep-aabb mover (list 10 0 0) target)))
+      (assert (not (null? hit)))
+      (assert (c3-test-close? (nth 0 hit) 0.45))
+      (assert (c3-test-close? (nth 1 hit) -1))
+      (assert (c3-test-close? (nth 4 hit) 4.5)))
+    (assert (null? (collision3d-sweep-aabb mover (list 0 10 0) target))))
+
+  ; --- Entity shape helpers ----------------------------------------------
+  (let ((sphere-entity (entity-create "sphere-entity"))
+        (box-entity (entity-create "box-entity"))
+        (aabb-entity (entity-create "aabb-entity")))
+    (entity-set sphere-entity "x" 1)
+    (entity-set sphere-entity "y" 2)
+    (entity-set sphere-entity "z" 3)
+    (entity-set sphere-entity "collision-radius" 0.75)
+    (assert (c3-test-vec3-close?
+              (collision3d-entity-sphere sphere-entity)
+              (list 1 2 3 0.75)))
+    (assert (equal? (collision3d-entity-aabb sphere-entity)
+                    (list 0.25 1.25 2.25 1.75 2.75 3.75)))
+    (assert (not (collision3d-entity-box? sphere-entity)))
+    (entity-set box-entity "x" 0)
+    (entity-set box-entity "collision-size" (list 2 4 6))
+    (assert (collision3d-entity-box? box-entity))
+    (assert (equal? (collision3d-entity-aabb box-entity)
+                    (list -1 -2 -3 1 2 3)))
+    (entity-set aabb-entity "aabb" (list 10 20 30 40 50 60))
+    (assert (equal? (collision3d-entity-aabb aabb-entity)
+                    (list 10 20 30 40 50 60)))
+    (assert (collision3d-entity-box? aabb-entity)))
+
+  (print "3D collision tests passed"))
+
+(define (render) nil)
