@@ -48,10 +48,9 @@
 (define bsfrg-eval-gc-threshold 4096)
 (define bsfrg-eval-gc-headroom 67108864)
 (define bsfrg-eval-gc-last-alloc 0)
-; Global cell cache: a small MRU front cache avoids symbol-name
-; allocation on hot lookups, while hash buckets store the remaining names.
+; Global cell cache: a small MRU front cache handles hot lookups, while a
+; flat eq?-searched cache avoids symbol-name allocation on cold lookups.
 (define bsfrg-eval-cell-cache nil)
-(define bsfrg-eval-cell-cache-buckets 32)
 (define bsfrg-eval-hot-cache-limit 8)
 (define bsfrg-eval-hot0-name nil)
 (define bsfrg-eval-hot0-cell nil)
@@ -71,57 +70,12 @@
 (define bsfrg-eval-hot7-cell nil)
 (define bsfrg-eval-try-expand-cache nil)
 (define bsfrg-eval-try-expand-cache-limit 32)
-(define bsfrg-eval-lambda-cache-next 0)
+(define bsfrg-eval-lambda-cache nil)
+(define bsfrg-eval-lambda-cache-count 0)
+(define bsfrg-eval-lambda-cache-limit 512)
 (define bsfrg-eval-lambda-hit-mutated nil)
 (define bsfrg-eval-lambda-hit-tagged nil)
-(define bsfrg-eval-lambda-slot0-expr nil)
-(define bsfrg-eval-lambda-slot0-mutated nil)
-(define bsfrg-eval-lambda-slot0-tagged nil)
-(define bsfrg-eval-lambda-slot1-expr nil)
-(define bsfrg-eval-lambda-slot1-mutated nil)
-(define bsfrg-eval-lambda-slot1-tagged nil)
-(define bsfrg-eval-lambda-slot2-expr nil)
-(define bsfrg-eval-lambda-slot2-mutated nil)
-(define bsfrg-eval-lambda-slot2-tagged nil)
-(define bsfrg-eval-lambda-slot3-expr nil)
-(define bsfrg-eval-lambda-slot3-mutated nil)
-(define bsfrg-eval-lambda-slot3-tagged nil)
-(define bsfrg-eval-lambda-slot4-expr nil)
-(define bsfrg-eval-lambda-slot4-mutated nil)
-(define bsfrg-eval-lambda-slot4-tagged nil)
-(define bsfrg-eval-lambda-slot5-expr nil)
-(define bsfrg-eval-lambda-slot5-mutated nil)
-(define bsfrg-eval-lambda-slot5-tagged nil)
-(define bsfrg-eval-lambda-slot6-expr nil)
-(define bsfrg-eval-lambda-slot6-mutated nil)
-(define bsfrg-eval-lambda-slot6-tagged nil)
-(define bsfrg-eval-lambda-slot7-expr nil)
-(define bsfrg-eval-lambda-slot7-mutated nil)
-(define bsfrg-eval-lambda-slot7-tagged nil)
-(define bsfrg-eval-lambda-slot8-expr nil)
-(define bsfrg-eval-lambda-slot8-mutated nil)
-(define bsfrg-eval-lambda-slot8-tagged nil)
-(define bsfrg-eval-lambda-slot9-expr nil)
-(define bsfrg-eval-lambda-slot9-mutated nil)
-(define bsfrg-eval-lambda-slot9-tagged nil)
-(define bsfrg-eval-lambda-slot10-expr nil)
-(define bsfrg-eval-lambda-slot10-mutated nil)
-(define bsfrg-eval-lambda-slot10-tagged nil)
-(define bsfrg-eval-lambda-slot11-expr nil)
-(define bsfrg-eval-lambda-slot11-mutated nil)
-(define bsfrg-eval-lambda-slot11-tagged nil)
-(define bsfrg-eval-lambda-slot12-expr nil)
-(define bsfrg-eval-lambda-slot12-mutated nil)
-(define bsfrg-eval-lambda-slot12-tagged nil)
-(define bsfrg-eval-lambda-slot13-expr nil)
-(define bsfrg-eval-lambda-slot13-mutated nil)
-(define bsfrg-eval-lambda-slot13-tagged nil)
-(define bsfrg-eval-lambda-slot14-expr nil)
-(define bsfrg-eval-lambda-slot14-mutated nil)
-(define bsfrg-eval-lambda-slot14-tagged nil)
-(define bsfrg-eval-lambda-slot15-expr nil)
-(define bsfrg-eval-lambda-slot15-mutated nil)
-(define bsfrg-eval-lambda-slot15-tagged nil)
+(define bsfrg-eval-lambda-hit-shortcut 0)
 (define bsfrg-eval-builtin-marker (list 'bsfrg-eval-builtin))
 (define bsfrg-eval-cell-read-marker (list 'bsfrg-eval-cell-read))
 (define bsfrg-eval-argframe-marker (list 'bsfrg-eval-argframe))
@@ -483,64 +437,20 @@
   (set! bsfrg-eval-hot0-cell cell)
   cell)
 
-(define (bsfrg-eval-cache-empty-buckets count acc)
-  (if (<= count 0)
-      acc
-      (bsfrg-eval-cache-empty-buckets (- count 1) (cons nil acc))))
-
-(define (bsfrg-eval-cache-bucket-index name)
-  (let* ((text (write-to-string name))
-         (length (string-byte-length text)))
-    (if (= length 0)
-        0
-        (bit-and
-          (+ (* 31 (string-byte-code text 0))
-             (* 17 (string-byte-code text (- length 1)))
-             (* 13 (string-byte-code text (floor (/ length 2))))
-             length)
-          31))))
-
-(define (bsfrg-eval-cache-bucket-find entries name)
+(define (bsfrg-eval-cache-find entries name)
   (cond
     ((null? entries) #f)
     ((eq? name (car (car entries))) (cdr (car entries)))
-    (else (bsfrg-eval-cache-bucket-find (cdr entries) name))))
-
-(define (bsfrg-eval-cache-find entries name)
-  (if (null? entries)
-      #f
-      (let ((bucket (nth (bsfrg-eval-cache-bucket-index name) entries)))
-        (if (null? bucket)
-            #f
-            (bsfrg-eval-cache-bucket-find bucket name)))))
-
-(define (bsfrg-eval-cache-bucket-set entries index bucket position)
-  (cond
-    ((null? entries)
-     (if (= position index) (list bucket) entries))
-    ((= position index)
-     (cons bucket (cdr entries)))
-    (else
-     (cons (car entries)
-           (bsfrg-eval-cache-bucket-set (cdr entries) index bucket
-             (+ position 1))))))
+    (else (bsfrg-eval-cache-find (cdr entries) name))))
 
 (define (bsfrg-eval-cache-remember name cell)
-  (if (null? bsfrg-eval-cell-cache)
-      (set! bsfrg-eval-cell-cache
-            (bsfrg-eval-cache-empty-buckets bsfrg-eval-cell-cache-buckets nil))
-      #t)
-  (let* ((index (bsfrg-eval-cache-bucket-index name))
-         (bucket (nth index bsfrg-eval-cell-cache)))
-    (set! bsfrg-eval-cell-cache
-          (bsfrg-eval-cache-bucket-set bsfrg-eval-cell-cache index
-            (cons (cons name cell) bucket) 0))
-    (bsfrg-eval-hot-remember name cell)
-    cell))
+  (set! bsfrg-eval-cell-cache
+        (cons (cons name cell) bsfrg-eval-cell-cache))
+  (bsfrg-eval-hot-remember name cell)
+  cell)
 
 (define (bsfrg-eval-cache-invalidate!)
-  (set! bsfrg-eval-cell-cache
-        (bsfrg-eval-cache-empty-buckets bsfrg-eval-cell-cache-buckets nil))
+  (set! bsfrg-eval-cell-cache nil)
   (bsfrg-eval-hot-clear!)
   (set! bsfrg-eval-try-expand-cache nil)
   (bsfrg-eval-lambda-cache-clear!)
@@ -2802,251 +2712,111 @@
 ; Fixed-arity closures whose parameters are never mutated store tagged params
 ; (marker . params) so apply-closure can reuse them as an immutable argframe
 ; without building a per-call binding list.
-(define (bsfrg-eval-lambda-slot-hit mutated tagged)
+(define (bsfrg-eval-lambda-cache-hit mutated tagged shortcut)
   (set! bsfrg-eval-lambda-hit-mutated mutated)
   (set! bsfrg-eval-lambda-hit-tagged tagged)
+  (set! bsfrg-eval-lambda-hit-shortcut shortcut)
   #t)
 
-(define (bsfrg-eval-lambda-slot-store expr mutated tagged)
+(define (bsfrg-eval-lambda-cache-find entries expr)
   (cond
-    ((= bsfrg-eval-lambda-cache-next 0)
-     (set! bsfrg-eval-lambda-slot0-expr expr)
-     (set! bsfrg-eval-lambda-slot0-mutated mutated)
-     (set! bsfrg-eval-lambda-slot0-tagged tagged)
-     #t)
-    ((= bsfrg-eval-lambda-cache-next 1)
-     (set! bsfrg-eval-lambda-slot1-expr expr)
-     (set! bsfrg-eval-lambda-slot1-mutated mutated)
-     (set! bsfrg-eval-lambda-slot1-tagged tagged)
-     #t)
-    ((= bsfrg-eval-lambda-cache-next 2)
-     (set! bsfrg-eval-lambda-slot2-expr expr)
-     (set! bsfrg-eval-lambda-slot2-mutated mutated)
-     (set! bsfrg-eval-lambda-slot2-tagged tagged)
-     #t)
-    ((= bsfrg-eval-lambda-cache-next 3)
-     (set! bsfrg-eval-lambda-slot3-expr expr)
-     (set! bsfrg-eval-lambda-slot3-mutated mutated)
-     (set! bsfrg-eval-lambda-slot3-tagged tagged)
-     #t)
-    ((= bsfrg-eval-lambda-cache-next 4)
-     (set! bsfrg-eval-lambda-slot4-expr expr)
-     (set! bsfrg-eval-lambda-slot4-mutated mutated)
-     (set! bsfrg-eval-lambda-slot4-tagged tagged)
-     #t)
-    ((= bsfrg-eval-lambda-cache-next 5)
-     (set! bsfrg-eval-lambda-slot5-expr expr)
-     (set! bsfrg-eval-lambda-slot5-mutated mutated)
-     (set! bsfrg-eval-lambda-slot5-tagged tagged)
-     #t)
-    ((= bsfrg-eval-lambda-cache-next 6)
-     (set! bsfrg-eval-lambda-slot6-expr expr)
-     (set! bsfrg-eval-lambda-slot6-mutated mutated)
-     (set! bsfrg-eval-lambda-slot6-tagged tagged)
-     #t)
-    ((= bsfrg-eval-lambda-cache-next 7)
-     (set! bsfrg-eval-lambda-slot7-expr expr)
-     (set! bsfrg-eval-lambda-slot7-mutated mutated)
-     (set! bsfrg-eval-lambda-slot7-tagged tagged)
-     #t)
-    ((= bsfrg-eval-lambda-cache-next 8)
-     (set! bsfrg-eval-lambda-slot8-expr expr)
-     (set! bsfrg-eval-lambda-slot8-mutated mutated)
-     (set! bsfrg-eval-lambda-slot8-tagged tagged)
-     #t)
-    ((= bsfrg-eval-lambda-cache-next 9)
-     (set! bsfrg-eval-lambda-slot9-expr expr)
-     (set! bsfrg-eval-lambda-slot9-mutated mutated)
-     (set! bsfrg-eval-lambda-slot9-tagged tagged)
-     #t)
-    ((= bsfrg-eval-lambda-cache-next 10)
-     (set! bsfrg-eval-lambda-slot10-expr expr)
-     (set! bsfrg-eval-lambda-slot10-mutated mutated)
-     (set! bsfrg-eval-lambda-slot10-tagged tagged)
-     #t)
-    ((= bsfrg-eval-lambda-cache-next 11)
-     (set! bsfrg-eval-lambda-slot11-expr expr)
-     (set! bsfrg-eval-lambda-slot11-mutated mutated)
-     (set! bsfrg-eval-lambda-slot11-tagged tagged)
-     #t)
-    ((= bsfrg-eval-lambda-cache-next 12)
-     (set! bsfrg-eval-lambda-slot12-expr expr)
-     (set! bsfrg-eval-lambda-slot12-mutated mutated)
-     (set! bsfrg-eval-lambda-slot12-tagged tagged)
-     #t)
-    ((= bsfrg-eval-lambda-cache-next 13)
-     (set! bsfrg-eval-lambda-slot13-expr expr)
-     (set! bsfrg-eval-lambda-slot13-mutated mutated)
-     (set! bsfrg-eval-lambda-slot13-tagged tagged)
-     #t)
-    ((= bsfrg-eval-lambda-cache-next 14)
-     (set! bsfrg-eval-lambda-slot14-expr expr)
-     (set! bsfrg-eval-lambda-slot14-mutated mutated)
-     (set! bsfrg-eval-lambda-slot14-tagged tagged)
-     #t)
-    ((= bsfrg-eval-lambda-cache-next 15)
-     (set! bsfrg-eval-lambda-slot15-expr expr)
-     (set! bsfrg-eval-lambda-slot15-mutated mutated)
-     (set! bsfrg-eval-lambda-slot15-tagged tagged)
-     #t)
-    (else #f))
-  (set! bsfrg-eval-lambda-cache-next
-    (if (>= (+ bsfrg-eval-lambda-cache-next 1) 16)
-        0
-        (+ bsfrg-eval-lambda-cache-next 1)))
+    ((null? entries) #f)
+    ((eq? expr (car (car entries)))
+     (let ((entry (car entries)))
+       (bsfrg-eval-lambda-cache-hit
+         (nth 1 entry) (nth 2 entry) (nth 3 entry))))
+    (else
+     (bsfrg-eval-lambda-cache-find (cdr entries) expr))))
+
+(define (bsfrg-eval-lambda-cache-store expr mutated tagged shortcut)
+  (if (>= bsfrg-eval-lambda-cache-count bsfrg-eval-lambda-cache-limit)
+      (begin
+        (set! bsfrg-eval-lambda-cache nil)
+        (set! bsfrg-eval-lambda-cache-count 0))
+      #t)
+  (set! bsfrg-eval-lambda-cache
+        (cons (list expr mutated tagged shortcut) bsfrg-eval-lambda-cache))
+  (set! bsfrg-eval-lambda-cache-count
+        (+ bsfrg-eval-lambda-cache-count 1))
   expr)
 
 (define (bsfrg-eval-lambda-cache-clear!)
-  (set! bsfrg-eval-lambda-cache-next 0)
-  (set! bsfrg-eval-lambda-slot0-expr nil)
-  (set! bsfrg-eval-lambda-slot0-mutated nil)
-  (set! bsfrg-eval-lambda-slot0-tagged nil)
-  (set! bsfrg-eval-lambda-slot1-expr nil)
-  (set! bsfrg-eval-lambda-slot1-mutated nil)
-  (set! bsfrg-eval-lambda-slot1-tagged nil)
-  (set! bsfrg-eval-lambda-slot2-expr nil)
-  (set! bsfrg-eval-lambda-slot2-mutated nil)
-  (set! bsfrg-eval-lambda-slot2-tagged nil)
-  (set! bsfrg-eval-lambda-slot3-expr nil)
-  (set! bsfrg-eval-lambda-slot3-mutated nil)
-  (set! bsfrg-eval-lambda-slot3-tagged nil)
-  (set! bsfrg-eval-lambda-slot4-expr nil)
-  (set! bsfrg-eval-lambda-slot4-mutated nil)
-  (set! bsfrg-eval-lambda-slot4-tagged nil)
-  (set! bsfrg-eval-lambda-slot5-expr nil)
-  (set! bsfrg-eval-lambda-slot5-mutated nil)
-  (set! bsfrg-eval-lambda-slot5-tagged nil)
-  (set! bsfrg-eval-lambda-slot6-expr nil)
-  (set! bsfrg-eval-lambda-slot6-mutated nil)
-  (set! bsfrg-eval-lambda-slot6-tagged nil)
-  (set! bsfrg-eval-lambda-slot7-expr nil)
-  (set! bsfrg-eval-lambda-slot7-mutated nil)
-  (set! bsfrg-eval-lambda-slot7-tagged nil)
-  (set! bsfrg-eval-lambda-slot8-expr nil)
-  (set! bsfrg-eval-lambda-slot8-mutated nil)
-  (set! bsfrg-eval-lambda-slot8-tagged nil)
-  (set! bsfrg-eval-lambda-slot9-expr nil)
-  (set! bsfrg-eval-lambda-slot9-mutated nil)
-  (set! bsfrg-eval-lambda-slot9-tagged nil)
-  (set! bsfrg-eval-lambda-slot10-expr nil)
-  (set! bsfrg-eval-lambda-slot10-mutated nil)
-  (set! bsfrg-eval-lambda-slot10-tagged nil)
-  (set! bsfrg-eval-lambda-slot11-expr nil)
-  (set! bsfrg-eval-lambda-slot11-mutated nil)
-  (set! bsfrg-eval-lambda-slot11-tagged nil)
-  (set! bsfrg-eval-lambda-slot12-expr nil)
-  (set! bsfrg-eval-lambda-slot12-mutated nil)
-  (set! bsfrg-eval-lambda-slot12-tagged nil)
-  (set! bsfrg-eval-lambda-slot13-expr nil)
-  (set! bsfrg-eval-lambda-slot13-mutated nil)
-  (set! bsfrg-eval-lambda-slot13-tagged nil)
-  (set! bsfrg-eval-lambda-slot14-expr nil)
-  (set! bsfrg-eval-lambda-slot14-mutated nil)
-  (set! bsfrg-eval-lambda-slot14-tagged nil)
-  (set! bsfrg-eval-lambda-slot15-expr nil)
-  (set! bsfrg-eval-lambda-slot15-mutated nil)
-  (set! bsfrg-eval-lambda-slot15-tagged nil)
+  (set! bsfrg-eval-lambda-cache nil)
+  (set! bsfrg-eval-lambda-cache-count 0)
   #t)
 
-; Cache validated lambda syntax, mutation analysis, and any pre-tagged
-; immutable parameter list by the lambda expression object itself.
-(define (bsfrg-eval-lambda-analysis expr)
+(define (bsfrg-eval-form-params-mention? name params)
   (cond
-    ((and bsfrg-eval-lambda-slot0-expr
-          (eq? bsfrg-eval-lambda-slot0-expr expr))
-     (bsfrg-eval-lambda-slot-hit
-       bsfrg-eval-lambda-slot0-mutated
-       bsfrg-eval-lambda-slot0-tagged))
-    ((and bsfrg-eval-lambda-slot1-expr
-          (eq? bsfrg-eval-lambda-slot1-expr expr))
-     (bsfrg-eval-lambda-slot-hit
-       bsfrg-eval-lambda-slot1-mutated
-       bsfrg-eval-lambda-slot1-tagged))
-    ((and bsfrg-eval-lambda-slot2-expr
-          (eq? bsfrg-eval-lambda-slot2-expr expr))
-     (bsfrg-eval-lambda-slot-hit
-       bsfrg-eval-lambda-slot2-mutated
-       bsfrg-eval-lambda-slot2-tagged))
-    ((and bsfrg-eval-lambda-slot3-expr
-          (eq? bsfrg-eval-lambda-slot3-expr expr))
-     (bsfrg-eval-lambda-slot-hit
-       bsfrg-eval-lambda-slot3-mutated
-       bsfrg-eval-lambda-slot3-tagged))
-    ((and bsfrg-eval-lambda-slot4-expr
-          (eq? bsfrg-eval-lambda-slot4-expr expr))
-     (bsfrg-eval-lambda-slot-hit
-       bsfrg-eval-lambda-slot4-mutated
-       bsfrg-eval-lambda-slot4-tagged))
-    ((and bsfrg-eval-lambda-slot5-expr
-          (eq? bsfrg-eval-lambda-slot5-expr expr))
-     (bsfrg-eval-lambda-slot-hit
-       bsfrg-eval-lambda-slot5-mutated
-       bsfrg-eval-lambda-slot5-tagged))
-    ((and bsfrg-eval-lambda-slot6-expr
-          (eq? bsfrg-eval-lambda-slot6-expr expr))
-     (bsfrg-eval-lambda-slot-hit
-       bsfrg-eval-lambda-slot6-mutated
-       bsfrg-eval-lambda-slot6-tagged))
-    ((and bsfrg-eval-lambda-slot7-expr
-          (eq? bsfrg-eval-lambda-slot7-expr expr))
-     (bsfrg-eval-lambda-slot-hit
-       bsfrg-eval-lambda-slot7-mutated
-       bsfrg-eval-lambda-slot7-tagged))
-    ((and bsfrg-eval-lambda-slot8-expr
-          (eq? bsfrg-eval-lambda-slot8-expr expr))
-     (bsfrg-eval-lambda-slot-hit
-       bsfrg-eval-lambda-slot8-mutated
-       bsfrg-eval-lambda-slot8-tagged))
-    ((and bsfrg-eval-lambda-slot9-expr
-          (eq? bsfrg-eval-lambda-slot9-expr expr))
-     (bsfrg-eval-lambda-slot-hit
-       bsfrg-eval-lambda-slot9-mutated
-       bsfrg-eval-lambda-slot9-tagged))
-    ((and bsfrg-eval-lambda-slot10-expr
-          (eq? bsfrg-eval-lambda-slot10-expr expr))
-     (bsfrg-eval-lambda-slot-hit
-       bsfrg-eval-lambda-slot10-mutated
-       bsfrg-eval-lambda-slot10-tagged))
-    ((and bsfrg-eval-lambda-slot11-expr
-          (eq? bsfrg-eval-lambda-slot11-expr expr))
-     (bsfrg-eval-lambda-slot-hit
-       bsfrg-eval-lambda-slot11-mutated
-       bsfrg-eval-lambda-slot11-tagged))
-    ((and bsfrg-eval-lambda-slot12-expr
-          (eq? bsfrg-eval-lambda-slot12-expr expr))
-     (bsfrg-eval-lambda-slot-hit
-       bsfrg-eval-lambda-slot12-mutated
-       bsfrg-eval-lambda-slot12-tagged))
-    ((and bsfrg-eval-lambda-slot13-expr
-          (eq? bsfrg-eval-lambda-slot13-expr expr))
-     (bsfrg-eval-lambda-slot-hit
-       bsfrg-eval-lambda-slot13-mutated
-       bsfrg-eval-lambda-slot13-tagged))
-    ((and bsfrg-eval-lambda-slot14-expr
-          (eq? bsfrg-eval-lambda-slot14-expr expr))
-     (bsfrg-eval-lambda-slot-hit
-       bsfrg-eval-lambda-slot14-mutated
-       bsfrg-eval-lambda-slot14-tagged))
-    ((and bsfrg-eval-lambda-slot15-expr
-          (eq? bsfrg-eval-lambda-slot15-expr expr))
-     (bsfrg-eval-lambda-slot-hit
-       bsfrg-eval-lambda-slot15-mutated
-       bsfrg-eval-lambda-slot15-tagged))
+    ((null? params) #f)
+    ((pair? params)
+     (if (eq? name (car params))
+         #t
+         (bsfrg-eval-form-params-mention? name (cdr params))))
+    (else #f)))
+
+(define (bsfrg-eval-form-mentions? form name)
+  (cond
+    ((eq? form name) #t)
+    ((not (pair? form)) #f)
+    ((eq? (car form) 'quote) #f)
+    ((and (eq? (car form) 'lambda)
+          (pair? (cdr form))
+          (bsfrg-eval-form-params-mention? name (nth 1 form)))
+     #f)
     (else
-     (let ((parts (cdr expr)))
-       (if (< (bsfrg-eval-list-length parts) 2)
-           (bsfrg-eval-fail "lambda expects parameters and body"))
-       (let ((params (car parts)))
-         (if (not (bsfrg-eval-proper-param-list? params))
-             (bsfrg-eval-fail "lambda parameters must be a proper list"))
-         (let* ((body (cdr parts))
-                (mutated (bsfrg-eval-mutation-info params body))
-                (tagged (if (null? mutated)
-                            (cons bsfrg-eval-argframe-marker params)
-                            nil)))
-           (set! bsfrg-eval-lambda-hit-mutated mutated)
-           (set! bsfrg-eval-lambda-hit-tagged tagged)
-           (bsfrg-eval-lambda-slot-store expr mutated tagged)))))))
+     (if (bsfrg-eval-form-mentions? (car form) name)
+         #t
+         (bsfrg-eval-form-mentions? (cdr form) name)))))
+
+; 1 = and-style temp lambda, 2 = or/cond-test-style temp lambda, 0 = other.
+(define (bsfrg-eval-lambda-shortcut params body)
+  (if (and (pair? params)
+           (null? (cdr params))
+           (symbol? (car params))
+           (pair? body)
+           (null? (cdr body)))
+      (let* ((param (car params))
+             (form (car body)))
+        (if (and (pair? form)
+                 (eq? (car form) 'if)
+                 (pair? (cdr form))
+                 (pair? (cdr (cdr form)))
+                 (pair? (cdr (cdr (cdr form))))
+                 (null? (cdr (cdr (cdr (cdr form)))))
+                 (eq? (nth 1 form) param))
+            (let ((then (nth 2 form))
+                  (otherwise (nth 3 form)))
+              (cond
+                ((and (eq? then param)
+                      (not (bsfrg-eval-form-mentions? otherwise param)))
+                 2)
+                ((and (eq? otherwise param)
+                      (not (bsfrg-eval-form-mentions? then param)))
+                 1)
+                (else 0)))
+            0))
+      0))
+
+; Cache validated lambda syntax, mutation analysis, any pre-tagged
+; immutable parameter list, and simple temp-if shortcut shape.
+(define (bsfrg-eval-lambda-analysis expr)
+  (if (bsfrg-eval-lambda-cache-find bsfrg-eval-lambda-cache expr)
+      #t
+      (let ((parts (cdr expr)))
+        (if (< (bsfrg-eval-list-length parts) 2)
+            (bsfrg-eval-fail "lambda expects parameters and body"))
+        (let ((params (car parts)))
+          (if (not (bsfrg-eval-proper-param-list? params))
+              (bsfrg-eval-fail "lambda parameters must be a proper list"))
+          (let* ((body (cdr parts))
+                 (mutated (bsfrg-eval-mutation-info params body))
+                 (tagged (if (null? mutated)
+                             (cons bsfrg-eval-argframe-marker params)
+                             nil))
+                 (shortcut (bsfrg-eval-lambda-shortcut params body)))
+            (bsfrg-eval-lambda-cache-hit mutated tagged shortcut)
+            (bsfrg-eval-lambda-cache-store
+              expr mutated tagged shortcut))))))
 
 (define (bsfrg-eval-make-closure params body env)
   (let ((mutated (bsfrg-eval-mutation-info params body)))
@@ -3462,8 +3232,35 @@
     ((null? (cdr exprs))
      (cons (bsfrg-eval-expr (car exprs) env) tail))
     ((null? (cdr (cdr exprs)))
-     (cons (bsfrg-eval-expr (car exprs) env)
-           (cons (bsfrg-eval-expr (car (cdr exprs)) env) tail)))
+     (let* ((a (bsfrg-eval-expr (car exprs) env))
+            (b (bsfrg-eval-expr (car (cdr exprs)) env)))
+       (cons a (cons b tail))))
+    ((null? (cdr (cdr (cdr exprs))))
+     (let* ((a (bsfrg-eval-expr (car exprs) env))
+            (b (bsfrg-eval-expr (car (cdr exprs)) env))
+            (c (bsfrg-eval-expr (car (cdr (cdr exprs))) env)))
+       (cons a (cons b (cons c tail)))))
+    ((null? (cdr (cdr (cdr (cdr exprs)))))
+     (let* ((a (bsfrg-eval-expr (car exprs) env))
+            (b (bsfrg-eval-expr (car (cdr exprs)) env))
+            (c (bsfrg-eval-expr (car (cdr (cdr exprs))) env))
+            (d (bsfrg-eval-expr (car (cdr (cdr (cdr exprs)))) env)))
+       (cons a (cons b (cons c (cons d tail))))))
+    ((null? (cdr (cdr (cdr (cdr (cdr exprs))))))
+     (let* ((a (bsfrg-eval-expr (car exprs) env))
+            (b (bsfrg-eval-expr (car (cdr exprs)) env))
+            (c (bsfrg-eval-expr (car (cdr (cdr exprs))) env))
+            (d (bsfrg-eval-expr (car (cdr (cdr (cdr exprs)))) env))
+            (e (bsfrg-eval-expr (car (cdr (cdr (cdr (cdr exprs))))) env)))
+       (cons a (cons b (cons c (cons d (cons e tail)))))))
+    ((null? (cdr (cdr (cdr (cdr (cdr (cdr exprs)))))))
+     (let* ((a (bsfrg-eval-expr (car exprs) env))
+            (b (bsfrg-eval-expr (car (cdr exprs)) env))
+            (c (bsfrg-eval-expr (car (cdr (cdr exprs))) env))
+            (d (bsfrg-eval-expr (car (cdr (cdr (cdr exprs)))) env))
+            (e (bsfrg-eval-expr (car (cdr (cdr (cdr (cdr exprs))))) env))
+            (f (bsfrg-eval-expr (car (cdr (cdr (cdr (cdr (cdr exprs)))))) env)))
+       (cons a (cons b (cons c (cons d (cons e (cons f tail))))))))
     (else
      (cons (bsfrg-eval-expr (car exprs) env)
            (bsfrg-eval-eval-args-into (cdr exprs) env tail)))))
@@ -3497,21 +3294,46 @@
              (bsfrg-eval-eval-args arg-exprs env) mutated nil)
            env))))
 
-(define (bsfrg-eval-immediate-lambda-body op arg-exprs env tail?)
-  (bsfrg-eval-lambda-analysis op)
-  (let* ((params (car (cdr op)))
-         (body (cdr (cdr op)))
-         (mutated bsfrg-eval-lambda-hit-mutated)
-         (tagged bsfrg-eval-lambda-hit-tagged)
-         (body-env (bsfrg-eval-immediate-lambda-env
-                     params mutated tagged arg-exprs env))
-         (result (bsfrg-eval-tail-sequence body body-env)))
+(define (bsfrg-eval-immediate-branch expr env tail?)
+  (let ((result (bsfrg-eval-tail-expr expr env)))
     (if tail?
         result
         (if (bsfrg-eval-tail-call? result)
             (bsfrg-eval-apply-closure-loop
               bsfrg-eval-pending-target bsfrg-eval-pending-args)
             result))))
+
+(define (bsfrg-eval-immediate-shortcut-body shortcut op arg-exprs env tail?)
+  (let* ((form (car (cdr (cdr op))))
+         (value (bsfrg-eval-expr (car arg-exprs) env)))
+    (if (= shortcut 1)
+        (if value
+            (bsfrg-eval-immediate-branch (nth 2 form) env tail?)
+            value)
+        (if value
+            value
+            (bsfrg-eval-immediate-branch (nth 3 form) env tail?)))))
+
+(define (bsfrg-eval-immediate-lambda-body op arg-exprs env tail?)
+  (bsfrg-eval-lambda-analysis op)
+  (let ((shortcut bsfrg-eval-lambda-hit-shortcut))
+    (if (and (not (= shortcut 0))
+             (pair? arg-exprs)
+             (null? (cdr arg-exprs)))
+        (bsfrg-eval-immediate-shortcut-body shortcut op arg-exprs env tail?)
+        (let* ((params (car (cdr op)))
+               (body (cdr (cdr op)))
+               (mutated bsfrg-eval-lambda-hit-mutated)
+               (tagged bsfrg-eval-lambda-hit-tagged)
+               (body-env (bsfrg-eval-immediate-lambda-env
+                           params mutated tagged arg-exprs env))
+               (result (bsfrg-eval-tail-sequence body body-env)))
+          (if tail?
+              result
+              (if (bsfrg-eval-tail-call? result)
+                  (bsfrg-eval-apply-closure-loop
+                    bsfrg-eval-pending-target bsfrg-eval-pending-args)
+                  result))))))
 
 (define (bsfrg-eval-eval-immediate-lambda op arg-exprs env tail?)
   (if tail?

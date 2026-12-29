@@ -6,6 +6,8 @@
 (define (inline-test-leaf x) (+ x 1))
 (define (inline-test-mid x) (* (inline-test-leaf x) 2))
 (define (inline-test-global x) (if (> x inline-test-threshold) 1 0))
+(define shortcut-counter 0)
+(define (shortcut-bump!) (set! shortcut-counter (+ shortcut-counter 1)) #t)
 
 (define (update dt)
   (assert-equal (when #t (+ 1 2)) 3)
@@ -27,6 +29,14 @@
   (assert-equal (inline-test-global 5) 0)
   (let ((inline-test-threshold 0))
     (assert-equal (inline-test-global 5) 0))
+  ; Short-circuit temp lambdas evaluate tests once and preserve exact values.
+  (set! shortcut-counter 0)
+  (assert-equal (and (shortcut-bump!) 7) 7)
+  (assert-equal shortcut-counter 1)
+  (assert-equal (or nil 9) 9)
+  (assert-equal (or #f nil) nil)
+  (assert-equal ((lambda (p) (if p (+ p 1) p)) 5) 6)
+  (assert-equal ((lambda (p) (if p p (if p 1 2))) #f) 2)
   (print "BEAL core tests passed"))
 
 (define (render) nil)
